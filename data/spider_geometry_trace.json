@@ -1,0 +1,135 @@
+{
+  "SPIDER_126": {
+    "split": "valid",
+    "current_spacing_zyx": [
+      3.29999995231625,
+      0.5859375,
+      0.5859375
+    ],
+    "matches": [
+      {
+        "raw_mask": "/data/zhp/SPIDER/masks/35_t2.mha",
+        "raw_shape_zyx": [
+          17,
+          512,
+          512
+        ],
+        "raw_spacing_xyz": [
+          0.5859375,
+          0.5859375,
+          3.29999995231625
+        ],
+        "transpose": [
+          1,
+          2,
+          0
+        ],
+        "flip_axes": [],
+        "mapped_spacing_zyx": [
+          0.5859375,
+          0.5859375,
+          3.29999995231625
+        ],
+        "exact_voxel_match": true
+      }
+    ],
+    "candidates": 37
+  },
+  "SPIDER_192": {
+    "split": "test",
+    "current_spacing_zyx": [
+      3.3000000843710184,
+      0.5859375,
+      0.5859375
+    ],
+    "matches": [
+      {
+        "raw_mask": "/data/zhp/SPIDER/masks/234_t2.mha",
+        "raw_shape_zyx": [
+          19,
+          512,
+          512
+        ],
+        "raw_spacing_xyz": [
+          0.5859375,
+          0.5859375,
+          3.3000000843710184
+        ],
+        "transpose": [
+          1,
+          2,
+          0
+        ],
+        "flip_axes": [],
+        "mapped_spacing_zyx": [
+          0.5859375,
+          0.5859375,
+          3.3000000843710184
+        ],
+        "exact_voxel_match": true
+      }
+    ],
+    "candidates": 12
+  },
+  "SPIDER_195": {
+    "split": "test",
+    "current_spacing_zyx": [
+      3.299999996409142,
+      0.5859375,
+      0.5859375
+    ],
+    "matches": [
+      {
+        "raw_mask": "/data/zhp/SPIDER/masks/239_t1.mha",
+        "raw_shape_zyx": [
+          17,
+          512,
+          512
+        ],
+        "raw_spacing_xyz": [
+          0.5859375,
+          0.5859375,
+          3.299999996409142
+        ],
+        "transpose": [
+          1,
+          2,
+          0
+        ],
+        "flip_axes": [],
+        "mapped_spacing_zyx": [
+          0.5859375,
+          0.5859375,
+          3.299999996409142
+        ],
+        "exact_voxel_match": true
+      },
+      {
+        "raw_mask": "/data/zhp/SPIDER/masks/239_t2.mha",
+        "raw_shape_zyx": [
+          17,
+          512,
+          512
+        ],
+        "raw_spacing_xyz": [
+          0.5859375,
+          0.5859375,
+          3.299999996409142
+        ],
+        "transpose": [
+          1,
+          2,
+          0
+        ],
+        "flip_axes": [],
+        "mapped_spacing_zyx": [
+          0.5859375,
+          0.5859375,
+          3.299999996409142
+        ],
+        "exact_voxel_match": true
+      }
+    ],
+    "candidates": 37
+  }
+}
