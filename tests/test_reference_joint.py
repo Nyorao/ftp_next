@@ -347,6 +347,9 @@ class JointScriptTests(CPUInvariantTest):
             self.assertAlmostEqual(row['mean_pp'], .2, places=6)
             self.assertEqual((row['positive_seeds'], row['cases']), (3, 21))
             self.assertTrue((root / 'summary/per_case.csv').exists())
+            # Falling back to an earlier run is stated, not silent.
+            self.assertTrue(any(n.startswith('seed 43 KV-pos: no rerun found; reusing the earlier run')
+                                for n in summary['notes']))
             # A missing seed makes the decision partial instead of guessing.
             for arm in gains:
                 plan['arms'][arm][44] = [str(root / 'missing')]

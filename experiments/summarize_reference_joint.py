@@ -150,6 +150,8 @@ def main(argv=None):
                 a, b = (100 * run['overall']['dice'] for _, run in found[:2])
                 notes.append(f'seed {seed} KV-pos rerun {a:.4f}% vs earlier run {b:.4f}% '
                              f'({"identical" if a == b else f"differ by {a-b:+.4f}pp"}); using the rerun.')
+            elif found[0][0] != candidates[0]:
+                notes.append(f'seed {seed} {arm}: no rerun found; reusing the earlier run {found[0][0]}.')
     for seed in seeds:
         hashes = {arm: run['teacher_sha256'] for arm, run in runs[seed].items()
                   if arm != 'A' and run['teacher_sha256']}
