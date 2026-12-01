@@ -31,7 +31,7 @@
 
 1. **缺少几何清单。** 相对位置 C、参考条件 v2，以及头信息有误的历史影像的推理，都要用到 `data/spider_image_geometry_manifest.json`，但 `data/` 目录不在仓库中。在集群上需要另外拷贝这个文件，或用 `experiments/prepare_geometry_manifest.py` 重新生成。
 2. **实验结果不在仓库中。** `outputs/` 被 `.gitignore` 排除，所以下文的实验数字和参考条件 v2 依赖的冻结 A 教师（`outputs/case_reference_20261112/screen/A/last.pt`）都需要另外同步。
-3. **测试只检查训练能否启动。** `tests/` 只有 CPU 冒烟测试，不检查数值正确性，也不覆盖 CUDA。正式实验前请在 GPU 上先跑一次 `train.py --smoke-test`（见[测试](#测试)）。
+3. **自动测试在 CPU 上运行。** 测试覆盖训练启动和续训、数据隔离、参考缓存来源及小体积评分。正式训练前运行 `python -m pytest -q tests/smoketest.py`（见[测试](#测试)）。
 
 ## 路径配置（换机器或上集群）
 
@@ -63,7 +63,7 @@ configs/v3/       v3 配置（schema_version: 3）；reference_conditioning/ 为
 configs/*.yaml    历史 FTP v2 与早期频率实验配置
 experiments/      实验编排、探针、诊断与汇总脚本（run_*/launch_* 为入口）
 prompt_teacher/   训练期外部组织提示教师（离线缓存）
-tests/            训练启动/续训冒烟测试（合成数据，CPU）
+tests/            训练启动和续训、数据隔离、参考缓存及评分测试（CPU）
 docs/             按日期记录的设计、实验协议和结论
 figures/          论文用架构图及其生成脚本
 train.py          训练入口：按配置的 schema_version 分派到 v3 或历史 v2
@@ -91,12 +91,12 @@ train、valid、test 在病例层面互斥。标注预算按切片计算，标�
 在仓库根目录执行：
 
 ```bash
+# 正式训练前用合成数据检查配置、训练启动和续训
+python -m pytest -q tests/smoketest.py
+
 # 训练 N0 三片视觉对照组
 python train.py --config configs/v3/context_efficiency_reference.yaml \
   --device cuda:0 --output-dir outputs/readme_n0
-
-# 冒烟测试：8 步真实数据训练后做完整 valid 3D 评估
-python train.py --config configs/v3/context_efficiency_reference.yaml --smoke-test --device cuda:0
 
 # 暂停后按保存的学习率日程续训
 python train.py --resume outputs/readme_n0/last.pt --device cuda:0
@@ -221,19 +221,16 @@ flowchart LR
 ## 测试
 
 ```bash
-pytest            # 在仓库根目录；也可以 python -m pytest tests，或在任意目录 pytest /path/to/ftp_next/tests
-pytest -k reference_joint   # 只跑某一组配置，名字是 configs/v3 下的相对路径
+python -m pytest -q tests                           # 全部测试
+python -m pytest -q tests/smoketest.py               # 正式训练启动前检查
+python -m pytest -q tests/test_data_and_scoring.py    # 数据与评分回归
+python -m pytest -q tests/smoketest.py -k reference_joint
 ```
 
-2026-12-01 起 `tests/` 只保留 [`tests/test_training_smoke.py`](tests/test_training_smoke.py)，只回答一个问题：**训练能不能启动**。测试用合成的小型 SPIDER 数据（4 个病例、32×32），不需要真实数据和 GPU，CPU 上约 25 秒。
+- [`tests/smoketest.py`](tests/smoketest.py) 加载全部 v3 配置，用合成的 32×32 SPIDER 数据验证代表配置及 N7 能从第 1 步暂停，再续训到第 2 步并完成一次 valid 3D 评估。参考条件使用同组训练得到的冻结教师缓存，文本组使用合成文本库。
+- [`tests/test_data_and_scoring.py`](tests/test_data_and_scoring.py) 检查无标注样本的掩膜访问、train/test 病例隔离、训练和验证的文件访问、缓存的教师哈希，以及手算的逐类 Dice、病例等权聚合和椎体编号映射。
 
-- `configs/v3/` 下 36 个配置都能在设置 `SPIDER_PNG_ROOT` 后加载并通过校验。
-- 除 seed43/44 外的 28 个配置（seed43/44 与 seed42 只差种子、路径和教师哈希）以及 N7，都按集群上的方式运行：`train.py --config … --stop-after 1` 训练 1 步后暂停，再 `train.py --resume …/last.pt` 续训到第 2 步并完成一次 valid 3D 评估。参考条件组先训练 1 步的冻结 A 并用 `experiments/build_reference_cache.py` 建缓存；文本组使用格式正确的合成文本库，不是 BiomedCLIP 向量。
-- `train.py --smoke-test` 能跑完 8 步。
-
-**不覆盖的内容：** CUDA（确定性、显存）、真实数据和真实文本库、历史 FTP v2 路径（`schema_version` 不是 3）、各实验编排脚本，以及任何数值正确性（例如零初始化分支与 A 逐位一致、梯度路由、缓存推理与直接前向一致、无标注片不读标签）。以前检查这些的 35 个测试文件已删除，可从 git 历史取回，方法见[文档总结 §5、§6](docs/docs_summary_20261201.md)。
-
-2026-12-01 在无 GPU 的机器上用两套环境各跑了一遍，结果相同：66 个通过、0 个跳过、0 个失败。环境一是 Python 3.10.20、PyTorch 2.0.1、NumPy 1.26（与项目记录的环境一致），环境二是 Python 3.13、PyTorch 2.15。
+这些测试使用 CPU 和合成数据。CUDA、真实数据和文本库、历史 FTP v2 路径及各实验编排脚本仍需单独验证。已删除的历史测试可从 Git 历史取回，方法见[文档总结 §5、§6](docs/docs_summary_20261201.md)。
 
 根目录的 `pytest.ini` 和 `conftest.py` 负责把仓库根目录加入导入路径；缺了它们时，直接运行 `pytest` 会报 `ModuleNotFoundError: freqssl`。CI 配置在 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)，push 到 main 或提交 PR 时会用 Python 3.10 + PyTorch 2.0.1 CPU 版运行这些测试。
 

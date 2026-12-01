@@ -24,9 +24,7 @@ from unittest import mock
 
 import numpy as np
 import pytest
-import SimpleITK as sitk
 import torch
-from PIL import Image
 from torch.nn import functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,27 +40,6 @@ def _id(path):
 
 
 # ---------------------------------------------------------------- fixtures ---
-
-def make_spider_fixture(root):
-    """Two train cases (4 slices), one valid case (2), one test case (2)."""
-    png, mha = root / "slice_png_order", root / "mha"
-    for split, cases, count in (("train", (1, 2), 4), ("valid", (3,), 2), ("test", (4,), 2)):
-        for folder in ("image", "label"):
-            (png / split / folder).mkdir(parents=True)
-            (mha / split / folder).mkdir(parents=True)
-        for case in cases:
-            labels = np.zeros((40, 48, count), dtype=np.uint8)
-            labels[27:35, 15:32] = 1
-            labels[5:13, 15:32] = 3
-            pixels = np.broadcast_to(np.arange(40, dtype=np.uint8)[:, None, None] * 3,
-                                     labels.shape).copy() + labels * 20
-            for folder, array in (("image", pixels), ("label", labels)):
-                sitk.WriteImage(sitk.GetImageFromArray(array), str(mha / split / folder / f"SPIDER_{case:03d}.mha"))
-                for index in range(count):
-                    stored = array[:, :, index].astype(np.uint16) if folder == "label" else array[:, :, index]
-                    Image.fromarray(stored).save(png / split / folder / f"SPIDER_{case:03d}_{index}_{count}.png")
-    return png
-
 
 def fake_geometry(dataset, path):
     """Stand-in for verify_dataset_geometry: positions from slice order only."""
@@ -146,14 +123,10 @@ def assert_started_and_resumed(output):
 
 
 @pytest.fixture
-def workspace(tmp_path, monkeypatch):
-    previous = torch.get_num_threads()
-    torch.set_num_threads(2)
+def workspace(tmp_path, monkeypatch, spider_data, two_cpu_threads):
     monkeypatch.chdir(tmp_path)
-    data = make_spider_fixture(tmp_path / "data")
     with mock.patch("freqssl.case_context.verify_dataset_geometry", side_effect=fake_geometry):
-        yield tmp_path, data
-    torch.set_num_threads(previous)
+        yield tmp_path, spider_data
 
 
 def start_and_resume(cfg, tmp, monkeypatch):
@@ -198,7 +171,7 @@ def test_n7_dual_text_arm_starts_and_resumes(workspace, monkeypatch):
 
 
 def test_smoke_test_flag_runs_eight_steps(workspace, monkeypatch):
-    """`train.py --smoke-test` is the documented pre-flight before formal runs."""
+    """Exercise the CLI flag using the same synthetic CPU data as the suite."""
     from freqssl.config import load_config
     tmp, data = workspace
     cfg = shrink(load_config(CONFIG_DIR / "mean_teacher.yaml"), data, tmp / "unused")

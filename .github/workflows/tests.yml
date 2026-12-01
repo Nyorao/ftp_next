@@ -7,9 +7,7 @@ on:
 
 jobs:
   cpu:
-    # CPU only: the smoke tests check that every v3 config can start and resume
-    # training. CUDA and numerical correctness are not covered; run
-    # `train.py --smoke-test` on a GPU before formal experiments.
+    # Synthetic CPU tests cover v3 startup, data isolation, and volume scoring.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
