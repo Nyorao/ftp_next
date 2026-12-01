@@ -16,7 +16,7 @@
 | 病例上下文 B/C | 已实现。B 在三种子配对中**低于**对照 A | [病例参考片补充实验](docs/case_reference_followup_20261116.md) |
 | 参考图像—掩膜条件 v2 | 2026-11-25 实现。实施说明写“只做了实验准备”，但 [`diagnose_kv_position_followup.py`](experiments/diagnose_kv_position_followup.py) 针对的是 seed42/43/44 三个已训练完成的 KV-pos 检查点；结果在 `outputs/`，仓库内无法核对 | [实施说明](docs/reference_conditioning_20261125.md) |
 | 前后片额外 KV-pos 分支 + 病例参考片 KV-pos | 2026-11-27 实现，三种子已训练（用户回传）：JOINT-pos 通过预设门槛，但相对单分支的增益几乎全部来自 SPIDER_126 一例的错号修复 | [联合实验说明](docs/reference_joint_20261127.md) |
-| 病例片 + 前后片合并为单分支（MERGE-pos） | 2026-12-01 实现并训练三种子（用户回传）：主 Dice 80.65%（JOINT 80.90%），严重错号 2 次（JOINT 0 次），**未通过**预设判定，保留 JOINT；差距全部在 SPIDER_126 | [合并实验说明](docs/reference_merge_20261201.md) |
+| 病例片 + 前后片合并为单分支（MERGE-pos） | 2026-12-01 实现并训练三种子（用户回传）：主 Dice 80.65%（JOINT 80.90%），严重错号 2 次（JOINT 0 次），**未通过**预设判定，保留 JOINT；差距全部在 SPIDER_126。代码已移除，可从提交 47de30e 取回 | [合并实验说明](docs/reference_merge_20261201.md) |
 
 **实验结论（来自开发验证集，不是 test 结果）：**
 
@@ -121,7 +121,7 @@ python predict_spine.py --checkpoint outputs/readme_n0/best.pt \
 | N7 | N0 加 E2 词级 token、E3 每类 CLS、组织锚路由和差分残差 | [`run_dual_text.py`](experiments/run_dual_text.py) 的 `arm_config()`、[`run_dual_text_long.py`](experiments/run_dual_text_long.py) |
 | 病例上下文 A/B/C | A 为三片视觉对照；B 加同病例中部参考片；C 给三片融合权重加相对位置偏置 | [`case_reference.yaml`](configs/v3/case_reference.yaml)、[`run_case_reference.py`](experiments/run_case_reference.py) |
 | 参考图像—掩膜条件 v2 | 行先验 FiLM（P1）、位置键/图像键注意力（KV-pos/KV）、固定参考、受限 GT 课程 | [`configs/v3/reference_conditioning/`](configs/v3/reference_conditioning)、[`run_reference_conditioning.py`](experiments/run_reference_conditioning.py) |
-| KV-pos 联合 / 合并 | KV-pos（病例参考片）、NB-pos（前后片 i−1/i+1）、JOINT-pos（两个独立分支同时加）、MERGE-pos（三张片进同一个分支） | [`configs/v3/reference_joint/`](configs/v3/reference_joint)、[`build_reference_cache.py`](experiments/build_reference_cache.py)、[`summarize_reference_joint.py`](experiments/summarize_reference_joint.py) |
+| KV-pos 联合 | KV-pos（病例参考片）、NB-pos（前后片 i−1/i+1）、JOINT-pos（两个独立分支同时加） | [`configs/v3/reference_joint/`](configs/v3/reference_joint)、[`build_reference_cache.py`](experiments/build_reference_cache.py)、[`summarize_reference_joint.py`](experiments/summarize_reference_joint.py) |
 | 频率双学生 | 学生 1 看原图，学生 2 看原图加 Haar 高频残差；两个 EMA 教师交叉提供伪标签 | [`dual_frequency.yaml`](configs/v3/dual_frequency.yaml) |
 | 其他 v3 对照 | 纯监督、独立双学生、原图交叉伪监督（CPS）、OAR 顺序分支 | [`configs/v3/`](configs/v3) |
 

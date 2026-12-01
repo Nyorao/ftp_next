@@ -71,7 +71,7 @@ class RowFiLM(nn.Module):
 
 class RowWindowAttention(nn.Module):
     """Gather only eligible keys; the dense path exists solely as a test oracle."""
-    def __init__(self, channels, window, position_only=False, dimension=128, heads=4, sources=1):
+    def __init__(self, channels, window, position_only=False, dimension=128, heads=4):
         super().__init__()
         self.window, self.position_only = window, position_only
         self.dimension, self.heads, self.head_dim = dimension, heads, dimension // heads
@@ -83,10 +83,6 @@ class RowWindowAttention(nn.Module):
         self.gate = nn.Parameter(torch.zeros(()))
         bias = -.5 * (torch.arange(-window, window + 1).float() / window).square()
         self.row_bias = nn.Parameter(bias[None].repeat(heads, 1))
-        if sources > 1:
-            # Zero start: keys equal the single-source keys, so a merged bank
-            # first averages its sources; zeros draw nothing from the RNG.
-            self.source_embedding = nn.Parameter(torch.zeros(sources, dimension))
         self.observe = False
         self.observations = []
         self.attention_macs = 0
@@ -149,7 +145,7 @@ class RowWindowAttention(nn.Module):
             self.observations.extend(observations)
         return torch.stack(outputs)
 
-    def forward(self, feature, key_image, value_mask, qsi, ksi, qvalid, kvalid, dense=False, ksource=None):
+    def forward(self, feature, key_image, value_mask, qsi, ksi, qvalid, kvalid, dense=False):
         b, c, h, w = feature.shape
         flatten = lambda x: x.flatten(2).transpose(1, 2)
         qy, ky = qsi.flatten(1), ksi.flatten(1)
@@ -163,10 +159,6 @@ class RowWindowAttention(nn.Module):
         else:
             content = self.key(self.key_norm(flatten(key_image)))
             k = content * (0. if self.position_only else 1.) + position_encoding(ky * w, self.dimension)
-        if ksource is not None:
-            if not hasattr(self, "source_embedding"):
-                raise ValueError("Source-labelled keys need an attention built with sources > 1")
-            k = k + self.source_embedding[ksource.flatten(1).round().long()]
         v = self.value(flatten(value_mask))
         result = self.attend(q, k, v, qy, ky, qvalid.flatten(1), kvalid.flatten(1), w, dense)
         residual = self.gate.tanh() * self.output(result.transpose(1, 2).reshape(b, self.dimension, h, w))
@@ -184,11 +176,7 @@ class RowWindowAttention(nn.Module):
         return residual
 
 
-REFERENCE_SOURCES = ("case", "neighbors", "case_neighbors", "merged")
-CASE_SOURCES = ("case", "case_neighbors", "merged")
-NEIGHBOR_SOURCES = ("neighbors", "case_neighbors", "merged")
-# Source labels of a merged bank (index into RowWindowAttention.source_embedding).
-CASE_SOURCE, NEIGHBOR_SOURCE = 0, 1
+REFERENCE_SOURCES = ("case", "neighbors", "case_neighbors")
 # Offset for the neighbour branch's private initialization stream (see below).
 NEIGHBOR_INIT_OFFSET = 7919
 
@@ -199,9 +187,7 @@ class ReferenceContextUNet(ContextUNet):
     ``reference_sources`` chooses the banks: ``case`` is the original single
     case reference (unchanged modules, parameter names and arithmetic);
     ``neighbors`` is a separate position-key bank built from slices i-1 and
-    i+1; ``case_neighbors`` adds both residuals to the same CRF output;
-    ``merged`` puts the case slice and slices i-1/i+1 into one bank read by
-    one mask encoder and one attention, with a learned per-source key offset.
+    i+1; ``case_neighbors`` adds both residuals to the same CRF output.
     """
     def __init__(self, num_classes, base_channels, max_channels, mode="adaptive",
                  reference_condition="kv", reference_windows=(2, 1), reference_sources="case"):
@@ -212,28 +198,24 @@ class ReferenceContextUNet(ContextUNet):
             raise ValueError("Neighbour references are implemented for position-only keys")
         self.reference_condition = reference_condition
         self.reference_sources = reference_sources
-        self.uses_case_reference = reference_sources in CASE_SOURCES
-        self.uses_neighbor_reference = reference_sources in NEIGHBOR_SOURCES
-        self.merged_reference = reference_sources == "merged"
+        self.uses_case_reference = reference_sources in ("case", "case_neighbors")
+        self.uses_neighbor_reference = reference_sources in ("neighbors", "case_neighbors")
         self.reference_teacher_path = ""
         self.reference_teacher_sha256 = ""
         channels = [self.widths[k] for k in (3, 4)]
         if self.uses_case_reference:
             with torch.random.fork_rng(devices=[]):
                 self.mask_encoder = None if reference_condition == "row" else MaskEncoder(channels)
-                # Same draws as the case-only arm; a merged arm only adds a
-                # zero source embedding, so all shared weights pair with KV-pos.
                 self.reference_adapters = nn.ModuleList(
                     RowFiLM(c) if reference_condition == "row" else
-                    RowWindowAttention(c, w, reference_condition == "position",
-                                       sources=2 if self.merged_reference else 1)
+                    RowWindowAttention(c, w, reference_condition == "position")
                     for c, w in zip(channels, reference_windows))
         else:
             self.mask_encoder = None
             self.reference_adapters = nn.ModuleList()
         self.neighbor_mask_encoder = None
         self.neighbor_adapters = nn.ModuleList()
-        if self.uses_neighbor_reference and not self.merged_reference:
+        if self.uses_neighbor_reference:
             with torch.random.fork_rng(devices=[]):
                 # The case block above is forked, so the generator here is the
                 # post-backbone state in every arm. Reseeding from one draw of
@@ -258,9 +240,7 @@ class ReferenceContextUNet(ContextUNet):
             shapes = [(image.shape[-2] // s, image.shape[-1] // s) for s in (8, 16)]
             keys = values = [None, None]
         else:
-            # Position-only keys of a merged bank never read the case slice's
-            # encoder features, so the merged arm skips that encoder pass.
-            keys = [None, None] if self.merged_reference else (self.encode(image) if encoded is None else encoded)[3:]
+            keys = (self.encode(image) if encoded is None else encoded)[3:]
             if self.training:
                 values = self.mask_encoder(image, probabilities)
             else:
@@ -271,7 +251,7 @@ class ReferenceContextUNet(ContextUNet):
                     im = self._pad(im); pr = self._pad(pr)
                     chunks.append([v[:n] for v in self.mask_encoder(im, pr)])
                 values = [torch.cat([chunk[k] for chunk in chunks]) for k in range(2)]
-            shapes = [v.shape[-2:] for v in (values if self.merged_reference else keys)]
+            shapes = [v.shape[-2:] for v in keys]
         return [dict(key=key, value=value, si=spatial_resize(si, shape),
                      valid=spatial_resize(valid, shape),
                      prior=spatial_resize(prior, shape) if prior is not None else None)
@@ -279,20 +259,19 @@ class ReferenceContextUNet(ContextUNet):
 
     def encode_neighbor_values(self, image, probabilities):
         """Per-slice neighbour values, [N,1,H,W] + [N,20,H,W] -> stride 8/16."""
-        encoder = self.mask_encoder if self.merged_reference else self.neighbor_mask_encoder
-        if encoder is None or not self.uses_neighbor_reference:
+        if self.neighbor_mask_encoder is None:
             raise ValueError("This model has no neighbour reference branch")
         if image.ndim != 4 or image.shape[1] != 1 or probabilities.shape != (len(image), 20, *image.shape[-2:]):
             raise ValueError("Neighbour image/probability shape mismatch")
         if not (torch.isfinite(image).all() and torch.isfinite(probabilities).all()):
             raise ValueError("Nonfinite neighbour input")
         if self.training:
-            return encoder(image, probabilities)
+            return self.neighbor_mask_encoder(image, probabilities)
         chunks = []
         for start in range(0, len(image), self.inference_microbatch):
             im, pr = image[start:start+self.inference_microbatch], probabilities[start:start+self.inference_microbatch]
             n = len(im)
-            chunks.append([v[:n] for v in encoder(self._pad(im), self._pad(pr))])
+            chunks.append([v[:n] for v in self.neighbor_mask_encoder(self._pad(im), self._pad(pr))])
         return [torch.cat([chunk[k] for chunk in chunks]) for k in range(2)]
 
     @staticmethod
@@ -313,26 +292,6 @@ class ReferenceContextUNet(ContextUNet):
                              si=spatial_resize(si, (h, w)).repeat(1, 1, s, 1),
                              valid=spatial_resize(valid, (h, w)).reshape(b, 1, s * h, w)))
         return bank
-
-    @staticmethod
-    def merge_banks(case_bank, neighbor_bank):
-        """One key set per sample: the case slice rows, then the neighbour rows.
-
-        Both parts are stacked along AP like the neighbour slots, so a sample's
-        sources share one softmax and samples never mix. ``source`` labels each
-        key position for the learned source embedding.
-        """
-        merged = []
-        for case, neighbor in zip(case_bank, neighbor_bank):
-            value, other = case["value"], neighbor["value"]
-            if value.shape[0] != other.shape[0] or value.shape[1] != other.shape[1] or value.shape[-1] != other.shape[-1]:
-                raise ValueError("Case and neighbour banks do not align")
-            cat = lambda a, b: torch.cat((a, b), 2)
-            source = cat(case["valid"].new_full(case["valid"].shape, float(CASE_SOURCE)),
-                         neighbor["valid"].new_full(neighbor["valid"].shape, float(NEIGHBOR_SOURCE)))
-            merged.append(dict(key=None, value=cat(value, other), si=cat(case["si"], neighbor["si"]),
-                               valid=cat(case["valid"], neighbor["valid"]), prior=None, source=source))
-        return merged
 
     def prepare_neighbors(self, reference):
         image, probabilities, valid = (reference["neighbor_image"], reference["neighbor_probabilities"],
@@ -369,7 +328,7 @@ class ReferenceContextUNet(ContextUNet):
                     support = ((reference["valid"] > .999) & (valid > .999)).to(original.dtype)
                     return self.reference_adapters[offset](original, reference["prior"], support)
                 return self.reference_adapters[offset](original, reference["key"], reference["value"],
-                    si, reference["si"], valid, reference["valid"], ksource=reference.get("source"))
+                    si, reference["si"], valid, reference["valid"])
             def neighbor_residual(reference, si, valid):
                 return self.neighbor_adapters[offset](original, None, reference["value"],
                     si, reference["si"], valid, reference["valid"])
@@ -399,8 +358,6 @@ class ReferenceContextUNet(ContextUNet):
         bank = (self.prepare_reference(reference["image"], reference["probabilities"],
             reference["si"], reference["valid"], reference.get("prior")) if self.uses_case_reference else None)
         neighbors = self.prepare_neighbors(reference) if self.uses_neighbor_reference else None
-        if self.merged_reference:
-            bank, neighbors = self.merge_banks(bank, neighbors), None
         if not self.training:
             if reference.get('donor') is not None:
                 raise ValueError('CutMix routing is training-only')

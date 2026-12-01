@@ -19,7 +19,6 @@ def iter_reference_logits(backbone, count, read_image, read_probability, device,
         raise ValueError('Invalid reference index')
     use_case = getattr(backbone, 'uses_case_reference', True)
     use_neighbors = getattr(backbone, 'uses_neighbor_reference', False) and not disable
-    merged = getattr(backbone, 'merged_reference', False)
     cache = {}
     micro = backbone.inference_microbatch
     counters = dict(real_slices_encoded=0, encoder_slots=0, output_slots=0, reference_index=reference_index)
@@ -54,8 +53,7 @@ def iter_reference_logits(backbone, count, read_image, read_probability, device,
         si = si_coordinates(1, image.shape[-2:], device)
         valid = torch.ones_like(si)
         encoded = None
-        # A merged bank has position-only keys: the case slice is never encoded.
-        if backbone.reference_condition != 'row' and reference_image is None and not merged:
+        if backbone.reference_condition != 'row' and reference_image is None:
             encode([reference_index])
             encoded = [v[None] for v in cache[reference_index]]
         prior = row_prior(probability)
@@ -99,8 +97,6 @@ def iter_reference_logits(backbone, count, read_image, read_probability, device,
                             values[level][row, slot] = value
                         support[row, slot] = 1
             neighbor_bank = backbone.neighbor_bank(values, coords, support)
-            if merged:
-                local_bank, neighbor_bank = backbone.merge_banks(local_bank, neighbor_bank), None
         features = backbone.decode_reference(triplets, local_bank, coords, valid, neighbor_bank=neighbor_bank)
         logits = backbone.project(features)[:end-start]
         if not torch.isfinite(logits).all():

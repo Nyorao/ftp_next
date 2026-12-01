@@ -2,6 +2,8 @@
 
 2026-12-01 实现，同日三种子训练完成（结果由用户回传）。**结论：未通过预设判定，保留 JOINT-pos。** 下文第 1–7 节是实现时的说明，结果见下一节。
 
+**代码已移除（2026-12-01，用户要求回退到 JOINT-pos）。** `claud_research` 上的模型、训练、推理、配置校验和汇总脚本已恢复到 47de30e 之前的版本，MERGE-pos 的三个配置和 `configs/plans/reference_merge_20261201.yaml` 已删除，所以第 6 节的命令不能再运行。需要复现时用 `git checkout 47de30e -- freqssl experiments/summarize_reference_joint.py configs/v3/reference_joint configs/plans/reference_merge_20261201.yaml` 取回。
+
 ## 0. 结果（2026-12-01，三种子，第 6000 步 EMA 教师，21 例开发 valid）
 
 | 组 | 主 Dice % | union-present % | 严重错号次数（63 次病例预测中） |

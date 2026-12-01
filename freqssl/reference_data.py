@@ -10,7 +10,7 @@ from torch.nn import functional as F
 from torch.utils.data import Dataset
 
 from .data import _case_id, _read_transposed
-from .reference_conditioning import NEIGHBOR_SOURCES, row_prior, si_coordinates
+from .reference_conditioning import row_prior, si_coordinates
 
 
 def file_hash(path):
@@ -223,7 +223,7 @@ class ReferenceTrainingDataset(Dataset):
             reference_unlabeled_case=case not in self.labeled_cases)
         if self.cfg.reference_cycle_weight:
             sample['reference_triplet'] = image
-        if getattr(self.cfg, 'reference_sources', 'case') in NEIGHBOR_SOURCES:
+        if getattr(self.cfg, 'reference_sources', 'case') in ('neighbors', 'case_neighbors'):
             sample.update(self._neighbors(names, target_index, index))
         return sample
 

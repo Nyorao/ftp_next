@@ -3,7 +3,7 @@ import torch
 
 from .augment import aligned_cutmix, strong_view
 from .objectives import segmentation_loss, masked_pseudo_loss, linear_ramp
-from .reference_conditioning import NEIGHBOR_SOURCES, row_prior
+from .reference_conditioning import row_prior
 
 
 NEIGHBOR_INTENSITY_OFFSETS = (800000011, 1000000007)
@@ -31,7 +31,7 @@ def train_reference_step(model, optimizer, batch, cfg, device, step):
     reference = {key: batch['reference_' + key].to(device) for key in ('image', 'probabilities', 'si', 'valid')}
     if cfg.reference_condition == 'row':
         reference['prior'] = batch['reference_prior'].to(device)
-    neighbors = getattr(cfg, 'reference_sources', 'case') in NEIGHBOR_SOURCES
+    neighbors = getattr(cfg, 'reference_sources', 'case') in ('neighbors', 'case_neighbors')
     if neighbors:
         for key in ('neighbor_image', 'neighbor_probabilities', 'neighbor_valid'):
             reference[key] = batch['reference_' + key].to(device)
@@ -113,10 +113,5 @@ def train_reference_step(model, optimizer, batch, cfg, device, step):
     if neighbors:
         metrics['reference_sources'] = cfg.reference_sources
         metrics['reference_neighbor_gates'] = [float(m.gate.detach().tanh()) for m in student.neighbor_adapters]
-        if getattr(student, 'merged_reference', False):
-            # Per level [case, neighbour] norms of the learned key offsets; the
-            # logit gap between sources is q . (e_case - e_neighbour).
-            metrics['reference_source_embedding_norms'] = [
-                [float(v) for v in m.source_embedding.detach().norm(dim=1)] for m in student.reference_adapters]
         metrics['reference_neighbor_slots'] = int(batch['reference_neighbor_present'].sum())
     return metrics
