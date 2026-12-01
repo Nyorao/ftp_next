@@ -137,8 +137,8 @@ class ExperimentConfig:
                 raise ValueError("Cycle experiment uses prediction-only image-key KV")
         elif self.reference_gt or self.reference_cycle_weight or self.reference_cache or self.reference_teacher:
             raise ValueError("Reference options require an enabled reference condition")
-        if self.reference_sources not in ("case", "neighbors", "case_neighbors"):
-            raise ValueError("reference_sources must be case, neighbors or case_neighbors")
+        if self.reference_sources not in ("case", "neighbors", "case_neighbors", "merged"):
+            raise ValueError("reference_sources must be case, neighbors, case_neighbors or merged")
         if self.reference_sources != "case" and (self.reference_condition != "position" or
                 self.reference_gt or self.reference_cycle_weight):
             # The neighbour bank is implemented for position-only keys and

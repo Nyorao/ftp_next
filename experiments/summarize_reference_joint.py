@@ -1,12 +1,16 @@
-"""Fixed-step EMA comparison for the joint KV-pos study (development valid only).
+"""Fixed-step EMA comparison for the joint / merged KV-pos studies (development valid only).
 
-Reads ``valid_step_<step>.json`` (teacher1, all 21 valid cases) of A, KV-pos,
-NB-pos and JOINT-pos for each seed listed in the plan, then writes
-summary.json / summary.md / per_case.csv. Missing seeds are reported as
-partial, never filled in. The decision thresholds come from the plan file and
-are engineering gates, not significance tests.
+Reads ``valid_step_<step>.json`` (teacher1, all 21 valid cases) of every arm in
+the plan for each seed, then writes summary.json / summary.md / per_case.csv.
+Missing seeds are reported as partial, never filled in. The decision
+thresholds come from the plan file and are engineering gates, not
+significance tests. Each comparison also reports the mean after removing its
+single most influential case, and each arm the number of seed-case runs with
+catastrophic misnumbering (conditional wrong-level rate above the plan's
+threshold, default 5%).
 
-    python experiments/summarize_reference_joint.py
+    python experiments/summarize_reference_joint.py                     # joint study
+    python experiments/summarize_reference_joint.py --plan configs/plans/reference_merge_20261201.yaml
 """
 import argparse
 import csv
@@ -58,6 +62,11 @@ def bootstrap(values, samples=10000):
     return np.quantile(means, [.025, .975]).tolist()
 
 
+def catastrophic(run, threshold):
+    return sorted(case for case, value in run['conditional_wrong_level'].items()
+                  if value is not None and value > threshold)
+
+
 def compare(runs, seeds, arm, control):
     seeds = [s for s in seeds if runs[s].get(arm) and runs[s].get(control)]
     if not seeds:
@@ -72,6 +81,11 @@ def compare(runs, seeds, arm, control):
         output[metric] = dict(per_seed_pp=dict(zip(map(str, seeds), per_seed)), mean_pp=float(np.mean(per_seed)),
                               positive_seeds=int(sum(v > 0 for v in per_seed)), cases=len(cases),
                               case_bootstrap_ci95_pp=bootstrap(paired) if cases else None)
+        if len(cases) > 1:
+            # Sensitivity: the case-mean delta without the single case that moves it most.
+            worst = int(np.argmax(np.abs(paired)))
+            output[metric].update(most_influential_case=cases[worst], most_influential_case_pp=float(paired[worst]),
+                                  without_most_influential_case_pp=float(np.delete(np.asarray(paired), worst).mean()))
     wrong = [case_mean(runs[s][arm]['conditional_wrong_level'].values()) for s in seeds]
     base = [case_mean(runs[s][control]['conditional_wrong_level'].values()) for s in seeds]
     output['conditional_wrong_level_mean_delta_pp'] = (float(np.mean([a - b for a, b in zip(wrong, base)]))
@@ -99,12 +113,35 @@ def decide(runs, seeds, comparisons, thresholds):
                       f"JOINT minus A: same with +{thresholds['joint_vs_a_dice_pp']}pp."))
 
 
+def decide_merge(runs, seeds, comparisons, rule, counts):
+    """Does one merged bank keep the joint arm's robustness at lower cost?"""
+    candidate, reference, singles = rule['candidate'], rule['reference'], list(rule['singles'])
+    arms = [candidate, reference, *singles]
+    complete = {arm: all(runs[s].get(arm) for s in seeds) for arm in arms}
+    if not all(complete.values()):
+        return dict(status='partial', complete_arms=complete, note='Decision needs every listed arm on every seed.')
+    row = comparisons.get(f'{candidate}_minus_{reference}')
+    if row is None:
+        raise ValueError(f'Plan must compare {candidate} with {reference}')
+    robust = bool(counts[candidate] <= counts[reference] + rule['catastrophic_tolerance'] and
+                  counts[candidate] < min(counts[arm] for arm in singles))
+    dice = bool(row['dice']['mean_pp'] >= rule['min_dice_delta_pp'])
+    union = bool(row['dice_union_present']['mean_pp'] >= rule['min_union_delta_pp'])
+    verdict = ('adopt merged' if robust and dice and union else
+               'keep joint: merged loses robustness' if not robust else 'keep joint: merged loses accuracy')
+    return dict(status='complete', verdict=verdict, robustness_kept=robust, dice_kept=dice, union_kept=union,
+                catastrophic_runs={arm: counts[arm] for arm in arms},
+                rule=(f"{candidate} adopted if catastrophic runs <= {reference} + {rule['catastrophic_tolerance']} and "
+                      f"< every single-source arm, and mean Dice / union delta vs {reference} >= "
+                      f"{rule['min_dice_delta_pp']} / {rule['min_union_delta_pp']} pp."))
+
+
 def report(summary):
-    lines = ['# Joint KV-pos study: fixed-step EMA summary', '',
+    lines = ['# Reference KV-pos study: fixed-step EMA summary', '',
              f"Step {summary['step']}, teacher1, development valid only (no test). Seeds: {summary['seeds']}.", '',
              '| Seed | Arm | Dice % | Union % | Cond. wrong-level % | Run |', '|---|---|---:|---:|---:|---|']
     for seed, rows in summary['runs'].items():
-        for arm in ARMS:
+        for arm in summary['arms']:
             row = rows.get(arm)
             if row is None:
                 lines.append(f'| {seed} | {arm} | missing | | | |'); continue
@@ -112,16 +149,28 @@ def report(summary):
             lines.append(f"| {seed} | {arm} | {100*row['overall']['dice']:.4f} | "
                          f"{100*row['overall']['dice_union_present']:.4f} | "
                          f"{'n/a' if wrong is None else f'{wrong:.3f}'} | `{row['directory']}` |")
-    lines += ['', '| Comparison | Seeds | Dice delta pp per seed | Mean | 95% case CI | Union mean pp |',
-              '|---|---|---|---:|---|---:|']
+    lines += ['', '| Comparison | Seeds | Dice delta pp per seed | Mean | 95% case CI | Without most influential case | Union mean pp |',
+              '|---|---|---|---:|---|---|---:|']
     for name, row in summary['comparisons'].items():
         if row is None:
-            lines.append(f'| {name} | none | | | | |'); continue
+            lines.append(f'| {name} | none | | | | | |'); continue
         dice, union = row['dice'], row['dice_union_present']
         ci = dice['case_bootstrap_ci95_pp']
+        drop = (f"{dice['without_most_influential_case_pp']:+.3f} (drops {dice['most_influential_case']}, "
+                f"{dice['most_influential_case_pp']:+.2f})" if 'most_influential_case' in dice else '')
         lines.append(f"| {name} | {row['seeds']} | " + ', '.join(f'{v:+.3f}' for v in dice['per_seed_pp'].values()) +
-                     f" | {dice['mean_pp']:+.3f} | [{ci[0]:+.3f}, {ci[1]:+.3f}] | {union['mean_pp']:+.3f} |")
-    lines += ['', f"Decision: `{json.dumps(summary['decision'], ensure_ascii=False)}`", '',
+                     f" | {dice['mean_pp']:+.3f} | [{ci[0]:+.3f}, {ci[1]:+.3f}] | {drop} | {union['mean_pp']:+.3f} |")
+    threshold = summary['catastrophic_wrong_level_percent']
+    lines += ['', f'Catastrophic misnumbering: seed-case runs with conditional wrong-level > {threshold}%.', '',
+              '| Arm | Runs | Count | Cases (seed: case) |', '|---|---:|---:|---|']
+    for arm, row in summary['catastrophic'].items():
+        lines.append(f"| {arm} | {row['runs']} | {row['count']} | " +
+                     ', '.join(f'{seed}: {case}' for seed, cases in row['cases'].items() for case in cases) + ' |')
+    if 'decision' in summary:
+        lines += ['', f"Joint decision: `{json.dumps(summary['decision'], ensure_ascii=False)}`"]
+    if 'merge_decision' in summary:
+        lines += ['', f"Merge decision: `{json.dumps(summary['merge_decision'], ensure_ascii=False)}`"]
+    lines += ['',
               'Thresholds are engineering gates fixed in the plan before results; they are not significance tests.',
               'Case CIs resample the 21 validation cases after averaging seeds within each case.']
     for note in summary['notes']:
@@ -135,8 +184,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     plan = expand(yaml.safe_load(args.plan.read_text()))
     step, seeds = int(plan['step']), [int(s) for s in plan['seeds']]
+    arms = tuple(plan['arms'])
     runs, notes = {s: {} for s in seeds}, []
-    for arm in ARMS:
+    for arm in arms:
         for seed in seeds:
             candidates = [Path(p) for p in plan['arms'][arm][seed]]
             found = [(path, load_run(path, step)) for path in candidates]
@@ -157,12 +207,26 @@ def main(argv=None):
                   if arm != 'A' and run['teacher_sha256']}
         if len(set(hashes.values())) > 1:
             raise ValueError(f'seed {seed}: arms used different frozen teachers {hashes}')
-        for arm in ARMS:
+        for arm in arms:
             if arm not in runs[seed]:
                 notes.append(f'seed {seed} {arm}: no completed step-{step} run found.')
-    comparisons = {f'{a}_minus_{b}': compare(runs, seeds, a, b) for a, b in COMPARISONS}
-    summary = dict(step=step, seeds=seeds, test_read=False, runs={str(s): runs[s] for s in seeds},
-                   comparisons=comparisons, decision=decide(runs, seeds, comparisons, plan['decision']), notes=notes)
+    pairs = [tuple(pair) for pair in plan.get('comparisons', COMPARISONS)]
+    if any(a not in arms or b not in arms for a, b in pairs):
+        raise ValueError('Plan compares an arm it does not list')
+    comparisons = {f'{a}_minus_{b}': compare(runs, seeds, a, b) for a, b in pairs}
+    threshold = float(plan.get('catastrophic_wrong_level_percent', 5.0))
+    flagged = {arm: {str(s): catastrophic(runs[s][arm], threshold) for s in seeds if arm in runs[s]} for arm in arms}
+    counts = {arm: sum(map(len, rows.values())) for arm, rows in flagged.items()}
+    summary = dict(step=step, seeds=seeds, arms=list(arms), test_read=False, runs={str(s): runs[s] for s in seeds},
+                   comparisons=comparisons, catastrophic_wrong_level_percent=threshold,
+                   catastrophic={arm: dict(count=counts[arm], cases=flagged[arm],
+                                           runs=sum(len(runs[s][arm]['conditional_wrong_level'])
+                                                    for s in seeds if arm in runs[s])) for arm in arms},
+                   notes=notes)
+    if 'decision' in plan:
+        summary['decision'] = decide(runs, seeds, comparisons, plan['decision'])
+    if 'merge_decision' in plan:
+        summary['merge_decision'] = decide_merge(runs, seeds, comparisons, plan['merge_decision'], counts)
     output = Path(plan['output']); output.mkdir(parents=True, exist_ok=True)
     (output / 'summary.json').write_text(json.dumps(summary, indent=2, ensure_ascii=False) + '\n')
     text = report(summary)
