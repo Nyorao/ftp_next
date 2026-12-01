@@ -9,8 +9,10 @@ SimpleITK
 monai
 # Historical FTP v2 prompt modules only (model/prompts.py).
 transformers
-# Tests: tests/test_spider_volume.py cross-checks 3D metrics with MedPy;
-# tests/test_freqssl_inference.py and figures/ scripts use matplotlib.
+# matplotlib: imported by freqssl/inference.py (reference-cache and N7 paths,
+# so the training smoke tests need it) and by figures/ scripts.
+# MedPy: only the 3D-metric cross-check test used it; that test was removed on
+# 2026-12-01 and can be restored from git history.
 MedPy
 matplotlib
 pytest

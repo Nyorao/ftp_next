@@ -27,7 +27,7 @@
 - `../../freqssl/slice_context.py`：中心残差融合以及两级中心跳跃、三级融合特征。
 - `../../freqssl/engine.py`：强视图、对齐 CutMix、标注损失与伪标签损失。
 - `../../configs/v3/context_efficiency_reference.yaml`：当前 32 通道配置。
-- `../../docs/context_architecture_efficiency_20261106.md`：当前架构说明。
+- `../../docs/docs_summary_20261201.md` §2.3：架构说明的要点（原文 `docs/context_architecture_efficiency_20261106.md` 已于 2026-12-01 删除，可从 git 历史取回）。
 
 ## 再生成
 

@@ -78,4 +78,4 @@ GT组仅能读取原1496文件白名单中的实际参考标签。GT不能用于
 
 单个训练支持原`train.py --resume`恢复；自动编排失败时保存失败状态，不自行重试。新增参考配置默认关闭，旧检查点继续加载。部署使用原`predict_spine.py`，可用`--reference-teacher`指定搬迁后的同哈希A权重；不依赖训练缓存或任何标签，实际需要两套权重。
 
-测试入口：`python -m unittest discover -s tests -p test_reference_conditioning.py -v`。合成训练仅验证链路、梯度及恢复；正式性能结论等待GPU实验。
+测试入口：`python -m pytest -q tests/test_training_smoke.py -k reference_conditioning`（2026-12-01 起只检查能否启动和续训；原来的 `tests/test_reference_conditioning.py` 已删除，可从 git 历史取回）。合成训练仅验证链路、梯度及恢复；正式性能结论等待GPU实验。

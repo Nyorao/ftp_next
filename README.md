@@ -10,8 +10,8 @@
 
 | 方向 | 状态 | 依据 |
 | --- | --- | --- |
-| 频率双学生（v3 默认配置） | 已实现，早期实验已完成 | [v3 重构记录](docs/refactor_v3_20261021.md) |
-| N0 三片邻片融合 | 已实现，是后续文本与病例上下文实验的对照组 | [上下文效率](docs/context_architecture_efficiency_20261106.md) |
+| 频率双学生（v3 默认配置） | 已实现，早期实验已完成 | [文档总结 §2.1、§4](docs/docs_summary_20261201.md) |
+| N0 三片邻片融合 | 已实现，是后续文本与病例上下文实验的对照组 | [文档总结 §2.3](docs/docs_summary_20261201.md) |
 | N7 编码器文本路由 | 已实现。200 轮配对实验**未通过**预设的双指标条件 | 见下文“实验结论” |
 | 病例上下文 B/C | 已实现。B 在三种子配对中**低于**对照 A | [病例参考片补充实验](docs/case_reference_followup_20261116.md) |
 | 参考图像—掩膜条件 v2 | 2026-11-25 实现。实施说明写“只做了实验准备”，但 [`diagnose_kv_position_followup.py`](experiments/diagnose_kv_position_followup.py) 针对的是 seed42/43/44 三个已训练完成的 KV-pos 检查点；结果在 `outputs/`，仓库内无法核对 | [实施说明](docs/reference_conditioning_20261125.md) |
@@ -31,7 +31,7 @@
 
 1. **缺少几何清单。** 相对位置 C、参考条件 v2，以及头信息有误的历史影像的推理，都要用到 `data/spider_image_geometry_manifest.json`，但 `data/` 目录不在仓库中。在集群上需要另外拷贝这个文件，或用 `experiments/prepare_geometry_manifest.py` 重新生成。
 2. **实验结果不在仓库中。** `outputs/` 被 `.gitignore` 排除，所以下文的实验数字和参考条件 v2 依赖的冻结 A 教师（`outputs/case_reference_20261112/screen/A/last.pt`）都需要另外同步。
-3. **CI 只覆盖 CPU。** 标着 “CUDA required” 的测试在 CI 中会跳过，正式实验前仍需在 GPU 上跑一遍 `pytest tests`。
+3. **测试只检查训练能否启动。** `tests/` 只有 CPU 冒烟测试，不检查数值正确性，也不覆盖 CUDA。正式实验前请在 GPU 上先跑一次 `train.py --smoke-test`（见[测试](#测试)）。
 
 ## 路径配置（换机器或上集群）
 
@@ -41,7 +41,7 @@
 | --- | --- | --- |
 | `SPIDER_PNG_ROOT` | 所有配置的 `root_path`（SPIDER PNG 根目录） | `/data/zhp/dateset_spine copy/spider/slice_png_order` |
 | `REPO_ROOT` | 仓库内的 `data/`、`outputs/` 路径（几何清单、冻结教师、缓存） | 当前代码所在的仓库目录（自动获得） |
-| `FTP_NET_ROOT` | 历史 FTP v2 的 BERT 和文本嵌入，以及 `tests/test_mean_teacher.py` 对照用的原始 FTP 源码 | `/home/zhp/ftp_net` |
+| `FTP_NET_ROOT` | 历史 FTP v2 的 BERT 和文本嵌入 | `/home/zhp/ftp_net` |
 | `TEACHER_PYTHON`、`STUDENT_PYTHON` | `run_prompt_context.py` / `run_prompt_revision.py` 中两个进程使用的解释器 | 原来的 conda 环境路径 |
 
 在集群上一般只需要设置：
@@ -54,7 +54,6 @@ export SPIDER_PNG_ROOT=/cluster/path/to/slice_png_order
 
 - 引用了未设置、又没有默认值的变量时会直接报错，不会悄悄变成空字符串。
 - 检查点里保存的是展开后的路径，`--resume` 和 `evaluate.py` 读到的仍是训练时的值。评估时如果换了数据位置，可以用 `evaluate.py --root-path` 覆盖。
-- `configs/frequency_three/plan.json` 是历史运行记录，里面的路径没有改。
 
 ## 目录结构
 
@@ -64,7 +63,7 @@ configs/v3/       v3 配置（schema_version: 3）；reference_conditioning/ 为
 configs/*.yaml    历史 FTP v2 与早期频率实验配置
 experiments/      实验编排、探针、诊断与汇总脚本（run_*/launch_* 为入口）
 prompt_teacher/   训练期外部组织提示教师（离线缓存）
-tests/            单元测试与合成数据端到端测试
+tests/            训练启动/续训冒烟测试（合成数据，CPU）
 docs/             按日期记录的设计、实验协议和结论
 figures/          论文用架构图及其生成脚本
 train.py          训练入口：按配置的 schema_version 分派到 v3 或历史 v2
@@ -111,7 +110,7 @@ python predict_spine.py --checkpoint outputs/readme_n0/best.pt \
 ```
 
 - `train.py` 不带参数时读取 [`configs/v3/dual_frequency.yaml`](configs/v3/dual_frequency.yaml)。
-- `predict_spine.py` 可直接换用 N7 的检查点。头信息有误的历史转换影像需要再传 `--geometry-manifest`，参考条件模型需要传 `--reference-teacher`（冻结的 A 权重）。详见 [无标签推理说明](docs/spine_label_free_inference_20261028.md)。
+- `predict_spine.py` 可直接换用 N7 的检查点。头信息有误的历史转换影像需要再传 `--geometry-manifest`，参考条件模型需要传 `--reference-teacher`（冻结的 A 权重）。无标签推理说明已删除，要点见[文档总结 §4](docs/docs_summary_20261201.md)。
 
 ## 方案一览
 
@@ -223,36 +222,31 @@ flowchart LR
 
 ```bash
 pytest            # 在仓库根目录；也可以 python -m pytest tests，或在任意目录 pytest /path/to/ftp_next/tests
+pytest -k reference_joint   # 只跑某一组配置，名字是 configs/v3 下的相对路径
 ```
 
-测试使用合成数据，不需要 SPIDER 数据。请用 pytest 运行：31 个测试文件中只有 14 个是 `unittest.TestCase`，`unittest discover` 会漏掉其余文件。根目录的 `pytest.ini` 和 `conftest.py` 负责把仓库根目录加入导入路径；缺了它们时，直接运行 `pytest` 会让每个测试文件都报 `ModuleNotFoundError: freqssl`。
+2026-12-01 起 `tests/` 只保留 [`tests/test_training_smoke.py`](tests/test_training_smoke.py)，只回答一个问题：**训练能不能启动**。测试用合成的小型 SPIDER 数据（4 个病例、32×32），不需要真实数据和 GPU，CPU 上约 25 秒。
 
-2026-11-27 在无 GPU 的机器上用两套环境各跑了一遍，结果相同：228 个通过、24 个跳过、0 个失败。
+- `configs/v3/` 下 36 个配置都能在设置 `SPIDER_PNG_ROOT` 后加载并通过校验。
+- 除 seed43/44 外的 28 个配置（seed43/44 与 seed42 只差种子、路径和教师哈希）以及 N7，都按集群上的方式运行：`train.py --config … --stop-after 1` 训练 1 步后暂停，再 `train.py --resume …/last.pt` 续训到第 2 步并完成一次 valid 3D 评估。参考条件组先训练 1 步的冻结 A 并用 `experiments/build_reference_cache.py` 建缓存；文本组使用格式正确的合成文本库，不是 BiomedCLIP 向量。
+- `train.py --smoke-test` 能跑完 8 步。
 
-- 环境一：Python 3.10.20、PyTorch 2.0.1、NumPy 1.26，与项目记录的环境一致。
-- 环境二：Python 3.13、PyTorch 2.15、NumPy 2.5。
+**不覆盖的内容：** CUDA（确定性、显存）、真实数据和真实文本库、历史 FTP v2 路径（`schema_version` 不是 3）、各实验编排脚本，以及任何数值正确性（例如零初始化分支与 A 逐位一致、梯度路由、缓存推理与直接前向一致、无标注片不读标签）。以前检查这些的 35 个测试文件已删除，可从 git 历史取回，方法见[文档总结 §5、§6](docs/docs_summary_20261201.md)。
 
-加入前后片/联合 KV-pos 测试后，同日只在环境二重跑：239 个通过、25 个跳过、0 个失败（新增的 1 个跳过是 CUDA 测试）。
+2026-12-01 在无 GPU 的机器上用两套环境各跑了一遍，结果相同：66 个通过、0 个跳过、0 个失败。环境一是 Python 3.10.20、PyTorch 2.0.1、NumPy 1.26（与项目记录的环境一致），环境二是 Python 3.13、PyTorch 2.15。
 
-2026-12-01 加入 MERGE-pos 后，只在环境二重跑：252 个通过、25 个跳过、1 个失败。失败的是 `test_factor_routing.py` 的 `test_frozen_probe_runs_without_unlabeled_annotations_or_test_data`，它读取的 `docs/factor_advantage_20261028.md` 在提交 e1a6202 中被删除；撤掉本次改动后同样失败，与本次改动无关。
-
-跳过的 24 个里，22 个是因为没有 CUDA，2 个是因为缺少原始 FTP 源码（设置 `FTP_NET_ROOT` 后可以运行）。GPU 上的确定性、缓存和续训检查都没有覆盖到。合成训练只能说明链路、梯度和恢复是正确的，不代表模型性能。
-
-CI 配置在 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)，push 到 main 或提交 PR 时会用 Python 3.10 + PyTorch 2.0.1 CPU 版运行上面的测试。
+根目录的 `pytest.ini` 和 `conftest.py` 负责把仓库根目录加入导入路径；缺了它们时，直接运行 `pytest` 会报 `ModuleNotFoundError: freqssl`。CI 配置在 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)，push 到 main 或提交 PR 时会用 Python 3.10 + PyTorch 2.0.1 CPU 版运行这些测试。
 
 ## 文档索引
 
-`docs/` 下的文件按日期命名，记录每轮的设计和结论。常用入口：
+`docs/` 下的文件按日期命名，记录每轮的设计和结论。11-12 之前的旧文档已删除，先看 [文档总结](docs/docs_summary_20261201.md)，里面保留了它们的关键结论和从 git 历史取回原文的方法。
 
-- 重构与基础：[v3 重构](docs/refactor_v3_20261021.md)、[v3 验证](docs/refactor_v3_validation_20261021.md)、[长训练](docs/long_training_20261026.md)
-- 双学生与频率：[双学生设计](docs/dual_student_design.md)、[频率双学生方案](docs/frequency_dual_plan_20261018.md)、[辅助损失](docs/auxiliary_losses_20261023.md)
-- 顺序与编号：[OAR 设计](docs/oar_spine_20261027.md)、[顺序搬运](docs/ordinal_transport_20261029.md)、[因子优势](docs/factor_advantage_20261028.md)
-- 上下文：[邻片上下文](docs/slice_context_20261030.md)、[上下文贡献](docs/context_contribution_20261105.md)、[病例参考片](docs/case_reference_20261112.md)、[补充实验](docs/case_reference_followup_20261116.md)
-- 文本：[内部文本融合](docs/internal_text_fusion_20261106.md)、[分层文本设计](docs/hierarchical_text_fusion_design_20261108.md)、[文本证据与后续测试](docs/text_fusion_evidence_and_next_tests_20261110.md)、[架构与损失调研](docs/architecture_and_loss_research_20261112.md)
-- 提示教师：[训练期外部提示教师](docs/prompt_context_20261103.md)、[提示修订](docs/prompt_revision_20261104.md)
-- N7 实验协议：[短筛查](experiments/DUAL_TEXT_SCREEN.md)、[200 轮](experiments/DUAL_TEXT_LONG.md)
+- 总结：[docs 目录总结（12-01）](docs/docs_summary_20261201.md)
+- 文本：[N7 架构与损失调研](docs/architecture_and_loss_research_20261112.md)；N7 实验协议：[短筛查](experiments/DUAL_TEXT_SCREEN.md)、[200 轮](experiments/DUAL_TEXT_LONG.md)
+- 病例上下文：[病例参考片](docs/case_reference_20261112.md)、[补充实验](docs/case_reference_followup_20261116.md)
 - 参考条件 v2：[实施说明](docs/reference_conditioning_20261125.md)、[前后片 + 病例参考片联合](docs/reference_joint_20261127.md)、[合并为单分支](docs/reference_merge_20261201.md)
+- 规划：[两个新模块 TODO](docs/todo_two_modules_20261127.md)、[创新路线图](docs/innovation_roadmap_20261127.md)、[ContextUNet 多源与少标注](docs/contextunet_multisource_lowlabel_20261130.md)
 
 ## 历史 FTP v2
 
-根目录的 `trainer.py`、`dataset.py`、`config.py`、`losses.py` 和 `model/` 保留旧配置与检查点的兼容路径。当配置的 `schema_version` 不是 3 时，`train.py` 会走这条路径。说明见 [`docs/legacy_ftp_v2.md`](docs/legacy_ftp_v2.md)。
+根目录的 `trainer.py`、`dataset.py`、`config.py`、`losses.py` 和 `model/` 保留旧配置与检查点的兼容路径。当配置的 `schema_version` 不是 3 时，`train.py` 会走这条路径。原说明文档 `docs/legacy_ftp_v2.md` 已在 12-01 删除，要点见[文档总结 §2.1](docs/docs_summary_20261201.md)，原文按 §5 从 git 历史取回。这条路径没有测试覆盖。

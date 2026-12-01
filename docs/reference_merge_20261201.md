@@ -72,7 +72,7 @@ git fetch origin && git checkout claud_research && git pull
 export SPIDER_PNG_ROOT=/你的/slice_png_order      # 与默认路径相同则不用设
 
 # 0. 测试（GPU 机器上跑，CUDA 测试会自动执行）
-python -m pytest -q tests/test_reference_joint.py tests/test_reference_conditioning.py
+python -m pytest -q tests/test_training_smoke.py -k reference_joint   # 12-01 起只检查能否启动和续训
 
 # 1. 缓存：与联合实验共用 outputs/reference_joint_20261127/cache/seed*。
 #    已存在时这一步只做核对；如果之前删掉了，会重新构建（每个 seed 约 8 GB）。

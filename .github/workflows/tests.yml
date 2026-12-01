@@ -7,8 +7,9 @@ on:
 
 jobs:
   cpu:
-    # CPU only: tests marked "CUDA required" are skipped here and must still be
-    # run on a GPU machine before formal experiments.
+    # CPU only: the smoke tests check that every v3 config can start and resume
+    # training. CUDA and numerical correctness are not covered; run
+    # `train.py --smoke-test` on a GPU before formal experiments.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

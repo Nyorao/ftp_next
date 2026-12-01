@@ -79,7 +79,7 @@ git fetch origin && git checkout claud_research && git pull   # Claude 的改动
 export SPIDER_PNG_ROOT=/你的/slice_png_order      # 与默认路径相同则不用设
 
 # 0. 测试（GPU 机器上跑，CUDA 测试会自动执行）
-python -m pytest -q tests/test_reference_joint.py tests/test_reference_conditioning.py
+python -m pytest -q tests/test_training_smoke.py -k reference_joint   # 12-01 起只检查能否启动和续训
 
 # 1. 每个 seed 建一次冻结 A 概率缓存（约 8 GB），三组共用
 python experiments/build_reference_cache.py --config configs/v3/reference_joint/seed42/JOINT-pos.yaml
