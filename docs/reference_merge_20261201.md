@@ -1,6 +1,23 @@
 # 病例参考片 + 前后片合并为单分支（MERGE-pos）
 
-2026-12-01 实现，**尚未在 GPU 上训练**。CPU 测试只说明链路正确，不说明效果。
+2026-12-01 实现，同日三种子训练完成（结果由用户回传）。**结论：未通过预设判定，保留 JOINT-pos。** 下文第 1–7 节是实现时的说明，结果见下一节。
+
+## 0. 结果（2026-12-01，三种子，第 6000 步 EMA 教师，21 例开发 valid）
+
+| 组 | 主 Dice % | union-present % | 严重错号次数（63 次病例预测中） |
+|---|---|---|---|
+| A | 79.752 | 76.816 | 5 |
+| KV-pos | 80.200 | 78.398 | 3 |
+| NB-pos | 80.439 | 78.389 | 2 |
+| JOINT-pos | 80.898 | 79.194 | 0 |
+| MERGE-pos | 80.653 | 78.641 | 2 |
+
+- 判定三项都没过：严重错号 2 次，不少于 NB-pos 的 2 次；主 Dice 比 JOINT 低 0.245pp（0/3 种子为正，病例 bootstrap 区间 [−1.118, +0.370]）；union 低 0.552pp。
+- 差距全部来自 SPIDER_126（该例种子平均 −7.6pp）。去掉 126：MERGE − JOINT 为 +0.123pp [−0.155, +0.451]，MERGE − NB-pos 为 +0.003pp [−0.226, +0.225]。在 A 从不错号超过 1% 的 15 例上，MERGE 与 NB-pos、KV-pos 相差都在 0.04pp 以内。
+- MERGE 的两次严重错号都在 SPIDER_126（seed43 6.7%、seed44 21.3%），与 NB-pos（20.5%、24.0%）是同一模式；JOINT 在这一例三个种子上都不超过 2.0%。
+- 解读（推断，未核对）：合并 bank 里病例片只占三张中的一张，又与前后片共用编码器和同一个 softmax，作用被稀释，表现接近 NB-pos。核对需要训练日志中的 `reference_source_embedding_norms` 和门值。
+- 本轮同时改了“独立分支”和“容量”两件事，所以 JOINT 的稳定性来自哪一件仍然分不开；而在这 21 例上，再加任何对照都只由 SPIDER_126 一个病人决定。建议采用 JOINT-pos，不再在这批开发病例上改参考片结构，读 test 前预先写定严重错号次数作为第二个指标。
+- 数字由用户回传的 `summary.md` 和 `per_case.csv` 重算核对（均值、区间、严重错号次数一致）。
 
 ## 1. 为什么做
 
@@ -72,7 +89,7 @@ git fetch origin && git checkout claud_research && git pull
 export SPIDER_PNG_ROOT=/你的/slice_png_order      # 与默认路径相同则不用设
 
 # 0. 测试（GPU 机器上跑，CUDA 测试会自动执行）
-python -m pytest -q tests/test_training_smoke.py -k reference_joint   # 12-01 起只检查能否启动和续训
+python -m pytest -q tests/smoketest.py -k reference_joint   # 正式训练前的检查（见 AGENTS.md）
 
 # 1. 缓存：与联合实验共用 outputs/reference_joint_20261127/cache/seed*。
 #    已存在时这一步只做核对；如果之前删掉了，会重新构建（每个 seed 约 8 GB）。

@@ -1,6 +1,6 @@
 # 前后片 + 病例参考片 KV-pos 联合实验
 
-2026-11-27 实现；三种子已于 2026-11-30 训练完成（结果由用户回传，逐例分析见合并实验说明第 1 节）。后续设计见 [MERGE-pos](reference_merge_20261201.md)。下文保留实现时的说明：本文只说明结构、配对设计、判定规则和命令；通过 CPU 测试只说明链路正确，不说明联合有效。
+2026-11-27 实现；三种子已于 2026-11-30 训练完成（结果由用户回传，逐例分析见合并实验说明第 1 节）。后续的同容量合并版 [MERGE-pos](reference_merge_20261201.md) 已训练，未通过预设判定，保留 JOINT-pos。下文保留实现时的说明：本文只说明结构、配对设计、判定规则和命令；通过 CPU 测试只说明链路正确，不说明联合有效。
 
 ## 1. 先说缺陷和前提
 
@@ -79,7 +79,7 @@ git fetch origin && git checkout claud_research && git pull   # Claude 的改动
 export SPIDER_PNG_ROOT=/你的/slice_png_order      # 与默认路径相同则不用设
 
 # 0. 测试（GPU 机器上跑，CUDA 测试会自动执行）
-python -m pytest -q tests/test_training_smoke.py -k reference_joint   # 12-01 起只检查能否启动和续训
+python -m pytest -q tests/smoketest.py -k reference_joint   # 正式训练前的检查（见 AGENTS.md）
 
 # 1. 每个 seed 建一次冻结 A 概率缓存（约 8 GB），三组共用
 python experiments/build_reference_cache.py --config configs/v3/reference_joint/seed42/JOINT-pos.yaml

@@ -16,7 +16,7 @@
 | 病例上下文 B/C | 已实现。B 在三种子配对中**低于**对照 A | [病例参考片补充实验](docs/case_reference_followup_20261116.md) |
 | 参考图像—掩膜条件 v2 | 2026-11-25 实现。实施说明写“只做了实验准备”，但 [`diagnose_kv_position_followup.py`](experiments/diagnose_kv_position_followup.py) 针对的是 seed42/43/44 三个已训练完成的 KV-pos 检查点；结果在 `outputs/`，仓库内无法核对 | [实施说明](docs/reference_conditioning_20261125.md) |
 | 前后片额外 KV-pos 分支 + 病例参考片 KV-pos | 2026-11-27 实现，三种子已训练（用户回传）：JOINT-pos 通过预设门槛，但相对单分支的增益几乎全部来自 SPIDER_126 一例的错号修复 | [联合实验说明](docs/reference_joint_20261127.md) |
-| 病例片 + 前后片合并为单分支（MERGE-pos） | 2026-12-01 实现，**尚未训练**；与单分支同容量，检验 JOINT 的稳定性是否来自容量 | [合并实验说明](docs/reference_merge_20261201.md) |
+| 病例片 + 前后片合并为单分支（MERGE-pos） | 2026-12-01 实现并训练三种子（用户回传）：主 Dice 80.65%（JOINT 80.90%），严重错号 2 次（JOINT 0 次），**未通过**预设判定，保留 JOINT；差距全部在 SPIDER_126 | [合并实验说明](docs/reference_merge_20261201.md) |
 
 **实验结论（来自开发验证集，不是 test 结果）：**
 
