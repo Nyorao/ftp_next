@@ -4,6 +4,8 @@
 
 **MERGE-pos 截至本图提交时尚未训练**（见 `docs/reference_merge_20261201.md`），图只说明结构，不代表效果。
 
+**历史版本（2026-12-01 更新）。** MERGE-pos 三种子结果未通过预设判定，代码已在 e73565a 移除。当前主图是 `../jointpos_main_20261201/`（JOINT-pos）。下文行号以 47de30e 为准，与当前代码不再对应。
+
 ## 与 KV-pos 版的差别
 
 | | KV-pos 版 | MERGE-pos 版（本图） |
