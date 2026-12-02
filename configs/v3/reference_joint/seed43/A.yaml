@@ -1,0 +1,46 @@
+# Frozen teacher A, seed 43: adaptive triplet Mean Teacher without reference branches.
+# Same protocol as source_base() of the KV-pos/NB-pos/JOINT-pos configs of this seed;
+# build_reference_cache.py checks the teacher's seed, slice_context and reference_condition.
+# output_dir is where those configs expect last.pt. train.py refuses a non-empty
+# directory, so an existing A is never overwritten. A retrained A has a new file hash:
+# clear reference_teacher_sha256 in the reference configs (seed 42 pins the original A).
+#   python train.py --config <this file>
+root_path: ${SPIDER_PNG_ROOT:-/data/zhp/dateset_spine copy/spider/slice_png_order}
+output_dir: ${REPO_ROOT}/outputs/case_reference_followup_20261116/training/seed43/A
+schema_version: 3
+method: mean_teacher
+slice_context: adaptive
+context_geometry_manifest: ${REPO_ROOT}/data/spider_image_geometry_manifest.json
+reference_condition: none
+checkpoint_every: 0
+num_classes: 20
+image_size: 224
+base_channels: 32
+max_channels: 256
+labelnum: 1496
+max_samples: 3732
+batch_size: 8
+labeled_bs: 4
+num_workers: 0
+seed: 43
+max_steps: 6000
+eval_every: 500
+log_every: 25
+base_lr: 0.0003
+weight_decay: 0.0001
+ema_decay: 0.99
+warmup_steps: 600
+ramp_steps: 1200
+unsupervised_weight: 1.0
+confidence: 0.8
+background_confidence: 0.95
+background_weight: 0.25
+noise_std: 0.08
+gain_std: 0.15
+cutmix_probability: 0.5
+grad_clip: 12.0
+amp: false
+deterministic: true
+cpu_threads: 4
+eval_batch_size: 8
+max_seconds: 43200  # safety stop only (resumable)

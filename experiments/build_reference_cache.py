@@ -28,8 +28,7 @@ from freqssl.reference_data import ReferencePredictionCache, build_prediction_ca
 
 def source_base(cfg):
     """The same data protocol with conditioning removed, as A was trained."""
-    return replace(cfg, reference_condition='none', reference_sources='case', reference_sampling='random',
-                   reference_gt=False, reference_cycle_weight=0., reference_teacher='',
+    return replace(cfg, reference_condition='none', reference_sources='case', reference_teacher='',
                    reference_teacher_sha256='', reference_cache='').validate()
 
 

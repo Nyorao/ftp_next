@@ -81,8 +81,7 @@ def prepare_validation(cfg, split="valid"):
     if split not in ("valid", "test"):
         raise ValueError("Volume evaluation split must be valid or explicitly requested test")
     dataset = SpiderSliceDataset(cfg.root_path, split, cfg.image_size, augment=False, seed=cfg.seed,
-                                 slice_context=cfg.slice_context,case_reference=cfg.case_reference,
-                                 context_position=cfg.context_position,context_geometry_manifest=cfg.context_geometry_manifest)
+                                 slice_context=cfg.slice_context)
     groups = group_complete_slices(dataset.names)
     volume_root = getattr(cfg, "volume_root", None) or Path(cfg.root_path).parent / "mha"
     records = [_audit_raw_case(cfg.root_path, volume_root, split, case, names)
@@ -116,17 +115,14 @@ def anatomical_diagnostics(prediction, target):
 
 
 def _context_case_slices(model, dataset, indices, record, device, network, batch_size):
-    if network in ("teacher1", "teachers_mean"):
-        backbone = model.teachers[0]
-    elif network in ("student1", "students_mean"):
-        backbone = model.students[0]
-    else:
-        raise ValueError(f"Unavailable single-network context prediction: {network}")
+    backbones = {"teacher1": model.teachers[0], "student1": model.students[0]}
+    if network not in backbones:
+        raise ValueError(f"Unknown network: {network}")
+    backbone = backbones[network]
     names = record["slice_names"]
     def read(index):
         return dataset.read_image(indices[names[index]])
     slices = []
-    options = {'read_position':lambda i:dataset.positions[names[i]]} if dataset.context_position=='relative' else {}
     if getattr(backbone, 'reference_condition', 'none') != 'none':
         from .reference_inference import iter_reference_logits
         cache = dataset.reference_cache
@@ -134,7 +130,7 @@ def _context_case_slices(model, dataset, indices, record, device, network, batch
             lambda i: cache.read(names[i]), device, batch_size,
             reference_index=cache.selected[record['case']])
     else:
-        iterator = iter_cached_logits(backbone, len(names), read, device, batch_size, **options)
+        iterator = iter_cached_logits(backbone, len(names), read, device, batch_size)
     for start, logits in iterator:
         if not torch.isfinite(logits).all():
             raise ValueError("Nonfinite context logits")
@@ -185,21 +181,9 @@ def evaluate_volumes(model, dataset, records, device, networks=("teacher1",), ba
             for start in ([] if context else range(0, len(case_names), batch_size)):
                 samples = [dataset[indices[name]] for name in case_names[start:start + batch_size]]
                 images = torch.stack([sample["image"] for sample in samples]).to(device)
-                required = set()
+                cached = {network: model.predict_proba(images, network) for network in sorted(networks)}
                 for network in networks:
-                    if network in ("students_mean", "teachers_mean"):
-                        prefix = "student" if network == "students_mean" else "teacher"
-                        required.update(f"{prefix}{i+1}" for i in range(len(model.students)))
-                    else:
-                        required.add(network)
-                cached = {network: model.predict_proba(images, network) for network in sorted(required)}
-                for network in networks:
-                    if network in ("students_mean", "teachers_mean"):
-                        prefix = "student" if network == "students_mean" else "teacher"
-                        probabilities = torch.stack([cached[f"{prefix}{i+1}"]
-                                                     for i in range(len(model.students))]).mean(0)
-                    else:
-                        probabilities = cached[network]
+                    probabilities = cached[network]
                     if (probabilities.ndim != 4 or probabilities.shape[0] != len(samples)
                             or not 0 < probabilities.shape[1] <= 20
                             or not torch.isfinite(probabilities).all()):

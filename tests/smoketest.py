@@ -7,14 +7,13 @@ entry point exactly as on the cluster:
     python train.py --config <cfg> --stop-after 1      # start, pause after step 1
     python train.py --resume <output>/last.pt          # resume to step 2 + valid 3D
 
-Reference-conditioned arms first train a 1-step frozen A and build its
-probability cache with ``experiments/build_reference_cache.py``; text arms get
-synthetic text banks of the right format. Geometry verification is replaced by
+Reference-conditioned arms (KV-pos, NB-pos, JOINT-pos) first train a 1-step
+frozen A and build its probability cache with
+``experiments/build_reference_cache.py``. Geometry verification is replaced by
 a fixture that reads no manifest.
 
-What this does NOT cover: CUDA (determinism, memory), real SPIDER data, real
-BiomedCLIP banks, the legacy FTP v2 path (schema_version != 3), and any
-statement about segmentation quality.
+What this does NOT cover: CUDA (determinism, memory), real SPIDER data, and
+any statement about segmentation quality.
 """
 from dataclasses import replace
 import json
@@ -25,7 +24,6 @@ from unittest import mock
 import numpy as np
 import pytest
 import torch
-from torch.nn import functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DIR = ROOT / "configs/v3"
@@ -53,26 +51,6 @@ def fake_geometry(dataset, path):
                        "cases": {case: {"spacing_mm": 4.0} for case in groups}}
 
 
-def write_text_bank(directory, source, layout):
-    """Synthetic bank in the format the layout loads (not pretrained vectors)."""
-    from freqssl.internal_text import TISSUES
-    from freqssl.prompt_supervision import NEUTRAL_PROMPTS, TEXT_PROMPTS
-    prompts = list(TEXT_PROMPTS if source == "text" else NEUTRAL_PROMPTS)
-    rng = torch.Generator().manual_seed(81 if source == "text" else 82)
-    path = Path(directory) / f"{source}_{layout}.pt"
-    if layout == "e4":
-        payload = dict(format_version=1, source=source, tissues=list(TISSUES), prompts=prompts,
-                       embeddings=F.normalize(torch.randn(4, 512, generator=rng), dim=-1))
-    else:
-        payload = dict(format_version=2, source=source, prompts=prompts,
-                       hidden_tokens=torch.randn(12, 4, 32, 768, generator=rng),
-                       token_mask=torch.arange(32)[None].expand(4, -1) < torch.tensor([9, 10, 11, 12])[:, None],
-                       anchors=F.normalize(torch.randn(4, 512, generator=rng), dim=-1))
-    payload["provenance"] = {"source": "synthetic smoke-test fixture, not pretrained"}
-    torch.save(payload, path)
-    return path
-
-
 def shrink(cfg, data, output):
     """Keep the method/model switches of a shipped config; make it tiny."""
     return replace(cfg, root_path=str(data), output_dir=str(output),
@@ -98,8 +76,6 @@ def run_train_py(monkeypatch, *args):
 def prepare_assets(cfg, tmp):
     """Give a shrunk config the external inputs its arm needs."""
     from freqssl.engine import run_experiment
-    if cfg.internal_text != "none":
-        cfg = replace(cfg, text_bank=str(write_text_bank(tmp, cfg.internal_text, cfg.text_fusion_layout)))
     if cfg.reference_condition != "none":
         from experiments.build_reference_cache import main as build_cache, source_base
         cfg = replace(cfg, reference_teacher=str(tmp / "A/last.pt"), reference_teacher_sha256="",
@@ -159,22 +135,11 @@ def test_train_py_starts_and_resumes(path, workspace, monkeypatch):
     start_and_resume(cfg, tmp, monkeypatch)
 
 
-def test_n7_dual_text_arm_starts_and_resumes(workspace, monkeypatch):
-    """N7 has no YAML: experiments/run_dual_text.py builds it from N0."""
-    from experiments.run_dual_text import arm_config
-    from freqssl.config import load_config
-    tmp, data = workspace
-    base = shrink(load_config(CONFIG_DIR / "context_efficiency_reference.yaml"), data, tmp / "run")
-    bank = write_text_bank(tmp, "text", "encoder_multi")
-    cfg = arm_config(base, "N7", bank, tmp / "run")
-    start_and_resume(cfg, tmp, monkeypatch)
-
-
 def test_smoke_test_flag_runs_eight_steps(workspace, monkeypatch):
     """Exercise the CLI flag using the same synthetic CPU data as the suite."""
     from freqssl.config import load_config
     tmp, data = workspace
-    cfg = shrink(load_config(CONFIG_DIR / "mean_teacher.yaml"), data, tmp / "unused")
+    cfg = shrink(load_config(CONFIG_DIR / "reference_joint/seed42/A.yaml"), data, tmp / "unused")
     config = write_config(cfg, tmp / "run.yaml")
     run_train_py(monkeypatch, "--config", config, "--device", "cpu", "--smoke-test", "--output-dir", tmp / "smoke")
     result = json.loads((tmp / "smoke/result.json").read_text())

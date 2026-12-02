@@ -71,15 +71,18 @@ class WorkCounter:
         return values
 
 
-def aggregate_attention(observations, window):
-    observations = [row for row in observations if row['queries'] > 0]
-    if not observations:
-        return None
-    n = sum(row['queries'] for row in observations)
-    mass = sum(np.asarray(row['mass']) for row in observations) / n
-    uniform = sum(np.asarray(row['uniform_mass']) for row in observations) / n
-    return dict(offsets=list(range(-window, window+1)), mass=mass.tolist(), uniform_mass=uniform.tolist(),
-        queries=n, mean_abs_delta=(sum(np.asarray(row['mean_abs_delta']) for row in observations)/n).tolist(),
-        entropy=(sum(np.asarray(row['entropy_sum']) for row in observations)/n).tolist(),
-        edge_mass=(mass[:, 0]+mass[:, -1]).tolist(),
-        gate=observations[0]['gate'], residual_rms_ratio=case_mean([row['residual_rms_ratio'] for row in observations]))
+class ConvCounter:
+    """Per-top-level-module Conv2d MACs of real forwards (frozen A at deployment)."""
+    def __init__(self, model):
+        self.macs, self.encoder_batches, self.handles = defaultdict(int), [], []
+        for name, module in model.named_modules():
+            if isinstance(module, torch.nn.Conv2d):
+                def hook(layer, inputs, output, name=name):
+                    self.macs[name.split('.')[0]] += output.numel()*(layer.in_channels//layer.groups)*layer.kernel_size[0]*layer.kernel_size[1]
+                    if name == 'encoders.0.0':
+                        self.encoder_batches.append(len(inputs[0]))
+                self.handles.append(module.register_forward_hook(hook))
+
+    def close(self):
+        for handle in self.handles:
+            handle.remove()

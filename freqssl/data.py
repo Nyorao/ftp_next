@@ -1,8 +1,8 @@
 """Raw SPIDER slices and a reproducible, labeled-first sampling protocol.
 
 The original PILReader convention is retained: a PNG with axes (H, W) is
-returned with spatial axes (W, H). Frequency views are constructed by the
-model from these raw inputs, so this module never opens LF/HF files.
+returned with spatial axes (W, H). With slice_context, a sample is the
+triplet (i-1, i, i+1) of its case, clamped at the volume ends.
 """
 
 from itertools import islice
@@ -64,8 +64,7 @@ class SpiderSliceDataset(Dataset):
     """
 
     def __init__(self, root, split, image_size, names=None, labeled_names=None,
-                 augment=False, seed=42, *, horizontal_flip_probability=0.0, slice_context="none",
-                 case_reference="none", context_position="none", context_geometry_manifest=""):
+                 augment=False, seed=42, *, horizontal_flip_probability=0.0, slice_context="none"):
         if split not in ("train", "valid", "test"):
             raise ValueError("split must be train, valid or test")
         if augment and split != "train":
@@ -92,13 +91,6 @@ class SpiderSliceDataset(Dataset):
         if slice_context not in ("none", "mean", "adaptive"):
             raise ValueError("Unknown slice_context")
         self.slice_context = slice_context
-        self.case_reference, self.context_position = case_reference, context_position
-        if (case_reference,context_position) not in (('none','none'),('middle','none'),('none','relative')):
-            raise ValueError('Choose one case-context arm')
-        if (case_reference != 'none' or context_position != 'none') and slice_context != 'adaptive':
-            raise ValueError('Case context requires adaptive input')
-        self.references, self.positions, self.geometry_receipt = {}, {}, None
-        self.prompt_cache = None
         self.neighbors = {}
         if slice_context != "none":
             # Only the selected image pool is eligible, including at budget edges.
@@ -118,10 +110,6 @@ class SpiderSliceDataset(Dataset):
                 for index, (name, _) in group.items():
                     self.neighbors[name] = tuple(group[min(count - 1, max(0, index + d))][0]
                                                  for d in (-1, 0, 1))
-                    self.references[name] = group[(count-1)//2][0]
-        if context_position == 'relative':
-            from .case_context import verify_dataset_geometry
-            self.positions,self.geometry_receipt = verify_dataset_geometry(self,context_geometry_manifest)
 
     def __len__(self):
         return len(self.names)
@@ -176,8 +164,6 @@ class SpiderSliceDataset(Dataset):
             image = torch.cat((_read_transposed(self.root / "image" / neighbors[0], torch.float32)[None],
                                image,
                                _read_transposed(self.root / "image" / neighbors[2], torch.float32)[None]))
-            if self.case_reference == 'middle':
-                image = torch.cat((image,_read_transposed(self.root/'image'/self.references[name],torch.float32)[None]))
         label = None
         if labeled:
             label = _read_transposed(self.root / "label" / name, torch.long)
@@ -192,20 +178,8 @@ class SpiderSliceDataset(Dataset):
         if self.split == "train" and label is not None:
             label = F.interpolate(label[None, None].float(), size=self.image_size,
                                   mode="nearest")[0, 0].long()
-        auxiliary = None
-        if self.prompt_cache is not None:
-            auxiliary = (torch.zeros((self.prompt_cache.channels, *self.image_size))
-                         if labeled and not getattr(self.prompt_cache, "for_labeled", False)
-                         else self.prompt_cache.read(name))
         if self.augment:
-            if auxiliary is None:
-                image, label = self._geometry(image, label, index)
-            else:
-                image, label, auxiliary = self._geometry(image, label, index, auxiliary,
-                                                        self.prompt_cache.geometry_mode)
-        if auxiliary is not None and self.prompt_cache.version == 2:
-            from .prompt_revision import unpack_template_probabilities
-            auxiliary = unpack_template_probabilities(auxiliary[None])[0]
+            image, label = self._geometry(image, label, index)
         if self.slice_context == "none":
             image = (image - image.mean()) / image.std(unbiased=False).clamp_min(1e-6)
         else:
@@ -214,12 +188,7 @@ class SpiderSliceDataset(Dataset):
                                for part in image.split(1)])
         if label is None:
             label = torch.full(self.image_size, -100, dtype=torch.long)
-        sample = {"image": image, "label": label, "is_labeled": labeled, "file_name": name}
-        if self.context_position == 'relative':
-            sample['position'] = torch.full((1,*self.image_size),self.positions[name],dtype=torch.float32)
-        if auxiliary is not None:
-            sample["prompt_targets"] = auxiliary
-        return sample
+        return {"image": image, "label": label, "is_labeled": labeled, "file_name": name}
 
 
 class TwoStreamBatchSampler(Sampler):
@@ -286,12 +255,6 @@ def build_training_data(cfg):
         raise ValueError("Require 0 < labelnum < selected training samples")
     names = all_names[:maximum]
     labeled, unlabeled = names[:cfg.labelnum], names[cfg.labelnum:]
-    partition = None
-    if cfg.training_split:
-        from .prompt_revision import read_partition
-        partition = read_partition(cfg.training_split, labeled, unlabeled)
-        labeled, unlabeled = partition["labeled_files"], partition["unlabeled_files"]
-        names = labeled + unlabeled
     split_cases = {split: sorted({_case_id(name) for name in values})
                    for split, values in inventories.items()}
     overlaps = {f"{first}/{second}": sorted(set(split_cases[first]) & set(split_cases[second]))
@@ -303,8 +266,7 @@ def build_training_data(cfg):
     shared = sorted(set(labeled_cases) & set(unlabeled_cases))
     dataset = SpiderSliceDataset(cfg.root_path, "train", cfg.image_size, names=names,
                                  labeled_names=labeled, augment=True, seed=cfg.seed,
-                                 slice_context=cfg.slice_context, case_reference=cfg.case_reference,
-                                 context_position=cfg.context_position, context_geometry_manifest=cfg.context_geometry_manifest)
+                                 slice_context=cfg.slice_context)
     sampler = TwoStreamBatchSampler(range(len(labeled)), range(len(labeled), len(names)),
                                     cfg.batch_size, cfg.labeled_bs, cfg.seed)
     manifest = {
@@ -334,25 +296,6 @@ def build_training_data(cfg):
                          "seed_policy": "SeedSequence(seed, epoch, sample_index)",
                          "persistent_workers": False},
     }
-    if cfg.prompt_source != "none":
-        from .prompt_supervision import PromptCache
-        dataset.prompt_cache = PromptCache(cfg.prompt_cache, cfg.prompt_source, cfg.image_size, manifest)
-        manifest["prompt_guidance"] = {"source": cfg.prompt_source,
-            "cache_manifest_sha256": dataset.prompt_cache.manifest_sha256,
-            "cache": str(dataset.prompt_cache.root)}
-        if cfg.prompt_route == "competence":
-            from .prompt_revision import CompetenceGate
-            gate = CompetenceGate(cfg.prompt_gate, cfg.prompt_source)
-            if dataset.prompt_cache.version != 2 or gate.variant != dataset.prompt_cache.manifest.get("teacher_variant"):
-                raise ValueError("Gate and cache teacher variants differ")
-            manifest["prompt_guidance"]["gate_sha256"] = gate.sha256
-    if partition is not None:
-        from .prompt_supervision import file_sha256
-        manifest["calibration_partition"] = {"sha256": file_sha256(cfg.training_split),
-            "heldout_cases": partition["calibration_cases"], "heldout_slices": len(partition["calibration_files"])}
-    if cfg.case_reference != 'none' or cfg.context_position != 'none':
-        manifest['case_context'] = dict(reference=cfg.case_reference,position=cfg.context_position,
-            reference_uses_labels=False,geometry=dataset.geometry_receipt)
     if cfg.reference_condition != 'none':
         from .reference_data import ReferencePredictionCache, ReferenceTrainingDataset, file_hash
         from .case_context import verify_dataset_geometry
@@ -365,7 +308,7 @@ def build_training_data(cfg):
         cache = ReferencePredictionCache(Path(cfg.reference_cache) / 'train', dataset, teacher_hash)
         manifest['reference_conditioning'] = dict(condition=cfg.reference_condition,
             teacher_sha256=teacher_hash, cache_manifest_sha256=cache.manifest_hash,
-            sampling=cfg.reference_sampling, gt_curriculum=cfg.reference_gt,
+            sampling='random', gt_curriculum=False,
             reference_labels_restricted_to_labeled_files=True, geometry=receipt)
         dataset = ReferenceTrainingDataset(dataset, cfg, cache)
     return dataset, sampler, manifest

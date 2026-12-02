@@ -4,10 +4,10 @@ import torch
 
 
 def strong_view(images, seed, noise_std, gain_std):
-    if images.shape[1] in (3,4):
-        # The center sees exactly the old random stream, even with neighbors.
+    if images.shape[1] == 3:
+        # Triplet input: the center sees exactly the single-slice random stream.
         return torch.cat([strong_view(images[:, i:i+1], seed + offset, noise_std, gain_std)
-                          for i, offset in enumerate((200000033, 0, 400000067,600000101)[:images.shape[1]])], dim=1)
+                          for i, offset in enumerate((200000033, 0, 400000067))], dim=1)
     generator = torch.Generator(device=images.device).manual_seed(seed)
     gain = torch.randn((len(images), 1, 1, 1), generator=generator,
                        device=images.device).mul(gain_std).clamp(-0.3, 0.3).add(1)

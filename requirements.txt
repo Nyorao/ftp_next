@@ -5,16 +5,7 @@ Pillow
 PyYAML
 scipy
 SimpleITK
-# Historical FTP v2 path only (dataset.py, trainer.py).
-monai
-# Historical FTP v2 prompt modules only (model/prompts.py).
-transformers
-# matplotlib: imported by freqssl/inference.py (reference-cache and N7 paths,
-# so the training smoke tests need it) and by figures/ scripts.
-# MedPy: only the 3D-metric cross-check test used it; that test was removed on
-# 2026-12-01 and can be restored from git history.
-MedPy
+# matplotlib: imported by freqssl/inference.py (gray colormap of the original
+# PNG conversion, used by the reference cache and by predict_spine.py).
 matplotlib
 pytest
-# Not installed by default: open_clip_torch is needed only to re-export the
-# BiomedCLIP text assets (experiments/export_hierarchical_text_assets.py).

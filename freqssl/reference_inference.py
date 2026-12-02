@@ -1,24 +1,29 @@
-"""Bounded per-volume target feature cache and a single immutable reference bank."""
+"""Volume inference for the reference arms: one case reference bank per volume.
+
+At inference the case reference is fixed per volume (``select_reference``:
+largest predicted canal area, ties toward the middle slice); training draws it
+at random from the candidate slices instead.
+"""
 import time
 
 import torch
 
-from .reference_conditioning import si_coordinates, row_prior
+from .reference_conditioning import si_coordinates
 from .reference_data import canonical_probabilities, probability_statistics, select_reference, file_hash
+from .reference_metrics import ConvCounter
 
 
 @torch.inference_mode()
 def iter_reference_logits(backbone, count, read_image, read_probability, device, batch_size=8,
-                          *, reference_index=None, reference_image=None, reference_probability=None,
-                          disable=False, row_shift=False, stats=None):
+                          *, reference_index=None, stats=None):
     if backbone.training or count < 1 or batch_size < 1:
         raise ValueError('Reference cache requires eval mode and a nonempty case')
     if reference_index is None:
         reference_index = select_reference([probability_statistics(read_probability(i)) for i in range(count)])
     if not 0 <= reference_index < count:
         raise ValueError('Invalid reference index')
-    use_case = getattr(backbone, 'uses_case_reference', True)
-    use_neighbors = getattr(backbone, 'uses_neighbor_reference', False) and not disable
+    use_case = backbone.uses_case_reference
+    use_neighbors = backbone.uses_neighbor_reference
     cache = {}
     micro = backbone.inference_microbatch
     counters = dict(real_slices_encoded=0, encoder_slots=0, output_slots=0, reference_index=reference_index)
@@ -47,20 +52,14 @@ def iter_reference_logits(backbone, count, read_image, read_probability, device,
         for j, index in enumerate(indices):
             cache[index] = [v[j] for v in values]
     bank = None
-    if not disable and use_case:
-        image = (read_image(reference_index) if reference_image is None else reference_image)[None].to(device)
-        probability = (read_probability(reference_index) if reference_probability is None else reference_probability)[None].to(device)
+    if use_case:
+        image = read_image(reference_index)[None].to(device)
+        probability = read_probability(reference_index)[None].to(device)
         si = si_coordinates(1, image.shape[-2:], device)
         valid = torch.ones_like(si)
-        encoded = None
-        if backbone.reference_condition != 'row' and reference_image is None:
-            encode([reference_index])
-            encoded = [v[None] for v in cache[reference_index]]
-        prior = row_prior(probability)
-        if row_shift:
-            prior = prior.roll(prior.shape[-1] // 4, -1)
-            probability = probability.roll(probability.shape[-1] // 4, -1)
-        bank = backbone.prepare_reference(image, probability, si, valid, prior, encoded)
+        encode([reference_index])
+        encoded = [v[None] for v in cache[reference_index]]
+        bank = backbone.prepare_reference(image, probability, si, valid, encoded)
     encoded_until = 0
     # Fixed output microbatches preserve arithmetic independently of caller batching.
     for start in range(0, count, micro):
@@ -117,9 +116,8 @@ def frozen_source_predictions(checkpoint, count, read_image, device, expected_ha
         raise ValueError('Frozen reference source changed')
     started = time.monotonic()
     source, cfg, receipt = load_single_network(checkpoint, device, 'teacher1')
-    if cfg.reference_condition != 'none' or cfg.case_reference != 'none' or cfg.context_position != 'none' or cfg.slice_context != 'adaptive':
+    if cfg.reference_condition != 'none' or cfg.slice_context != 'adaptive':
         raise ValueError('Reference source must be the unconditioned A network')
-    from experiments.profile_context_efficiency import ConvCounter
     counter = ConvCounter(source.backbone)
     probabilities = []
     try:

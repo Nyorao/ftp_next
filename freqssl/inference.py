@@ -19,7 +19,7 @@ from torch.nn import functional as F
 from .config import ExperimentConfig
 from .data import _image_shape
 from .geometry import canonicalize, restore_native, sagittal_plan
-from .models import UNet, haar_components
+from .models import build_backbone
 
 
 def image_geometry(image):
@@ -81,18 +81,14 @@ def prepare_slice(slice_ap_si, image_size):
 
 
 class SingleNetwork(nn.Module):
-    """One selected backbone, including its original input-view transform."""
+    """One selected backbone returning class probabilities."""
 
-    def __init__(self, backbone, frequency_strength=0.0):
+    def __init__(self, backbone):
         super().__init__()
         self.backbone = backbone
-        self.frequency_strength = frequency_strength
 
-    def forward(self, images, position=None):
-        if self.frequency_strength:
-            _, high = haar_components(images)
-            images = images + self.frequency_strength * high
-        return self.backbone(images,**({} if position is None else {'position':position})).float().softmax(1)
+    def forward(self, images):
+        return self.backbone(images).float().softmax(1)
 
 
 def load_single_network(path, device, network=None):
@@ -100,72 +96,26 @@ def load_single_network(path, device, network=None):
     payload = torch.load(path, map_location="cpu", weights_only=True)
     if payload.get("format_version") != 3:
         raise ValueError("Expected a freqssl format-3 checkpoint")
-    cfg = ExperimentConfig(**payload["config"]).validate()
+    cfg = ExperimentConfig.from_dict(payload["config"]).validate()
     network = network or cfg.primary_network
-    names = {"student1": ("students", 0), "student2": ("students", 1),
-             "teacher1": ("teachers", 0), "teacher2": ("teachers", 1)}
+    names = {"student1": "students", "teacher1": "teachers"}
     if network not in names:
-        raise ValueError("Select one student or teacher, not an ensemble")
-    collection, index = names[network]
-    if index and not cfg.method.startswith("dual_"):
-        raise ValueError(f"{network} is unavailable for {cfg.method}")
-    architecture = UNet
-    extra = {}
-    if cfg.slice_context != "none":
-        from .slice_context import ContextUNet
-        architecture = ContextUNet
-        extra["mode"] = cfg.slice_context
-    if cfg.case_reference != 'none' or cfg.context_position != 'none':
-        from .case_context import CaseContextUNet
-        architecture = CaseContextUNet
-        extra.update(case_reference=cfg.case_reference,context_position=cfg.context_position)
-    if cfg.reference_condition != 'none':
-        from .reference_conditioning import ReferenceContextUNet
-        architecture = ReferenceContextUNet
-        extra.update(reference_condition=cfg.reference_condition, reference_windows=cfg.reference_windows,
-                     reference_sources=cfg.reference_sources)
-    if cfg.internal_text != "none":
-        from .internal_text import TextContextUNet
-        architecture = TextContextUNet
-        extra["text_adapter_dim"] = cfg.text_adapter_dim
-        if cfg.text_fusion_layout == "hierarchical":
-            from .hierarchical_text import HierarchicalTextUNet
-            architecture = HierarchicalTextUNet
-            extra["text_layer_mode"] = cfg.text_layer_mode
-        elif cfg.text_fusion_layout == "encoder":
-            from .encoder_text import EncoderTextContextUNet
-            architecture = EncoderTextContextUNet
-            extra.update(text_feature_kind=cfg.text_feature_kind,
-                         encoder_text_stage=cfg.encoder_text_stage)
-        elif cfg.text_fusion_layout == "encoder_multi":
-            from .dual_text import DualTextContextUNet
-            architecture = DualTextContextUNet
-            extra.update(encoder_text_stages=cfg.encoder_text_stages,
-                text_routing_mode=cfg.text_routing_mode, text_residual_mode=cfg.text_residual_mode)
-    if cfg.method == "dual_ordinal" and index == 1:
-        from .ordinal_model import OrdinalUNet
-        architecture = OrdinalUNet
+        raise ValueError("Select student1 or teacher1")
     with torch.random.fork_rng(devices=[]):
-        backbone = architecture(num_classes=cfg.num_classes, base_channels=cfg.base_channels,
-                                max_channels=cfg.max_channels, **extra)
-    prefix = f"{collection}.{index}."
+        backbone = build_backbone(cfg)
+    prefix = f"{names[network]}.0."
     state = {key[len(prefix):]: value for key, value in payload["model"].items() if key.startswith(prefix)}
     backbone.load_state_dict(state, strict=True)
     if cfg.reference_condition != 'none':
         backbone.reference_teacher_path = cfg.reference_teacher
         backbone.reference_teacher_sha256 = cfg.reference_teacher_sha256
-    strength = cfg.frequency_strength if cfg.method == "dual_frequency" and index == 1 else 0.0
-    model = SingleNetwork(backbone, strength).requires_grad_(False).eval().to(device)
+    model = SingleNetwork(backbone).requires_grad_(False).eval().to(device)
     return model, cfg, {"network": network, "checkpoint_step": payload["step"],
                         "parameters_loaded": sum(p.numel() for p in model.parameters()),
                         "backbones_loaded": 1, "method": cfg.method, "slice_context": cfg.slice_context,
-                        "case_reference": cfg.case_reference, "context_position": cfg.context_position,
                         "reference_condition": cfg.reference_condition,
                         "reference_sources": cfg.reference_sources,
-                        "reference_teacher_required": cfg.reference_condition != 'none',
-                        "internal_text": cfg.internal_text,
-                        "text_encoder_loaded": False,
-                        "text_provenance": payload.get("text_provenance")}
+                        "reference_teacher_required": cfg.reference_condition != 'none'}
 
 
 @torch.inference_mode()
@@ -187,9 +137,6 @@ def predict_volume(model, array_zyx, plan, image_size, device, batch_size=8, ref
             # ordered, so retain acquisition order while normalizing each plane.
             reverse_slices = 0 in plan["flip_canonical_axes"]
             ordered = canonical[::-1] if reverse_slices else canonical
-            from .case_context import relative_position
-            options = ({'read_position':lambda i:relative_position(i,len(ordered),reverse_slices)}
-                       if getattr(model.backbone,'context_position','none')=='relative' else {})
             read_image = lambda index: prepare_slice(ordered[index], image_size)
             if getattr(model.backbone, 'reference_condition', 'none') != 'none':
                 from .reference_inference import frozen_source_predictions, iter_reference_logits
@@ -209,7 +156,7 @@ def predict_volume(model, array_zyx, plan, image_size, device, batch_size=8, ref
                 reference_counter = WorkCounter(model.backbone)
                 target_started = time.monotonic()
             else:
-                iterator = iter_cached_logits(model.backbone, len(ordered), read_image, device, batch_size, **options)
+                iterator = iter_cached_logits(model.backbone, len(ordered), read_image, device, batch_size)
             for start, logits in iterator:
                 if logits.shape[1] != 20 or not torch.isfinite(logits).all():
                     raise ValueError("Invalid context segmentation logits")
