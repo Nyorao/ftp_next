@@ -2,6 +2,8 @@
 
 依据：`claud_research`（head 4b5a71e）的代码与文档、JOINT-pos 主图（`figures/jointpos_main_20261201/`）、本次检索的 2024–2026 文献，以及一次合成数据估算。**没有训练，没有读 `outputs/`，没有接触 SPIDER 真实数据**（Zenodo 和 Hugging Face 在本环境的网络策略下不可达）。本次新增两个只读脚本：`experiments/resolution_ceiling.py`（真实标签上的分辨率上限，零训练）和 `experiments/simulate_resolution_ceiling.py`（本文第 2 节数字的来源，合成数据）。两者都不在 `engine.snapshot_sources` 里，拉取后不影响任何续训哈希。
 
+> **2026-12-02 更新（真实 valid 标签）**：`resolution_ceiling.py` 已在集群上跑完，结果见第 2.4 节。224 上即使预测完美，现有转换也只剩 85.39% 主 Dice，触发第 2.3 节预先写定的规则：在任何新模块之前先做 A1/A2。A1 的配对推理脚本 `experiments/evaluate_upsampling.py` 已写好，命令见第 2.4 节。
+
 标记：**[已核]** 我在仓库代码或文档原文里确认；**[合成估算]** 来自合成数据，不是 SPIDER；**[文献已读]** 读过相应段落；**[文献部分]** 只读到部分正文或摘要；**[推断]**；**[提案]**。
 
 ---
@@ -107,6 +109,50 @@ python -c "import torch,sys;sys.path.insert(0,'experiments');from resolution_cei
 - 介于两者之间：做 A1（只改推理），不急着重训。
 
 ---
+
+### 2.4 2026-12-02 真实 valid 标签的结果 [用户回传，21 例]
+
+| 网格 | 变体 | 主 Dice 上限 % | 损失 pp | 其中椎体 | 椎管 | 椎间盘 |
+|---|---|---:|---:|---:|---:|---:|
+| 224 | V1 现有管线 | 85.39 | 14.61 | 4.22 | 0.52 | 9.88 |
+| 224 | V2 只改推理（双线性） | 90.35 | 9.65 | 2.85 | 0.35 | 6.45 |
+| 224 | V3 nearest-exact（需重训） | 94.22 | 5.78 | 1.79 | 0.24 | 3.75 |
+| 224 | V4 完美软预测 | 98.90 | 1.10 | 0.31 | 0.03 | 0.76 |
+| 384 | V1 现有管线 | 93.62 | 6.38 | 1.82 | 0.21 | 4.36 |
+| 384 | V3 nearest-exact | 98.71 | 1.29 | 0.40 | 0.05 | 0.85 |
+
+224 V1 下逐类上限：L5/S1 椎间盘 73.26%、L4/L5 74.34%，其余椎间盘 75–83%（T9/T10 只有 1 例，66.23%）；腰椎椎体约 91–92%，椎管 92.58%。
+
+**解读。**
+
+1. **比合成估算更严重。** 历史文档里 A 剩余约 19.84pp 的 Dice 损失中，椎间盘占 11.60pp；现有转换在完美预测下就要丢 14.61pp，其中椎间盘 9.88pp。A 的三种子主 Dice 79.752% 离 224 V1 上限只差约 5.6pp。Dice 损失不能严格相加，这只是量级判断，但“椎间盘差得多主要是模型问题”这一说法不再成立 [推断]。
+2. **组间比较仍然有效。** 所有组用同一条管线，之前的组间差值不受影响；变的是绝对数字和“误差主要在哪里”。在模型自身约 5.6pp 的误差里，SPIDER_126 这类整卷错号的占比相对变大。
+3. **valid 原生切片大多是 384–448 宽**（报告列出的转置后形状有 384×293、384×610、448×448 等），不是第 2.2 节假设的 512。所以 384 网格对部分病例几乎就是原生分辨率，384 的数字不能直接外推到更大的原生切片。
+4. **脚本的一处小误差已修正。** torch 的 `nearest` 用 float32 计算源坐标；回传这次用的是 float64，放大方向上在少数整数点会差一个像素（例如 224→384 的 384 行里有 3 行）。已改为 float32，并在本地对 180–720 与 224/256/320/384/448 之间的 5410 组尺寸逐一与 torch 2.15 核对完全一致。对 85.39% 的影响应在小数点后两位以内 [推断]，重跑可得准确值。
+5. 新增 V5–V7 三种**只改推理**的对齐变体：按训练标签的实际采样位置 `floor(j·in/out)` 做 nearest（V5）或线性插值（V6），或只校正一个常数平均偏移（V7）。在合成数据上它们比 V2 更接近 V3。真实上限可以用同一命令重跑 `resolution_ceiling.py` 得到。
+
+**A1：在现有检查点上配对推理（零训练）。**
+
+```sh
+python experiments/evaluate_upsampling.py \
+  --run A:42=outputs/case_reference_20261112/screen/A/last.pt \
+  --run A:43=outputs/case_reference_followup_20261116/training/seed43/A/last.pt \
+  --run A:44=outputs/case_reference_followup_20261116/training/seed44/A/last.pt \
+  --run JOINT:42=outputs/reference_joint_20261127/training/seed42/JOINT-pos/last.pt \
+  --run JOINT:43=outputs/reference_joint_20261127/training/seed43/JOINT-pos/last.pt \
+  --run JOINT:44=outputs/reference_joint_20261127/training/seed44/JOINT-pos/last.pt \
+  --output-dir outputs/upsampling_paired_20261202
+```
+
+路径按配置里的 `output_dir` 和 `reference_teacher` 写；如果检查点不在这些位置，换成实际路径（需要第 6000 步的 `last.pt`，和之前的比较一致）。脚本对每个检查点跑一次 valid，得到同一 logits 的 V1、V2、V5、V6、V7 五种放大结果，再用现有的 `evaluate_volumes` 跑一遍并断言 V1 与它逐例完全一致，不一致就报错退出。它只读 valid，不读 test，不改 `freqssl/`。本地验证：用仓库 smoketest 的合成数据训练 1 步的 A 和 2 步的 JOINT，V1 与 `evaluate_volumes`、与训练时写出的 `valid_step_*.json` 都一致；网格等于原生尺寸时五种变体都退化为恒等。**没有在真实数据和 GPU 上跑过**，本地用的是 torch 2.15，不是集群的 2.0.1。
+
+输出 `report.md`：每个检查点每种变体的主 Dice、union、椎间盘 Dice、灾难性错号例数，以及相对 V1 的配对差值（按病例 bootstrap）。
+
+**预先写定的判读。**
+
+- 某个只改推理的变体在 A 和 JOINT 的 6 个检查点上主 Dice 都高于 V1，且两组的区间都不跨 0：今后所有评估改用它（对所有组同样适用，论文里作为评估管线说明，不作为贡献）。
+- 只改推理的增益明显小于第 2.4 节同名变体的上限：说明网络并没有学到 floor 采样的偏移，A2（nearest-exact 标签重训）更值得做。
+- A 与 JOINT 的组间差随变体明显改变（例如差值缩小一半以上）：之前的组间结论需要在新管线下重新报告。
 
 ## 3. 四个方向
 

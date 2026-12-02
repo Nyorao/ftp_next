@@ -19,6 +19,19 @@ never images, checkpoints or outputs. Labels are read like ``freqssl/data.py``
                      'nearest-exact'. Needs retraining with these labels.
   V4 area_bilinear   exact box-average one-hot down, bilinear up, argmax: what a
                      perfect soft prediction at that grid could give.
+  V5 aligned_nearest same training labels as V1; upsampling picks, for each
+                     native pixel, the small-grid pixel whose *sampling position*
+                     floor(j * in / out) is nearest. Inference-only; removes the
+                     systematic shift of V1 without retraining.
+  V6 aligned_logit   same, but linear interpolation between the sampling
+                     positions of one-hot probabilities, then argmax.
+                     Inference-only.
+  V7 offset_logit    linear interpolation with one constant correction: native
+                     pixel i reads small-grid coordinate (i + delta) * out / in,
+                     delta = mean offset of the floor sampling positions (about
+                     half a native pixel). Inference-only;
+                     a translation-equivariant network can only learn a constant
+                     offset, so on real networks V7 may beat V6.
 
 Per case it stacks the slices and computes 3D Dice per GT-present class, the
 repo's main Dice (mean over GT-present classes, then over cases) and each
@@ -48,7 +61,8 @@ from PIL import Image
 NAME = re.compile(r"^(SPIDER_\d+)_(\d+)_(\d+)\.png$")
 CLASSES = 20
 GROUPS = {"vertebrae": range(1, 10), "canal": range(10, 11), "discs": range(11, 20)}
-VARIANTS = ("V1_floor_nearest", "V2_nearest_logit", "V3_nearest_exact", "V4_area_bilinear")
+VARIANTS = ("V1_floor_nearest", "V2_nearest_logit", "V3_nearest_exact", "V4_area_bilinear",
+            "V5_aligned_nearest", "V6_aligned_logit", "V7_offset_logit")
 CLASS_NAMES = (
     "background", "L5 vertebra", "L4 vertebra", "L3 vertebra", "L2 vertebra",
     "L1 vertebra", "T12 vertebra", "T11 vertebra", "T10 vertebra", "T9 vertebra",
@@ -57,14 +71,68 @@ CLASS_NAMES = (
 )
 
 
+def _torch_scale(n_in, n_out):
+    # torch computes the scale and the source coordinate in float32; float64
+    # differs at a few exact-integer points when upsampling (e.g. 224 -> 384).
+    return np.float32(n_in) / np.float32(n_out)
+
+
 def floor_index(n_in, n_out):
     """torch.nn.functional.interpolate(mode='nearest') source indices."""
-    return np.minimum(np.floor(np.arange(n_out) * (n_in / n_out)).astype(np.int64), n_in - 1)
+    dst = np.arange(n_out, dtype=np.float32)
+    return np.minimum(np.floor(dst * _torch_scale(n_in, n_out)).astype(np.int64), n_in - 1)
 
 
 def exact_index(n_in, n_out):
     """torch 'nearest-exact' source indices."""
-    return np.minimum(np.floor((np.arange(n_out) + 0.5) * (n_in / n_out)).astype(np.int64), n_in - 1)
+    dst = np.arange(n_out, dtype=np.float32) + np.float32(0.5)
+    return np.minimum(np.floor(dst * _torch_scale(n_in, n_out)).astype(np.int64), n_in - 1)
+
+
+def aligned_nearest_index(n_native, n_small):
+    """For each native index, the small index whose floor-nearest sampling
+    position (floor(j * n_native / n_small)) is closest; ties go to the lower j."""
+    positions = floor_index(n_native, n_small).astype(np.float64)
+    native = np.arange(n_native, dtype=np.float64)
+    right = np.clip(np.searchsorted(positions, native, side="left"), 0, n_small - 1)
+    left = np.clip(right - 1, 0, n_small - 1)
+    choose_left = np.abs(native - positions[left]) <= np.abs(positions[right] - native)
+    return np.where(choose_left, left, right).astype(np.int64)
+
+
+def aligned_linear_matrix(n_native, n_small):
+    """(n_native, n_small) linear interpolation through the floor-nearest
+    sampling positions; constant beyond the first/last position."""
+    positions = floor_index(n_native, n_small).astype(np.float64)
+    native = np.arange(n_native, dtype=np.float64)
+    j0 = np.clip(np.searchsorted(positions, native, side="right") - 1, 0, n_small - 1)
+    j1 = np.minimum(j0 + 1, n_small - 1)
+    gap = positions[j1] - positions[j0]
+    t = np.where(gap > 0, np.clip((native - positions[j0]) / np.where(gap > 0, gap, 1.0), 0.0, 1.0), 0.0)
+    w = np.zeros((n_native, n_small))
+    np.add.at(w, (np.arange(n_native), j0), 1.0 - t)
+    np.add.at(w, (np.arange(n_native), j1), t)
+    return w
+
+
+def offset_linear_matrix(n_native, n_small):
+    """(n_native, n_small) linear interpolation with one constant offset.
+
+    Small pixel j was sampled at floor(j * s), s = n_native / n_small, i.e. on
+    average at j * s - delta with delta = mean(j * s - floor(j * s)) (about 0.5
+    for a non-integer s, 0 for an integer s). Native pixel i therefore reads
+    small coordinate (i + delta) / s, clipped to [0, n_small - 1]."""
+    scale = n_native / n_small
+    j = np.arange(n_small)
+    delta = float(np.mean(j * scale - floor_index(n_native, n_small)))
+    c = np.clip((np.arange(n_native) + delta) / scale, 0.0, n_small - 1.0)
+    j0 = np.minimum(np.floor(c).astype(np.int64), n_small - 1)
+    j1 = np.minimum(j0 + 1, n_small - 1)
+    t = c - j0
+    w = np.zeros((n_native, n_small))
+    np.add.at(w, (np.arange(n_native), j0), 1.0 - t)
+    np.add.at(w, (np.arange(n_native), j1), t)
+    return w
 
 
 def area_matrix(n_in, n_out):
@@ -117,7 +185,8 @@ class Mats:
         key = (kind, n_in, n_out)
         if key not in self.cache:
             fn = {"floor": floor_index, "exact": exact_index, "area": area_matrix,
-                  "bilinear": bilinear_matrix}[kind]
+                  "bilinear": bilinear_matrix, "aligned_nearest": aligned_nearest_index,
+                  "aligned_linear": aligned_linear_matrix, "offset_linear": offset_linear_matrix}[kind]
             self.cache[key] = fn(n_in, n_out)
         return self.cache[key]
 
@@ -137,6 +206,13 @@ def convert(label, size, mats):
                                                           mats.get("exact", size, w))]
     area = (mats.get("area", h, size), mats.get("area", w, size))
     out["V4_area_bilinear"] = soft_argmax(label, bil[0], bil[1], present, down=area)
+    # aligned_* take (native length, small length), unlike the resizers above.
+    out["V5_aligned_nearest"] = small[np.ix_(mats.get("aligned_nearest", h, size),
+                                             mats.get("aligned_nearest", w, size))]
+    lin = (mats.get("aligned_linear", h, size),), (mats.get("aligned_linear", w, size),)
+    out["V6_aligned_logit"] = soft_argmax(small, lin[0], lin[1], small_present)
+    off = (mats.get("offset_linear", h, size),), (mats.get("offset_linear", w, size),)
+    out["V7_offset_logit"] = soft_argmax(small, off[0], off[1], small_present)
     return out
 
 
@@ -215,7 +291,8 @@ def write_report(out, root_split, n_cases, shapes, sizes, class_acc, agg):
              f"数据：`{root_split}` 的标签 PNG，{n_cases} 例；切片形状（转置后）出现过：{sorted(shapes)[:8]}"
              + (" 等" if len(shapes) > 8 else ""), "",
              "V1 = 现有管线（torch nearest 缩小 + nearest 放大）；V2 = 训练不变、推理时把 one-hot/概率双线性放大再 argmax；"
-             "V3 = 两端都用 nearest-exact；V4 = 面积平均缩小 + 双线性放大（完美软预测）。", "",
+             "V3 = 两端都用 nearest-exact；V4 = 面积平均缩小 + 双线性放大（完美软预测）；"
+             "V5/V6 = 训练不变、推理时按训练标签的采样位置对齐后再 nearest / 线性放大；V7 = 线性放大加一个常数偏移校正（采样位置的平均偏移）。", "",
              "## 主 Dice 上限（病例内对 GT 存在类平均，再对病例平均）", "",
              "| 网格 | 变体 | 主 Dice % | union % | Dice 损失 pp | 其中椎体 | 椎管 | 椎间盘 |",
              "|---|---|---:|---:|---:|---:|---:|---:|"]
@@ -237,7 +314,7 @@ def write_report(out, root_split, n_cases, shapes, sizes, class_acc, agg):
         lines.append(f"| {CLASS_NAMES[c]} | " + " | ".join(cells) + " |")
     lines += ["", "## 怎么读", "",
               "- 对照历史文档：A 的主 Dice 损失约 19.84pp，其中椎间盘 11.60pp。V1 在 224 上的损失就是**现有管线即使预测完美也会丢掉的部分**。",
-              "- V2 − V1 是只改推理（logit 双线性放大）能拿回的上限；V3/V4 − V1 需要改训练标签的生成方式；384 − 224 是提高输入分辨率的上限。",
+              "- V2、V5、V6、V7 − V1 是只改推理能拿回的上限；V3/V4 − V1 需要改训练标签的生成方式；384 − 224 是提高输入分辨率的上限。",
               "- 这里是上限，不是预测：真实网络在 V2/V3 下未必拿到全部差值，需要在 JOINT/A 检查点上配对推理确认。"]
     (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
