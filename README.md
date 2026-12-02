@@ -22,7 +22,7 @@
 
 ## 2026-12-02 整理
 
-`main` 和 `claud_research` 只保留 JOINT-pos 主线：A、KV-pos、NB-pos、JOINT-pos 的训练、缓存、评估、推理和汇总。以下内容已删除，代码在标签 **`pre-jointpos-cleanup-20261202`** 上（`git checkout pre-jointpos-cleanup-20261202 -- <路径>` 取回）：
+`main` 和 `claud_research` 只保留 JOINT-pos 主线：A、KV-pos、NB-pos、JOINT-pos 的训练、缓存、评估、推理和汇总。以下内容已删除，代码在整理前的提交 **`0061779`** 上（标签 `pre-jointpos-cleanup-20261202` 指向它；用 `git checkout 0061779 -- <路径>` 取回）：
 
 - 历史 FTP v2（`trainer.py`、`dataset.py`、`config.py`、`losses.py`、`model/`、`prompt_teacher/`）。
 - 频率双学生与其他双学生方法、OAR 序数分支、N7 等文本分支、提示教师、病例上下文 B/C。
@@ -177,5 +177,5 @@ python -m pytest -q tests/smoketest.py              # 正式训练前
 - 总结：[docs 目录总结（12-01）](docs/docs_summary_20261201.md)，含 11-12 之前已删文档的结论和取回方法。
 - 参考分支：[KV-pos 的来源（参考条件 v2）](docs/reference_conditioning_20261125.md)、[前后片 + 病例参考片联合（JOINT-pos）](docs/reference_joint_20261127.md)、[合并为单分支（MERGE-pos，未采用）](docs/reference_merge_20261201.md)、[文献新颖性核查](docs/reference_novelty_20261201.md)
 - 规划：[下一步模块](docs/next_modules_20261202.md)、[历史方向排序](docs/history_directions_20261201.md)、[创新路线图](docs/innovation_roadmap_20261127.md)、[ContextUNet 多源与少标注](docs/contextunet_multisource_lowlabel_20261130.md)、[两个新模块 TODO](docs/todo_two_modules_20261127.md)
-- 更早的方案（N7 文本、病例上下文 B/C）：[N7 架构与损失调研](docs/architecture_and_loss_research_20261112.md)、[病例参考片](docs/case_reference_20261112.md)、[补充实验](docs/case_reference_followup_20261116.md)。这些文档提到的代码已删除，见标签 `pre-jointpos-cleanup-20261202`。
+- 更早的方案（N7 文本、病例上下文 B/C）：[N7 架构与损失调研](docs/architecture_and_loss_research_20261112.md)、[病例参考片](docs/case_reference_20261112.md)、[补充实验](docs/case_reference_followup_20261116.md)。这些文档提到的代码已删除，在提交 `0061779` 上。
 - 主图：[`figures/jointpos_main_20261201/`](figures/jointpos_main_20261201)。
