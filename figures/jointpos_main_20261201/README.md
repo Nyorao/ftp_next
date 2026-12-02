@@ -49,44 +49,44 @@ node figures/jointpos_main_20261201/render.js
 
 ## 图中模块与代码对应
 
-行号以本图提交时的 `claud_research`（e73565a）为准。下表未列出的文件与 KV-pos 版 README 的行号相同（`freqssl/data.py`、`models.py`、`slice_context.py`、`objectives.py`、`augment.py`、`engine.py`、`evaluation.py`、`inference.py` 自 5a48c26 起没有改动）。
+行号已按 2026-12-02 的代码整理更新（图本身未变；整理前的行号见本文件在 720edd4 的版本）。
 
 | 图中模块 | 代码位置 | 说明 |
 |---|---|---|
-| (a) Unlabeled / Labeled triplets | `freqssl/data.py:103-120`、`:225-270`、`:288` | `[i-1, i, i+1]`，体积两端复制端点片；batch 8 = 4 标注 + 4 未标注 |
-| (a) Weak view | `freqssl/data.py:134-161`、`:200-204`；`freqssl/reference_data.py:210`、`:243-244` | 只有几何增强；目标片、病例片、前后片用同一仿射 |
-| (a) Strong view / CutMix *M* / Target CutMix | `freqssl/augment.py:6-44`；`freqssl/reference_training.py:42`、`:61-69` | CutMix 只作用于未标注样本，教师概率用同一矩形和同一供体 |
-| (a) Confidence filter + Masked CE | `freqssl/objectives.py:91-125`；`freqssl/reference_training.py:74-75` | 前景阈值 0.8；背景阈值 0.95、权重 0.25 |
-| (a) 0.5 CE + 0.5 Dice | `freqssl/objectives.py:65-88`；`freqssl/reference_training.py:73` | |
-| (a) *L* = *L*<sub>sup</sub> + λ(t) *L*<sub>u</sub> | `freqssl/reference_training.py:76-78`；`freqssl/objectives.py:153-161` | |
-| (a) EMA teacher / EMA update | `freqssl/models.py:227-229`、`:288-306`；`freqssl/reference_training.py:39-40`、`:97-102` | AdamW 只更新学生，教师由 EMA 得到 |
-| (a) Reference slices：*r* | `freqssl/reference_data.py:37-50`、`:181-186` | 同病例另一片；训练时从前景面积 ≥ 最大值 10% 的片中随机取，验证/部署取冻结 A 预测椎管面积最大的片 |
-| (a) Reference slices：*x*<sub>i±1</sub> | `freqssl/reference_data.py:226-227`、`:230-252` | 目标片的前后片；在体积两端缺失时图像、概率、有效性都为 0，不复制 |
-| (a) Frozen A → *P* | `freqssl/reference_data.py:104-149`（训练缓存）；`freqssl/reference_inference.py:113-136`（部署在线计算）；`JOINT-pos.yaml:16-17` | 同种子 A 的 teacher1，不带参考条件，无梯度 |
-| (a) 两个参考输入（*r*, *P*<sub>r</sub>）与（*x*<sub>i±1</sub>, *P*<sub>i±1</sub>） | `freqssl/reference_training.py:31`、`:34-37`；`freqssl/reference_conditioning.py:358-360` | 两组输入分别进入两个分支，不合并 |
-| (a) Inference: EMA teacher + frozen A | `freqssl/config.py:260-262`；`freqssl/inference.py:197-206`；`freqssl/reference_inference.py:21`、`:95-100` | |
-| (b) Shared encoder、Center only、CRF2–4 | `freqssl/models.py:90`、`:112-125`；`freqssl/slice_context.py:13-33`；`freqssl/reference_conditioning.py:318-319`、`:354-355` | 与 A 相同 |
-| (b) JOINT-pos（1/8、1/16） | `freqssl/reference_conditioning.py:322-348` | 两个残差依次加在同一个 CRF 输出 `original` 上（`:343-347`），两个分支的查询都读 `original` |
-| (b) Mask encoder（*r*, *P*<sub>r</sub>） | `freqssl/reference_conditioning.py:36-57`、`:205-212`、`:230-258` | 病例分支，模块名 `mask_encoder` |
-| (b) Mask encoder（*x*<sub>i±1</sub>, *P*<sub>i±1</sub>） | `freqssl/reference_conditioning.py:216-228`、`:260-306` | 前后片分支，独立的 `neighbor_mask_encoder`；两张前后片按 AP 方向拼成一个库（`:278-294`） |
-| (b) Decoder、1×1 head | `freqssl/models.py:68-77`、`:100`、`:127-131` | |
-| (c) LN + Linear + PE → *Q* | `freqssl/reference_conditioning.py:78-79`、`:152` | 每个分支有自己的 LN 和 Linear |
-| (c) *K*: SI position | `freqssl/reference_conditioning.py:16-19`、`:30-33`、`:153-161` | 病例分支走 `:160-161`（编码器内容 ×0 + PE）；前后片分支走 `:158`（只有 PE） |
-| (c) Mask encoder + Linear → *V* | `freqssl/reference_conditioning.py:81`、`:162` | |
-| (c) Case / Neighbor attention：\|Δs\| ≤ w、4 heads、row bias | `freqssl/reference_conditioning.py:74-77`、`:84-85`、`:97-146`；`JOINT-pos.yaml:19-21` | w：1/8 层 2 行，1/16 层 1 行；每个样本只看自己的库 |
-| (c) 1×1 conv、× tanh(*g*<sub>1</sub>)、× tanh(*g*<sub>2</sub>)、⊕ | `freqssl/reference_conditioning.py:82-83`、`:164`、`:343-347` | 两个门的初值都为 0 |
-| 配置开关 | `JOINT-pos.yaml:22`；`freqssl/config.py:140-146`；`freqssl/reference_conditioning.py:179` | `reference_sources: case_neighbors` |
+| (a) Unlabeled / Labeled triplets | `freqssl/data.py:95-112`、`:194-239`、`:257` | `[i-1, i, i+1]`，体积两端复制端点片；batch 8 = 4 标注 + 4 未标注 |
+| (a) Weak view | `freqssl/data.py:122-149`、`:181-182`；`freqssl/reference_data.py:197`、`:226-227` | 只有几何增强；目标片、病例片、前后片用同一仿射 |
+| (a) Strong view / CutMix *M* / Target CutMix | `freqssl/augment.py:6-44`；`freqssl/reference_training.py:34`、`:43-50` | CutMix 只作用于未标注样本，教师概率用同一矩形和同一供体 |
+| (a) Confidence filter + Masked CE | `freqssl/objectives.py:87-113`；`freqssl/reference_training.py:55-56` | 前景阈值 0.8；背景阈值 0.95、权重 0.25 |
+| (a) 0.5 CE + 0.5 Dice | `freqssl/objectives.py:61-84`；`freqssl/reference_training.py:54` | |
+| (a) *L* = *L*<sub>sup</sub> + λ(t) *L*<sub>u</sub> | `freqssl/reference_training.py:57-59`；`freqssl/objectives.py:105-114` | |
+| (a) EMA teacher / EMA update | `freqssl/models.py:145-147`、`:173-191`；`freqssl/reference_training.py:31-32`、`:64-67` | AdamW 只更新学生，教师由 EMA 得到 |
+| (a) Reference slices：*r* | `freqssl/reference_data.py:37-50`、`:185-188` | 同病例另一片；训练时从前景面积 ≥ 最大值 10% 的片中随机取，验证/部署取冻结 A 预测椎管面积最大的片 |
+| (a) Reference slices：*x*<sub>i±1</sub> | `freqssl/reference_data.py:209-210`、`:213-235` | 目标片的前后片；在体积两端缺失时图像、概率、有效性都为 0，不复制 |
+| (a) Frozen A → *P* | `freqssl/reference_data.py:104-149`（训练缓存）；`freqssl/reference_inference.py:112-134`（部署在线计算）；`JOINT-pos.yaml:11-12` | 同种子 A 的 teacher1，不带参考条件，无梯度 |
+| (a) 两个参考输入（*r*, *P*<sub>r</sub>）与（*x*<sub>i±1</sub>, *P*<sub>i±1</sub>） | `freqssl/reference_training.py:25`、`:26-29`；`freqssl/reference_conditioning.py:312-314` | 两组输入分别进入两个分支，不合并 |
+| (a) Inference: EMA teacher + frozen A | `freqssl/config.py:157-159`；`freqssl/inference.py:144-153`；`freqssl/reference_inference.py:26`、`:94-99` | |
+| (b) Shared encoder、Center only、CRF2–4 | `freqssl/models.py:67`、`:89-102`；`freqssl/slice_context.py:13-33`；`freqssl/reference_conditioning.py:275-276`、`:308-309` | 与 A 相同 |
+| (b) JOINT-pos（1/8、1/16） | `freqssl/reference_conditioning.py:279-302` | 两个残差依次加在同一个 CRF 输出 `original` 上（`:297-301`），两个分支的查询都读 `original` |
+| (b) Mask encoder（*r*, *P*<sub>r</sub>） | `freqssl/reference_conditioning.py:38-59`、`:173-177`、`:195-215` | 病例分支，模块名 `mask_encoder` |
+| (b) Mask encoder（*x*<sub>i±1</sub>, *P*<sub>i±1</sub>） | `freqssl/reference_conditioning.py:181-193`、`:217-263` | 前后片分支，独立的 `neighbor_mask_encoder`；两张前后片按 AP 方向拼成一个库（`:235-251`） |
+| (b) Decoder、1×1 head | `freqssl/models.py:45-54`、`:77`、`:104-108` | |
+| (c) LN + Linear + PE → *Q* | `freqssl/reference_conditioning.py:74-75`、`:126` | 每个分支有自己的 LN 和 Linear |
+| (c) *K*: SI position | `freqssl/reference_conditioning.py:22-25`、`:32-35`、`:127-135` | 病例分支走 `:134-135`（编码器内容 ×0 + PE）；前后片分支走 `:129`（只有 PE） |
+| (c) Mask encoder + Linear → *V* | `freqssl/reference_conditioning.py:77`、`:136` | |
+| (c) Case / Neighbor attention：\|Δs\| ≤ w、4 heads、row bias | `freqssl/reference_conditioning.py:72-73`、`:80-81`、`:89-119`；`JOINT-pos.yaml:14-16` | w：1/8 层 2 行，1/16 层 1 行；每个样本只看自己的库 |
+| (c) 1×1 conv、× tanh(*g*<sub>1</sub>)、× tanh(*g*<sub>2</sub>)、⊕ | `freqssl/reference_conditioning.py:78-79`、`:138`、`:297-301` | 两个门的初值都为 0 |
+| 配置开关 | `JOINT-pos.yaml:17`；`freqssl/config.py:119-122`；`freqssl/reference_conditioning.py:147`、`:165-169` | `reference_sources: case_neighbors` |
 
 ## 图里没有画的代码细节
 
-- CutMix 区域内，学生的两个分支都改用供体样本的库（`reference_conditioning.py:335-342`）。
-- 学生端的病例片和两张前后片各自做独立的强视图增强，教师端不做（`reference_training.py:43-50`）。
-- 没有合法参考位置的查询，残差被置零（`reference_conditioning.py:166-170`），两个分支各自处理。
-- 病例分支仍会先对 *r* 做一次编码器前向，再把内容乘 0（`reference_conditioning.py:243`、`:161`），对输出无影响，但多花算力；前后片分支不跑这一步（`:158`）。
+- CutMix 区域内，学生的两个分支都改用供体样本的库（`reference_conditioning.py:289-296`）。
+- 学生端的病例片和两张前后片各自做独立的强视图增强，教师端不做（`reference_training.py:35-42`）。
+- 没有合法参考位置的查询，残差被置零（`reference_conditioning.py:139-144`），两个分支各自处理。
+- 病例分支仍会先对 *r* 做一次编码器前向，再把内容乘 0（`reference_conditioning.py:202`、`:134-135`），对输出无影响，但多花算力；前后片分支不跑这一步（`:129`）。
 - 两张前后片的键完全相同（同一 SI 图，没有来源区分），所以在同一 SI 行上两者的注意力权重相等，分支输出相当于两张前后片 *V* 的平均，分不出 i−1 和 i+1。
-- 前后片分支的初始化用独立随机流（`reference_conditioning.py:216-225`、`:181`），使 NB-pos 与 JOINT-pos 的前后片分支初值相同。
-- 部署时每张片的前后片 *V* 只算一次并缓存复用（`reference_inference.py:28-41`、`:88-99`）。
-- 训练日志记录两个分支每层的 tanh(*g*)（`reference_training.py:111-115`）。
+- 前后片分支的初始化用独立随机流（`reference_conditioning.py:183-190`、`:149`），使 NB-pos 与 JOINT-pos 的前后片分支初值相同。
+- 部署时每张片的前后片 *V* 只算一次并缓存复用（`reference_inference.py:33-46`、`:87-98`）。
+- 训练日志记录两个分支每层的 tanh(*g*)（`reference_training.py:72-75`）。
 
 ## 需要注意的问题
 

@@ -12,7 +12,7 @@ from .engine import load_model, run_experiment, seed_everything, write_json
 from .evaluation import evaluate_volumes, prepare_validation
 
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "configs/v3/dual_frequency.yaml"
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "configs/v3/reference_joint/seed42/JOINT-pos.yaml"
 
 
 def resolve_device(value):
@@ -20,7 +20,7 @@ def resolve_device(value):
 
 
 def train_main(argv=None):
-    parser = argparse.ArgumentParser(description="Independent students with reciprocal EMA pseudo supervision")
+    parser = argparse.ArgumentParser(description="Mean Teacher A and its reference arms (KV-pos, NB-pos, JOINT-pos)")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--output-dir")
@@ -28,7 +28,7 @@ def train_main(argv=None):
     parser.add_argument("--slice-context", choices=("none", "mean", "adaptive"))
     parser.add_argument("--resume", type=Path, help="Resume last.pt with the identical saved protocol")
     parser.add_argument("--stop-after", type=int, help="Pause after N more steps without changing the LR schedule")
-    parser.add_argument("--smoke-test", action="store_true", help="8 real-data steps including cross supervision, then complete valid 3D")
+    parser.add_argument("--smoke-test", action="store_true", help="8 real-data steps including pseudo supervision, then complete valid 3D")
     for name in ("max-steps", "eval-every", "seed", "batch-size", "labeled-bs", "num-workers", "base-channels", "image-size"):
         parser.add_argument("--" + name, type=int)
     args = parser.parse_args(argv)

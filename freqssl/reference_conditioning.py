@@ -1,7 +1,13 @@
-"""Case-isolated, SI-windowed image/mask conditioning after the original CRF.
+"""SI-windowed position-key reference branches after A's triplet CRF.
+
+KV-pos: one case reference slice (frozen-A probabilities + image) per sample.
+NB-pos: slices i-1 and i+1 of the target, with their frozen-A probabilities.
+JOINT-pos: both branches, each with its own mask encoder, attention and gates;
+their residuals are added to the same stride-8/16 CRF features.
 
 Spatial axes are (AP, SI). Coordinates are normalized *unaugmented* SI pixel
 centres, transported with the image, not row numbers in the augmented tensor.
+Keys are positional encodings of SI only; values come from the mask encoder.
 """
 import math
 
@@ -17,10 +23,6 @@ def si_coordinates(batch, shape, device=None):
     h, w = shape
     y = (torch.arange(w, device=device, dtype=torch.float32) + .5) / w
     return y[None, None, None].expand(batch, 1, h, w).clone()
-
-
-def row_prior(probabilities):
-    return probabilities.mean(-2, keepdim=True).expand_as(probabilities)
 
 
 def spatial_resize(value, shape):
@@ -57,23 +59,17 @@ class MaskEncoder(nn.Module):
         return values
 
 
-class RowFiLM(nn.Module):
-    def __init__(self, channels):
-        super().__init__()
-        self.adapter = nn.Sequential(nn.Conv2d(20, 32, 1), nn.ReLU(), nn.Conv2d(32, 2 * channels, 1))
-        nn.init.zeros_(self.adapter[-1].weight)
-        nn.init.zeros_(self.adapter[-1].bias)
-
-    def forward(self, query, prior, valid):
-        alpha, beta = self.adapter(prior).chunk(2, 1)
-        return (query * alpha + beta) * valid
-
-
 class RowWindowAttention(nn.Module):
-    """Gather only eligible keys; the dense path exists solely as a test oracle."""
-    def __init__(self, channels, window, position_only=False, dimension=128, heads=4):
+    """Position-key attention over the keys within +-window SI rows.
+
+    ``key_norm``/``key`` never change the output (see ``forward``); they are
+    kept so that the initialization stream, the AdamW update set and the
+    checkpoint keys of the trained KV-pos/NB-pos/JOINT-pos runs are unchanged.
+    They are also counted in the parameter totals of those runs.
+    """
+    def __init__(self, channels, window, dimension=128, heads=4):
         super().__init__()
-        self.window, self.position_only = window, position_only
+        self.window = window
         self.dimension, self.heads, self.head_dim = dimension, heads, dimension // heads
         self.query_norm, self.key_norm = nn.LayerNorm(channels), nn.LayerNorm(channels)
         self.query = nn.Linear(channels, dimension, bias=False)
@@ -83,8 +79,6 @@ class RowWindowAttention(nn.Module):
         self.gate = nn.Parameter(torch.zeros(()))
         bias = -.5 * (torch.arange(-window, window + 1).float() / window).square()
         self.row_bias = nn.Parameter(bias[None].repeat(heads, 1))
-        self.observe = False
-        self.observations = []
         self.attention_macs = 0
 
     def _bias(self, delta):
@@ -94,24 +88,20 @@ class RowWindowAttention(nn.Module):
         fraction = index - lower
         return self.row_bias[:, lower] * (1 - fraction) + self.row_bias[:, upper] * fraction
 
-    def attend(self, q, k, v, qy, ky, qvalid, kvalid, rows, dense=False):
+    def attend(self, q, k, v, qy, ky, qvalid, kvalid, rows):
         # Each batch element owns a reference bank. No cross-patient softmax.
-        outputs, observations = [], []
+        outputs = []
         for batch in range(len(q)):
             order = torch.argsort(ky[batch], stable=True)
             sy = ky[batch, order]
             query_y = qy[batch]
-            if dense:
-                indices = order[None].expand(len(query_y), -1)
-                slots = torch.ones_like(indices, dtype=torch.bool)
-            else:
-                radius = (self.window + 1e-5) / rows
-                left = torch.searchsorted(sy.contiguous(), (query_y - radius).contiguous())
-                right = torch.searchsorted(sy.contiguous(), (query_y + radius).contiguous(), right=True)
-                width = max(1, int((right - left).max()))
-                offset = torch.arange(width, device=q.device)[None]
-                slots = offset < (right - left)[:, None]
-                indices = order[(left[:, None] + offset).clamp_max(len(sy) - 1)]
+            radius = (self.window + 1e-5) / rows
+            left = torch.searchsorted(sy.contiguous(), (query_y - radius).contiguous())
+            right = torch.searchsorted(sy.contiguous(), (query_y + radius).contiguous(), right=True)
+            width = max(1, int((right - left).max()))
+            offset = torch.arange(width, device=q.device)[None]
+            slots = offset < (right - left)[:, None]
+            indices = order[(left[:, None] + offset).clamp_max(len(sy) - 1)]
             delta = (ky[batch, indices] - query_y[:, None]) * rows
             legal = slots & (delta.abs() <= self.window + 1e-5)
             legal &= (kvalid[batch, indices] > .999) & (qvalid[batch, :, None] > .999)
@@ -127,53 +117,31 @@ class RowWindowAttention(nn.Module):
             output = torch.einsum("hqk,qkhd->qhd", weights, value).flatten(1)
             outputs.append(output)
             self.attention_macs += 2 * len(query_y) * indices.shape[1] * self.dimension
-            if self.observe:
-                with torch.no_grad():
-                    bins = delta.round().long().clamp(-self.window, self.window) + self.window
-                    mass = weights.new_zeros(self.heads, 2 * self.window + 1)
-                    uniform = legal.to(weights.dtype) / legal.sum(-1, keepdim=True).clamp_min(1)
-                    null_mass = weights.new_zeros(2 * self.window + 1)
-                    null_mass.scatter_add_(0, bins.flatten(), uniform.flatten())
-                    for head in range(self.heads):
-                        mass[head].scatter_add_(0, bins.flatten(), weights[head].flatten())
-                    n = int(legal.any(-1).sum())
-                    entropy = -(weights * weights.clamp_min(1e-12).log()).sum(-1)
-                    observations.append(dict(mass=mass.cpu().tolist(), uniform_mass=null_mass.cpu().tolist(),
-                        queries=n, mean_abs_delta=(weights * delta.abs()[None]).sum((1, 2)).cpu().tolist(),
-                        entropy_sum=entropy.sum(-1).cpu().tolist()))
-        if self.observe:
-            self.observations.extend(observations)
         return torch.stack(outputs)
 
-    def forward(self, feature, key_image, value_mask, qsi, ksi, qvalid, kvalid, dense=False):
+    def forward(self, feature, key_image, value_mask, qsi, ksi, qvalid, kvalid):
         b, c, h, w = feature.shape
         flatten = lambda x: x.flatten(2).transpose(1, 2)
         qy, ky = qsi.flatten(1), ksi.flatten(1)
         q = self.query(self.query_norm(flatten(feature))) + position_encoding(qy * w, self.dimension)
         if key_image is None:
-            # Position-only keys never read appearance. The original
-            # `content * 0. + PE` path is kept below, bit for bit, for KV-pos.
-            if not self.position_only:
-                raise ValueError("Image keys require a key image")
+            # Neighbour branch: keys are SI positions only.
             k = position_encoding(ky * w, self.dimension)
         else:
+            # Case branch (KV-pos): the key projection of the reference
+            # features is multiplied by zero, so keys are again SI positions
+            # only. Kept bit for bit; see the class docstring.
             content = self.key(self.key_norm(flatten(key_image)))
-            k = content * (0. if self.position_only else 1.) + position_encoding(ky * w, self.dimension)
+            k = content * 0. + position_encoding(ky * w, self.dimension)
         v = self.value(flatten(value_mask))
-        result = self.attend(q, k, v, qy, ky, qvalid.flatten(1), kvalid.flatten(1), w, dense)
+        result = self.attend(q, k, v, qy, ky, qvalid.flatten(1), kvalid.flatten(1), w)
         residual = self.gate.tanh() * self.output(result.transpose(1, 2).reshape(b, self.dimension, h, w))
         # output has a bias; no eligible bank must still produce exactly zero.
         with torch.no_grad():
             key_y = ky.masked_fill(kvalid.flatten(1) <= .999, float('inf'))
             distance = (qy[:, :, None] - key_y[:, None]).abs().amin(-1)
             available = ((distance * w <= self.window + 1e-5) & (qvalid.flatten(1) > .999)).reshape(b, 1, h, w)
-        residual = residual * available
-        if self.observe:
-            self.observations[-b:] = [dict(obs, gate=float(self.gate.detach().tanh()),
-                residual_rms_ratio=float(residual[i].detach().square().mean().sqrt() /
-                    feature[i].detach().square().mean().sqrt().clamp_min(1e-8)))
-                for i, obs in enumerate(self.observations[-b:])]
-        return residual
+        return residual * available
 
 
 REFERENCE_SOURCES = ("case", "neighbors", "case_neighbors")
@@ -184,19 +152,18 @@ NEIGHBOR_INIT_OFFSET = 7919
 class ReferenceContextUNet(ContextUNet):
     """A's triplet CRF plus SI-windowed reference banks at stride 8/16.
 
-    ``reference_sources`` chooses the banks: ``case`` is the original single
-    case reference (unchanged modules, parameter names and arithmetic);
-    ``neighbors`` is a separate position-key bank built from slices i-1 and
-    i+1; ``case_neighbors`` adds both residuals to the same CRF output.
+    ``reference_sources`` chooses the banks: ``case`` (KV-pos) is one case
+    reference slice; ``neighbors`` (NB-pos) is a separate bank built from
+    slices i-1 and i+1; ``case_neighbors`` (JOINT-pos) adds both residuals to
+    the same CRF output.
     """
+    reference_condition = "position"
+
     def __init__(self, num_classes, base_channels, max_channels, mode="adaptive",
-                 reference_condition="kv", reference_windows=(2, 1), reference_sources="case"):
+                 reference_windows=(2, 1), reference_sources="case"):
         super().__init__(num_classes, base_channels, max_channels, mode)
         if reference_sources not in REFERENCE_SOURCES:
             raise ValueError("Unknown reference_sources")
-        if reference_sources != "case" and reference_condition != "position":
-            raise ValueError("Neighbour references are implemented for position-only keys")
-        self.reference_condition = reference_condition
         self.reference_sources = reference_sources
         self.uses_case_reference = reference_sources in ("case", "case_neighbors")
         self.uses_neighbor_reference = reference_sources in ("neighbors", "case_neighbors")
@@ -205,11 +172,9 @@ class ReferenceContextUNet(ContextUNet):
         channels = [self.widths[k] for k in (3, 4)]
         if self.uses_case_reference:
             with torch.random.fork_rng(devices=[]):
-                self.mask_encoder = None if reference_condition == "row" else MaskEncoder(channels)
+                self.mask_encoder = MaskEncoder(channels)
                 self.reference_adapters = nn.ModuleList(
-                    RowFiLM(c) if reference_condition == "row" else
-                    RowWindowAttention(c, w, reference_condition == "position")
-                    for c, w in zip(channels, reference_windows))
+                    RowWindowAttention(c, w) for c, w in zip(channels, reference_windows))
         else:
             self.mask_encoder = None
             self.reference_adapters = nn.ModuleList()
@@ -225,36 +190,28 @@ class ReferenceContextUNet(ContextUNet):
                 torch.random.default_generator.manual_seed(seed + NEIGHBOR_INIT_OFFSET)
                 self.neighbor_mask_encoder = MaskEncoder(channels)
                 self.neighbor_adapters = nn.ModuleList(
-                    RowWindowAttention(c, w, position_only=True) for c, w in zip(channels, reference_windows))
+                    RowWindowAttention(c, w) for c, w in zip(channels, reference_windows))
 
-    def prepare_reference(self, image, probabilities, si, valid, prior=None, encoded=None):
+    def prepare_reference(self, image, probabilities, si, valid, encoded=None):
         if image.ndim != 4 or image.shape[1] != 1 or probabilities.shape != (len(image), 20, *image.shape[-2:]):
             raise ValueError("Reference image/probability shape mismatch")
         if si.shape != image.shape or valid.shape != image.shape:
             raise ValueError("Reference coordinates/validity must align with its image")
         if not all(torch.isfinite(v).all() for v in (image, probabilities, si, valid)):
             raise ValueError("Nonfinite reference input")
-        if self.mask_encoder is None:
-            if prior is None:
-                prior = row_prior(probabilities)
-            shapes = [(image.shape[-2] // s, image.shape[-1] // s) for s in (8, 16)]
-            keys = values = [None, None]
+        keys = (self.encode(image) if encoded is None else encoded)[3:]
+        if self.training:
+            values = self.mask_encoder(image, probabilities)
         else:
-            keys = (self.encode(image) if encoded is None else encoded)[3:]
-            if self.training:
-                values = self.mask_encoder(image, probabilities)
-            else:
-                chunks = []
-                for start in range(0, len(image), self.inference_microbatch):
-                    im, pr = image[start:start+self.inference_microbatch], probabilities[start:start+self.inference_microbatch]
-                    n = len(im)
-                    im = self._pad(im); pr = self._pad(pr)
-                    chunks.append([v[:n] for v in self.mask_encoder(im, pr)])
-                values = [torch.cat([chunk[k] for chunk in chunks]) for k in range(2)]
-            shapes = [v.shape[-2:] for v in keys]
-        return [dict(key=key, value=value, si=spatial_resize(si, shape),
-                     valid=spatial_resize(valid, shape),
-                     prior=spatial_resize(prior, shape) if prior is not None else None)
+            chunks = []
+            for start in range(0, len(image), self.inference_microbatch):
+                im, pr = image[start:start+self.inference_microbatch], probabilities[start:start+self.inference_microbatch]
+                n = len(im)
+                im = self._pad(im); pr = self._pad(pr)
+                chunks.append([v[:n] for v in self.mask_encoder(im, pr)])
+            values = [torch.cat([chunk[k] for chunk in chunks]) for k in range(2)]
+        shapes = [v.shape[-2:] for v in keys]
+        return [dict(key=key, value=value, si=spatial_resize(si, shape), valid=spatial_resize(valid, shape))
                 for key, value, shape in zip(keys, values, shapes)]
 
     def encode_neighbor_values(self, image, probabilities):
@@ -324,9 +281,6 @@ class ReferenceContextUNet(ContextUNet):
             shape = original.shape[-2:]
             qsi, qvalid = spatial_resize(query_si, shape), spatial_resize(query_valid, shape)
             def case_residual(reference, si, valid):
-                if self.reference_condition == "row":
-                    support = ((reference["valid"] > .999) & (valid > .999)).to(original.dtype)
-                    return self.reference_adapters[offset](original, reference["prior"], support)
                 return self.reference_adapters[offset](original, reference["key"], reference["value"],
                     si, reference["si"], valid, reference["valid"])
             def neighbor_residual(reference, si, valid):
@@ -356,7 +310,7 @@ class ReferenceContextUNet(ContextUNet):
         if reference is None:
             return self.context_features(triplets)
         bank = (self.prepare_reference(reference["image"], reference["probabilities"],
-            reference["si"], reference["valid"], reference.get("prior")) if self.uses_case_reference else None)
+            reference["si"], reference["valid"]) if self.uses_case_reference else None)
         neighbors = self.prepare_neighbors(reference) if self.uses_neighbor_reference else None
         if not self.training:
             if reference.get('donor') is not None:

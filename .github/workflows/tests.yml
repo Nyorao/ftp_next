@@ -7,7 +7,7 @@ on:
 
 jobs:
   cpu:
-    # Synthetic CPU tests cover v3 startup, data isolation, and volume scoring.
+    # Synthetic CPU tests: A/KV-pos/NB-pos/JOINT-pos startup and resume, data isolation, volume scoring.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -19,6 +19,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install torch==2.0.1 --index-url https://download.pytorch.org/whl/cpu
-          pip install "numpy<2" Pillow PyYAML scipy SimpleITK "monai<1.4" MedPy matplotlib pytest
+          pip install "numpy<2" Pillow PyYAML scipy SimpleITK matplotlib pytest
       - name: Run tests
         run: python -m pytest -q tests

@@ -19,7 +19,7 @@ node figures/kvpos_main_20261130/render.js   # 需要 Node 与 playwright
 
 ## 图中模块与代码对应
 
-行号以 `claud_research` 分支提交本图时的代码为准。
+行号以 `claud_research` 分支提交本图时的代码（5a48c26）为准。2026-12-02 代码整理后行号已不再对应；当前代码位置见 [JOINT-pos 主图的对应表](../jointpos_main_20261201/README.md)（KV-pos 即其中的病例分支）。
 
 | 图中模块 | 代码位置 | 说明 |
 |---|---|---|

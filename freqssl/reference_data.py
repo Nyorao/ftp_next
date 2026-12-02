@@ -10,7 +10,7 @@ from torch.nn import functional as F
 from torch.utils.data import Dataset
 
 from .data import _case_id, _read_transposed
-from .reference_conditioning import row_prior, si_coordinates
+from .reference_conditioning import si_coordinates
 
 
 def file_hash(path):
@@ -111,7 +111,7 @@ def build_prediction_cache(checkpoint, dataset, destination, device='cpu', batch
     (destination / 'probabilities').mkdir()
     started = time.monotonic()
     model, cfg, receipt = load_single_network(checkpoint, device, 'teacher1')
-    if cfg.slice_context != 'adaptive' or cfg.case_reference != 'none' or cfg.context_position != 'none' or cfg.reference_condition != 'none':
+    if cfg.slice_context != 'adaptive' or cfg.reference_condition != 'none':
         raise ValueError('Reference source must be the unconditioned A model')
     if tuple(dataset.image_size) != (cfg.image_size, cfg.image_size):
         raise ValueError('Reference source preprocessing resolution differs')
@@ -150,11 +150,16 @@ def build_prediction_cache(checkpoint, dataset, destination, device='cpu', batch
 
 
 class ReferenceTrainingDataset(Dataset):
-    """Wrap the original target path so target geometry/randomness are unchanged."""
+    """Wrap the original target path so target geometry/randomness are unchanged.
+
+    The case reference is drawn per sample from the case's candidate slices
+    (foreground area >= 10% of the case maximum, the target excluded when
+    possible) with its own random stream; the frozen-A probabilities come from
+    the cache. NB-pos/JOINT-pos also attach slices i-1 and i+1.
+    """
     def __init__(self, base, cfg, cache):
         self.base, self.cfg, self.cache = base, cfg, cache
         self.lookup = {name: i for i, name in enumerate(base.names)}
-        self.labeled_cases = {_case_id(name) for name in base.labeled_names}
 
     def __len__(self):
         return len(self.base)
@@ -177,35 +182,17 @@ class ReferenceTrainingDataset(Dataset):
         case = _case_id(name)
         names = self.cache.groups[case]
         target_index = names.index(name)
-        reference_index = self.cache.selected[case]
-        if self.cfg.reference_sampling == 'random':
-            candidates = [i for i in self.cache.candidates[case] if i != target_index]
-            candidates = candidates or self.cache.candidates[case]
-            rng = np.random.default_rng(np.random.SeedSequence([self.cfg.seed, self.base.epoch, index, 71349]))
-            reference_index = int(rng.choice(candidates))
+        candidates = [i for i in self.cache.candidates[case] if i != target_index]
+        candidates = candidates or self.cache.candidates[case]
+        rng = np.random.default_rng(np.random.SeedSequence([self.cfg.seed, self.base.epoch, index, 71349]))
+        reference_index = int(rng.choice(candidates))
         reference_name = names[reference_index]
         probabilities = self.cache.read(reference_name)
         si = si_coordinates(1, self.base.image_size)[0]
         valid = torch.ones_like(si)
         parts = [probabilities, si, valid]
         channels = [('probabilities', 20), ('si', 1), ('valid', 1)]
-        if self.cfg.reference_condition == 'row':
-            parts.append(row_prior(probabilities[None])[0]); channels.append(('prior', 20))
-        eligible = bool(self.cfg.reference_gt and reference_name != name and reference_name in self.base.labeled_names)
-        if self.cfg.reference_gt:
-            gt = torch.zeros_like(probabilities)
-            if eligible:
-                label = _read_transposed(self.base.root / 'label' / reference_name, torch.long)
-                label = F.interpolate(label[None, None].float(), size=self.base.image_size, mode='nearest')[0, 0].long()
-                if label.min() < 0 or label.max() >= 20:
-                    raise ValueError('Invalid authorized reference GT')
-                gt = F.one_hot(label, 20).permute(2, 0, 1).float()
-            parts.append(gt); channels.append(('gt', 20))
-            if self.cfg.reference_condition == 'row':
-                parts.append(row_prior(gt[None])[0]); channels.append(('gt_prior', 20))
-        reference_names = ([names[min(len(names)-1, max(0, reference_index+d))] for d in (-1, 0, 1)]
-                           if self.cfg.reference_cycle_weight else [reference_name])
-        image = torch.cat([self._image(n) for n in reference_names])
+        image = torch.cat([self._image(reference_name)])
         auxiliary = torch.cat(parts)
         image, _, auxiliary = self.base._geometry(image, None, index, auxiliary, 'bilinear')
         image = torch.cat([(v-v.mean())/v.std(unbiased=False).clamp_min(1e-6) for v in image.split(1)])
@@ -217,13 +204,9 @@ class ReferenceTrainingDataset(Dataset):
             if key != 'valid':
                 fields[key] = fields[key] / validity.clamp_min(1e-8)
         sample.update({'reference_' + key: value for key, value in fields.items()})
-        sample.update(reference_image=image[1:2] if len(reference_names) == 3 else image,
-            reference_gt_available=eligible, reference_name=reference_name,
-            reference_index=reference_index, reference_is_target=reference_name == name,
-            reference_unlabeled_case=case not in self.labeled_cases)
-        if self.cfg.reference_cycle_weight:
-            sample['reference_triplet'] = image
-        if getattr(self.cfg, 'reference_sources', 'case') in ('neighbors', 'case_neighbors'):
+        sample.update(reference_image=image, reference_name=reference_name,
+                      reference_index=reference_index, reference_is_target=reference_name == name)
+        if self.cfg.reference_sources in ('neighbors', 'case_neighbors'):
             sample.update(self._neighbors(names, target_index, index))
         return sample
 

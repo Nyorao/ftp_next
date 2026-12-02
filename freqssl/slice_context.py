@@ -106,34 +106,3 @@ class ContextUNet(UNet):
     def forward_with_features(self, images):
         features = self.forward_features(images)
         return self.project(features), features
-
-
-@torch.inference_mode()
-def iter_cached_logits(backbone, count, read_slice, device, batch_size=8):
-    """Yield (start, logits), encoding every slice once; cache one moving window.
-
-    read_slice reads an image only and returns a normalized (1,H,W) tensor.
-    The cache is local to one volume/network/call and cannot cross patients.
-    """
-    if not isinstance(backbone, ContextUNet) or backbone.training:
-        raise ValueError("Cached context inference requires an eval ContextUNet")
-    if count < 1 or batch_size < 1:
-        raise ValueError("A nonempty volume and positive batch_size are required")
-    cache = {}
-    for start in range(0, count, batch_size):
-        end = min(count, start + batch_size)
-        needed = range(max(0, start - 1), min(count, end + 1))
-        missing = [index for index in needed if index not in cache]
-        for offset in range(0, len(missing), batch_size):
-            indices = missing[offset:offset + batch_size]
-            images = torch.stack([read_slice(index) for index in indices]).to(device)
-            encoded = backbone.encode(images)
-            for row, index in enumerate(indices):
-                cache[index] = [value[row] for value in encoded]
-        triplets = [torch.stack([
-            torch.stack([cache[min(count - 1, max(0, index + delta))][level]
-                         for delta in (-1, 0, 1)])
-            for index in range(start, end)]) for level in range(5)]
-        logits = backbone.project(backbone.context_features(triplets))
-        yield start, logits
-        cache = {index: values for index, values in cache.items() if index >= end - 1}
