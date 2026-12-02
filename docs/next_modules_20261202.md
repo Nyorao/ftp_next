@@ -144,7 +144,7 @@ python experiments/evaluate_upsampling.py \
   --output-dir outputs/upsampling_paired_20261202
 ```
 
-路径按配置里的 `output_dir` 和 `reference_teacher` 写；如果检查点不在这些位置，换成实际路径（需要第 6000 步的 `last.pt`，和之前的比较一致）。脚本对每个检查点跑一次 valid，得到同一 logits 的 V1、V2、V5、V6、V7 五种放大结果，再用现有的 `evaluate_volumes` 跑一遍并断言 V1 与它逐例完全一致，不一致就报错退出。它只读 valid，不读 test，不改 `freqssl/`。本地验证：用仓库 smoketest 的合成数据训练 1 步的 A 和 2 步的 JOINT，V1 与 `evaluate_volumes`、与训练时写出的 `valid_step_*.json` 都一致；网格等于原生尺寸时五种变体都退化为恒等。**没有在真实数据和 GPU 上跑过**，本地用的是 torch 2.15，不是集群的 2.0.1。
+路径按配置里的 `output_dir` 和 `reference_teacher` 写；如果检查点不在这些位置，换成实际路径（需要第 6000 步的 `last.pt`，和之前的比较一致）。脚本对每个检查点跑一次 valid，得到同一 logits 的 V1、V2、V5、V6、V7 五种放大结果，再用现有的 `evaluate_volumes` 跑一遍并断言 V1 与它逐例完全一致，不一致就报错退出。它只读 valid，不读 test，不改 `freqssl/`。本地验证（在合并 12-02 仓库精简 3b71158 之后重跑）：用仓库 smoketest 的合成数据训练 1 步的 A 和 2 步的 JOINT，V1 与 `evaluate_volumes`、与训练时写出的 `valid_step_*.json` 都一致；网格等于原生尺寸时五种变体都退化为恒等。`--network` 只接受 `teacher1`/`student1`（精简后评估只保留这两个），默认用检查点的主网络。**没有在真实数据和 GPU 上跑过**，本地用的是 torch 2.15，不是集群的 2.0.1。
 
 输出 `report.md`：每个检查点每种变体的主 Dice、union、椎间盘 Dice、灾难性错号例数，以及相对 V1 的配对差值（按病例 bootstrap）。
 

@@ -73,26 +73,22 @@ def case_logits(model, dataset, indices, record, device, network, batch_size):
 
     Returns [(logits[C,h,w] float32 cpu, (rows, cols) of the transposed PNG)].
     """
-    if network in ("teacher1", "teachers_mean"):
-        backbone = model.teachers[0]
-    elif network in ("student1", "students_mean"):
-        backbone = model.students[0]
-    else:
-        raise ValueError(f"Unavailable single-network context prediction: {network}")
+    backbones = {"teacher1": model.teachers[0], "student1": model.students[0]}
+    if network not in backbones:
+        raise ValueError(f"Unknown network: {network}")
+    backbone = backbones[network]
     names = record["slice_names"]
 
     def read(index):
         return dataset.read_image(indices[names[index]])
 
-    options = ({"read_position": lambda i: dataset.positions[names[i]]}
-               if dataset.context_position == "relative" else {})
     if getattr(backbone, "reference_condition", "none") != "none":
         from freqssl.reference_inference import iter_reference_logits
         cache = dataset.reference_cache
         iterator = iter_reference_logits(backbone, len(names), read, lambda i: cache.read(names[i]),
                                          device, batch_size, reference_index=cache.selected[record["case"]])
     else:
-        iterator = iter_cached_logits(backbone, len(names), read, device, batch_size, **options)
+        iterator = iter_cached_logits(backbone, len(names), read, device, batch_size)
     out = []
     for start, logits in iterator:
         if not torch.isfinite(logits).all():
@@ -279,7 +275,8 @@ def write_report(out, runs):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--run", type=parse_run, action="append", required=True, help="ARM:SEED=checkpoint")
-    parser.add_argument("--network", default=None, help="default: the checkpoint's primary network")
+    parser.add_argument("--network", choices=("teacher1", "student1"), default=None,
+                        help="default: the checkpoint's primary network")
     parser.add_argument("--root-path", default=None)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--no-verify", action="store_true", help="skip the V1 == evaluate_volumes check")
