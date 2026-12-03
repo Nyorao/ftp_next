@@ -1,6 +1,8 @@
-# ftp_next：SPIDER 脊柱 MRI 半监督分割（JOINT-pos）
+# LevelKey：SPIDER 脊柱 MRI 半监督分割
 
-本仓库是研究原型。它用有限的矢状位切片标注和额外的无标注切片，训练脊柱 MRI 的 **20 类 2D 分割模型**，再按整卷重建 3D 掩膜。当前主方法是 **JOINT-pos**：在三片上下文 Mean Teacher（下称 A）的 stride 8/16 特征上，并联两个位置键参考分支，一个读同病例参考片（KV-pos），一个读前后片 i−1/i+1（NB-pos）。
+> LevelKey: Craniocaudal Position-Keyed Cross-Slice Attention for Semi-Supervised Level-Aware Spine Segmentation in Sagittal MRI
+
+本仓库（`ftp_next`）是研究原型。它用有限的矢状位切片标注和额外的无标注切片，训练脊柱 MRI 的 **20 类 2D 分割模型**，再按整卷重建 3D 掩膜。当前主方法是 **LevelKey**，实验代号 **JOINT-pos**（配置、输出目录、脚本参数和图中都用这个代号，下文也沿用）：在三片上下文 Mean Teacher（下称 A）的 stride 8/16 特征上，并联两个位置键参考分支，一个读同病例参考片（KV-pos），一个读前后片 i−1/i+1（NB-pos）。
 
 输出标签：`0` 背景，`1–9` 椎体，`10` 椎管，`11–19` 椎间盘。椎体和椎间盘使用数据集的相对编号。
 
