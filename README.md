@@ -116,7 +116,7 @@ scripts/                     命令行入口
   train.py  build_reference_cache.py  evaluate.py  score.py  predict.py
   run_jointpos_mt_long.py      10%/20% 标注长程研究（MT / A / JOINT-pos）
   summarize_reference_joint.py 三种子汇总
-tools/                       一次性的数据审计、几何清单、分辨率上限、上采样对比、并集下降诊断
+tools/                       一次性的数据审计、几何清单、分辨率上限、上采样对比、并集下降诊断、锚定片零训练诊断（anchor_diagnostics.py）
 configs/
   reference_joint/seed{42,43,44}/{A,KV-pos,NB-pos,JOINT-pos}.yaml
   plans/                       预先写定的判定规则
