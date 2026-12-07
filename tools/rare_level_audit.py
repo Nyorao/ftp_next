@@ -14,7 +14,8 @@ cranial levels 7/8 and 17/18 for comparison. Nothing here trains or changes a ru
            present, score.py's evaluation/*_valid/<group>/<arm>/results.json and
            ceiling_*/results.json: was 9/19 ever predicted on valid, where did the GT-9/19
            voxels go (confusion rows), false positives of 9/19 in cases without them, and a
-           per-case error pattern (missed -> background, duplicate top level, chain shift).
+           per-case error pattern (missed -> background, duplicate top level, chain shift), and
+           Dice by position below each case's own top labelled level (top, top-1, ...; n = all cases).
   probe    inference (GPU or CPU) on a checkpoint. Valid cases with GT 9/19 (and, with
            --train-cases, the run's labelled training cases with 9/19, i.e. training fit):
            probability, rank and missing log-probability margin of the true class. All valid
@@ -412,6 +413,14 @@ def summarise_cases(cases):
         for c in RARE:
             entry[f"pattern_{c}"] = pattern(cm, c)
         per_case.append(entry)
+    edge = {"vertebra": defaultdict(list), "disc": defaultdict(list)}
+    for case in cases:
+        rows = {r["class_id"]: r for r in case["classes"]}
+        for tissue, ids in (("vertebra", VERTEBRA), ("disc", DISC)):
+            present = [c for c in ids if rows[c]["gt_voxels"]]
+            for c in present:                       # 0 = the case's own most cranial labelled level
+                edge[tissue][max(present) - c].append(rows[c]["dice"])
+    out["edge"] = {t: {k: (float(np.mean(v)), len(v)) for k, v in sorted(d.items())} for t, d in edge.items()}
     for c in WATCH:
         gt_cases = [e for e in per_case if e[f"gt_{c}"]]
         out[c] = dict(gt_cases=len(gt_cases), pred_cases=sum(e[f"pred_{c}"] > 0 for e in per_case),
@@ -475,6 +484,10 @@ def run_history(args, out):
                 lines.append(f"| {c} {NAMES[c]} | {s['gt_cases']} | {fmt(None if s['dice'] is None else 100 * s['dice'])} | "
                              f"{s['pred_cases']} | {s['fp_cases']} | {goes or '—'} |")
             lines.append("")
+            for tissue in ("vertebra", "disc"):
+                lines.append(f"- {tissue} Dice % by position below each case's own top labelled level (n cases): "
+                             + ", ".join(f"top-{k}: {100 * m:.1f} ({n})" if k else f"top: {100 * m:.1f} ({n})"
+                                         for k, (m, n) in list(summary["edge"][tissue].items())[:5]))
             for e in per_case:
                 if e["gt_9"] or e["gt_19"]:
                     lines.append(f"- {e['case']}: GT voxels 7/8/9 = {e['gt_7']:,}/{e['gt_8']:,}/{e['gt_9']:,}, "
@@ -487,6 +500,9 @@ def run_history(args, out):
             data = json.loads(results_path.read_text())
             summary, per_case = summarise_cases(data["cases"])
             run_result["snapshots"][results_path.parts[-4]] = dict(step=data.get("step"), summary=summary, cases=per_case)
+            lines.append(f"- score.py {results_path.parts[-4]} (step {data.get('step')}), vertebra Dice by position "
+                         "below the case's top level: " + ", ".join(f"top-{k} {100 * m:.1f} ({n})" for k, (m, n)
+                                                                   in list(summary["edge"]["vertebra"].items())[:4]))
             lines.append(f"- score.py {results_path.parts[-4]} (step {data.get('step')}): "
                          + "; ".join(f"{c}: Dice {fmt(None if summary[c]['dice'] is None else 100 * summary[c]['dice'])}, "
                                      f"goes to " + ", ".join(f"{NAMES[k]} {v:.0f}%" for k, v in summary[c]['goes_to'])
