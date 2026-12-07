@@ -421,23 +421,76 @@ def mean_of(rows, metric):
 
 
 # --------------------------------------------------------------- ruler (rows = SI)
+#
+# SPIDER labels whole vertebrae, posterior arch included. In a sagittal slice the
+# spinous process / lamina of level k lies behind the canal at the SI rows of
+# level k-1 and is a separate 2D component, so SI rows identify the level only in
+# the anterior column (vertebral bodies and discs). The ruler is therefore built
+# from, and votes with, anterior pixels only; posterior pixels of a class follow
+# the nearest anterior part of the same class.
 
-def components(labels, classes, min_pixels):
-    """Connected components of one tissue; labels in PNG layout (rows = SI)."""
+def anterior_mask(labels):
+    """Anterior-column mask from the canal line; labels (rows=SI, cols=AP) or a stack.
+
+    Per SI row the median canal column (rows without canal take the nearest row's,
+    then a 9-row running median); the side of that line holding the discs (the
+    vertebrae if no disc is predicted) is anterior. None without canal.
+    """
+    stack = labels[None] if labels.ndim == 2 else labels
+    rows_n, cols_n = stack.shape[1:]
+    canal = stack == CANAL
+    count = canal.sum((0, 2))
+    if not count.any():
+        return None
+    cols = np.arange(cols_n)
+    _, canal_rows, canal_cols = np.nonzero(canal)
+    centre = np.zeros(rows_n)
+    for row in np.nonzero(count)[0]:
+        centre[row] = np.median(canal_cols[canal_rows == row])
+    centre, _ = _fill_nearest(centre, count > 0)
+    centre = ndi.median_filter(centre, size=9, mode="nearest")
+    offset = cols[None, :] - centre[:, None]                     # (rows, cols)
+    for classes in (DISC, VERTEBRA):
+        _, r, c = np.nonzero(np.isin(stack, classes))
+        if len(r):
+            side = np.sign(np.median(offset[r, c]))
+            if side != 0:
+                return offset * side > 0
+    return None
+
+
+def _groups(labels, classes, anterior, min_px):
+    """Anterior components of one tissue, sorted along SI; fragments that share
+    >= 50% of the shorter SI extent are merged (one body split in two)."""
     mask = np.isin(labels, classes)
+    if anterior is not None:
+        mask &= anterior
     lab, _ = ndi.label(mask, structure=EIGHT)
-    out = []
+    comps = []
     for k, box in enumerate(ndi.find_objects(lab), 1):
         if box is None:
             continue
         inside = lab[box] == k
         size = int(inside.sum())
-        if size < min_pixels:
+        if size < min_px:
             continue
         rows = np.nonzero(inside)[0] + box[0].start
-        out.append(dict(id=k, size=size, lo=int(rows.min()), hi=int(rows.max()), centroid=float(rows.mean()),
-                        hist=np.bincount(labels[box][inside], minlength=20)))
-    return lab, out
+        comps.append(dict(size=size, lo=int(rows.min()), hi=int(rows.max()), centroid=float(rows.mean()),
+                          hist=np.bincount(labels[box][inside], minlength=20)))
+    comps.sort(key=lambda c: c["centroid"])
+    groups = []
+    for comp in comps:
+        if groups:
+            g = groups[-1]
+            overlap = min(g["hi"], comp["hi"]) - max(g["lo"], comp["lo"]) + 1
+            if overlap >= 0.5 * min(g["hi"] - g["lo"] + 1, comp["hi"] - comp["lo"] + 1):
+                total = g["size"] + comp["size"]
+                g.update(centroid=(g["centroid"] * g["size"] + comp["centroid"] * comp["size"]) / total,
+                         size=total, lo=min(g["lo"], comp["lo"]), hi=max(g["hi"], comp["hi"]),
+                         hist=g["hist"] + comp["hist"])
+                continue
+        groups.append(dict(comp))
+    return groups
 
 
 def _fit_tissue(comps, classes, order_sign):
@@ -470,16 +523,17 @@ def _fit_tissue(comps, classes, order_sign):
 def fit_ruler(labels, scale=1.0):
     """Ordered level ruler from one slice's labels (PNG layout, rows = SI).
 
-    Per tissue, components >= RULER_MIN_PIXELS are sorted by SI centroid and get
+    Per tissue, anterior-column groups (>= min_pixels) sorted along SI get
     distinct, monotone level numbers maximising agreement with their own pixels
     minus a penalty per skipped level; one SI direction for both tissues.
-    Returns entries [{tissue, cls, lo, hi, centroid, size}] and label-free fit
-    diagnostics (share of pixels whose class the fit changed, skips, drops).
+    Returns ruler {entries [{tissue, cls, lo, hi, centroid, size}], anterior mask}
+    and label-free fit diagnostics (share of anterior pixels whose class the fit
+    changed, skipped levels, groups beyond 9 dropped, canal found).
     """
+    anterior = anterior_mask(labels)
     fitted = {}
     for tissue, classes in TISSUES:
-        _, comps = components(labels, classes, min_pixels(scale))
-        comps.sort(key=lambda c: c["centroid"])
+        comps = _groups(labels, classes, anterior, min_pixels(scale))
         dropped = 0
         if len(comps) > len(classes):
             keep = sorted(sorted(comps, key=lambda c: -c["size"])[:len(classes)], key=lambda c: c["centroid"])
@@ -508,16 +562,19 @@ def fit_ruler(labels, scale=1.0):
         skips += sum(b - a - 1 for a, b in zip(positions, positions[1:]))
     diagnostics = dict(direction=sign, changed_fraction=changed / pixels if pixels else None,
                        skipped_levels=skips, dropped_components=sum(f[1] for f in fitted.values()),
-                       components={t: len(fitted[t][0]) for t, _ in TISSUES})
-    return entries, diagnostics
+                       components={t: len(fitted[t][0]) for t, _ in TISSUES}, canal_found=anterior is not None)
+    return dict(entries=entries, anterior=anterior), diagnostics
 
 
 def consensus_ruler(labels_rows_si):
-    """No-anchor control: per SI row, the majority level of each tissue over all slices."""
+    """No-anchor control: per SI row, the majority level of each tissue over the
+    anterior-column pixels of all slices (canal line from the whole volume)."""
     stack = np.stack(labels_rows_si)                     # (n, rows, cols)
+    anterior = anterior_mask(stack)
+    front = stack if anterior is None else np.where(anterior[None], stack, 0)
     entries = []
     for tissue, classes in TISSUES:
-        counts = np.stack([(stack == c).sum((0, 2)) for c in classes])   # (levels, rows)
+        counts = np.stack([(front == c).sum((0, 2)) for c in classes])   # (levels, rows)
         present = counts.sum(0) > 0
         majority = np.array(classes)[counts.argmax(0)]
         row = 0
@@ -531,40 +588,62 @@ def consensus_ruler(labels_rows_si):
             entries.append(dict(tissue=tissue, cls=int(majority[row]), lo=row, hi=end,
                                 centroid=(row + end) / 2, size=int(counts[:, row:end + 1].sum())))
             row = end + 1
-    return entries
+    return dict(entries=entries, anterior=anterior)
 
 
 def _row_distance(entries, rows):
-    return np.stack([np.maximum(0, np.maximum(e["lo"] - rows, rows - e["hi"])) for e in entries])
+    """Rows outside an entry's SI interval; overlapping intervals (tilted bodies) tie-break
+    by the distance to the entry's centroid."""
+    return np.stack([np.maximum(0, np.maximum(e["lo"] - rows, rows - e["hi"])) + 1e-3 * np.abs(rows - e["centroid"])
+                     for e in entries])
 
 
-def rectify(labels, entries, scale=1.0):
-    """Renumber each predicted vertebra/disc component by the ruler (rows = SI).
+def rectify(labels, ruler, scale=1.0):
+    """Renumber predicted vertebrae/discs by the ruler (rows = SI); tissue masks never change.
 
-    Each pixel votes for the ruler level of its tissue whose SI interval is
-    nearest to its row; the component takes the majority. Components with less
-    than RECTIFY_COVERAGE of their pixels within RECTIFY_MARGIN rows of the ruler
-    keep their labels. Tissue masks never change.
+    For each predicted class, every anterior-column component votes: its pixels
+    take the ruler level of their tissue whose SI interval is nearest to their row,
+    and the component takes the majority. A component smaller than min_pixels, or
+    with less than RECTIFY_COVERAGE of its pixels within RECTIFY_MARGIN rows of the
+    ruler, keeps the class. Each remaining component of the class (posterior arch)
+    follows the anterior component of the same class nearest to most of its
+    pixels; a class without anterior pixels keeps its label.
     """
     out = labels.copy()
     rows = np.arange(labels.shape[0])
+    front = np.ones(labels.shape, dtype=bool) if ruler["anterior"] is None else ruler["anterior"]
     for tissue, classes in TISSUES:
-        own = [e for e in entries if e["tissue"] == tissue]
+        own = [e for e in ruler["entries"] if e["tissue"] == tissue]
         if not own:
             continue
         distance = _row_distance(own, rows)
         nearest = np.array([e["cls"] for e in own])[distance.argmin(0)]
-        covered = distance.min(0) <= RECTIFY_MARGIN * scale
-        lab, _ = ndi.label(np.isin(labels, classes), structure=EIGHT)
-        for k, box in enumerate(ndi.find_objects(lab), 1):
-            if box is None:
+        covered = np.floor(distance.min(0)) <= RECTIFY_MARGIN * scale
+        for c in classes:
+            mask = labels == c
+            if not mask.any():
                 continue
-            inside = lab[box] == k
-            r = np.nonzero(inside)[0] + box[0].start
-            ok = covered[r]
-            if ok.mean() < RECTIFY_COVERAGE:
+            units, n = ndi.label(mask & front, structure=EIGHT)
+            if n == 0:
                 continue
-            out[box][inside] = np.bincount(nearest[r][ok], minlength=20).argmax()
+            new = np.full(n + 1, c, dtype=labels.dtype)
+            for k, box in enumerate(ndi.find_objects(units), 1):
+                r = np.nonzero(units[box] == k)[0] + box[0].start
+                ok = covered[r]
+                if len(r) >= min_pixels(scale) and ok.mean() >= RECTIFY_COVERAGE:
+                    new[k] = np.bincount(nearest[r][ok], minlength=20).argmax()
+            if n == 1:
+                out[mask] = new[1]
+                continue
+            # Each remaining component (posterior arch) follows the anterior component
+            # nearest to the majority of its pixels.
+            _, (ir, ic) = ndi.distance_transform_edt(units == 0, return_indices=True)
+            owner = units[ir, ic]
+            out[units > 0] = new[units[units > 0]]
+            rest, _ = ndi.label(mask & (units == 0), structure=EIGHT)
+            for k, box in enumerate(ndi.find_objects(rest), 1):
+                inside = rest[box] == k
+                out[box][inside] = new[np.bincount(owner[box][inside], minlength=n + 1).argmax()]
     return out
 
 
@@ -587,10 +666,14 @@ def ruler_weights(entries, n_rows, sigma):
     return weights
 
 
-def soft_rectify(probabilities, entries, sigma, lam=SOFT_LAMBDA):
-    """B1: q = P(tissue) * p(level | tissue) * p_ruler^lam, tissue mass kept. (20, rows=SI, cols)."""
-    weights = ruler_weights(entries, probabilities.shape[1], sigma) ** lam
-    q = probabilities * weights[:, :, None]
+def soft_rectify(probabilities, ruler, sigma, lam=SOFT_LAMBDA):
+    """B1: q = P(tissue) * p(level | tissue) * p_ruler^lam on the anterior column,
+    tissue mass kept, posterior pixels unchanged. (20, rows=SI, cols)."""
+    weights = ruler_weights(ruler["entries"], probabilities.shape[1], sigma) ** lam
+    w = np.broadcast_to(weights[:, :, None], probabilities.shape)
+    if ruler["anterior"] is not None:
+        w = np.where(ruler["anterior"][None], w, 1.0)
+    q = probabilities * w
     for _, classes in TISSUES:
         index = list(classes)
         mass = probabilities[index].sum(0)
@@ -720,6 +803,7 @@ def run_z0(runs, out):
         for kind, pick in anchors.items():
             r = pick(cd)
             transfer = transfer_methods(cd.png[r], cd)
+            front = anterior_mask(cd.png[r])
             case_counts = defaultdict(lambda: np.zeros(2, np.int64))
             for i in range(cd.n):
                 if i == r:
@@ -750,6 +834,10 @@ def run_z0(runs, out):
                             sel = truth == c
                             if sel.any():
                                 counts[kind][method][tissue][f"class{c}"] += [good[sel].sum(), sel.sum()]
+                        if tissue == "vertebra" and front is not None:
+                            anterior = front[rr, cc]
+                            for part, sel in (("anterior", anterior), ("posterior", ~anterior)):
+                                counts[kind][method][tissue][part] += [good[sel].sum(), sel.sum()]
                         case_counts[method] += [good.sum(), len(good)]
             for tissue, _ in TISSUES:
                 info = transfer[tissue]
@@ -763,6 +851,7 @@ def run_z0(runs, out):
     lines = ["## Z0 几何上限（只读 valid 标签）", "",
              "完美锚定片把编号传给其他片的准确率（%，目标片 GT 椎体/椎间盘像素）。T1 = 同一 SI 行多数票（行内无该组织时取最近行），"
              "T1s8 = 224 网格 stride-8 行带，T2 = 平面内最近同组织像素（物理间距），T3 = 投影到椎体/椎间盘质心连线的弧长后取最近。"
+             "椎体再按锚片椎管中线分为前柱（椎体，椎间盘一侧）与后部附件（棘突、椎板等）。"
              "锚 GT = GT 椎管最大片（部署规则用在 GT 上），middle = 索引中点，A(运行) = 该运行冻结 A 缓存的选片。"
              "注意：T2/T3 只能修正平面内形状差异，片间整体 SI 平移（侧弯、斜切）任何一种传递方式都修不了。", ""]
     for kind in anchors:
@@ -771,6 +860,8 @@ def run_z0(runs, out):
         results["accuracy"][kind] = {}
         for tissue, _ in TISSUES:
             keys = ["all", *BINS, "class1" if tissue == "vertebra" else "class11"]
+            if tissue == "vertebra":
+                keys += ["anterior", "posterior"]
             for key in keys:
                 values = {m: acc(counts[kind][m][tissue][key]) for m in METHODS}
                 results["accuracy"][kind].setdefault(tissue, {})[key] = values
@@ -778,7 +869,8 @@ def run_z0(runs, out):
                     continue
                 d2 = None if values["T2"] is None or values["T1"] is None else values["T2"] - values["T1"]
                 d3 = None if values["T3"] is None or values["T1"] is None else values["T3"] - values["T1"]
-                label = {"class1": "L5 椎体", "class11": "L5/S1 椎间盘"}.get(key, key)
+                label = {"class1": "L5 椎体", "class11": "L5/S1 椎间盘", "anterior": "前柱（椎体）",
+                         "posterior": "后部附件"}.get(key, key)
                 lines.append(f"| {tissue} | {label} | " + " | ".join(fmt(values[m]) for m in METHODS)
                              + f" | {fmt(d2, 2, True)} | {fmt(d3, 2, True)} |")
             e = extra[kind][tissue]
@@ -806,7 +898,7 @@ def run_z0(runs, out):
 def run_z1(runs, out):
     lines = ["## Z1 选片审计（冻结 A 缓存 + valid 标签）", "",
              "r_A = A 选片，r_GT = GT 椎管最大片，Δ = |r_A − r_GT|。A@r_A = A 在自己锚片上的 2D Dice / 条件错号率；"
-             "缺节 = GT 有、A 没有的编号类。无标签信号：fit 改动 = 标尺拟合需要改类的像素比例，跳节/丢弃 = 拟合跳过的节数/多出的连通域，"
+             "缺节 = GT 有、A 没有的编号类。无标签信号：fit 改动 = 标尺拟合需要改类的前柱像素比例（锚片无椎管则直接报警），跳节/丢弃 = 拟合跳过的节数/多出的连通域，"
              "偏中 = |r_A − 中点| / 片数，节数差 = 锚片节数与候选片中位节数之差。", ""]
     results, rows_csv = {}, []
     for run in runs:
@@ -833,7 +925,9 @@ def run_z1(runs, out):
                    "level_count_gap": counts[r] - float(np.median([counts[i] for i in candidates]))}
             row["bad_anchor"] = bool(row["delta_slices"] > 1 or (row["A_cond_wrong_at_rA"] or 0) > 1
                                      or len(row["A_missing_at_rA"]) >= 2)
-            row["flag"] = bool((row["fit_changed"] or 0) > 0.05 or row["fit_skipped"] > 0 or row["fit_dropped"] > 0
+            row["anchor_canal"] = fit["canal_found"]
+            row["flag"] = bool(not fit["canal_found"] or (row["fit_changed"] or 0) > 0.05 or row["fit_skipped"] > 0
+                               or row["fit_dropped"] > 0
                                or row["offcenter"] > 0.25 or abs(row["level_count_gap"]) >= 2)
             rows.append(row)
         results[run.label] = rows
@@ -1047,9 +1141,12 @@ def run_z4(runs, out, sensitive):
             for source, labels in (("A", np.stack(a_labels)), ("JOINT", joint_labels)):
                 native = labels_to_native(labels, cd) if source == "A" else joint_native
                 values[f"{source}_raw"] = score(native, cd)
-                for name, entries in rulers.items():
-                    fixed = np.stack([rectify(lab.T, entries, run.scale).T for lab in labels])
+                numbered = np.isin(labels, (*VERTEBRA, *DISC))
+                for name, ruler in rulers.items():
+                    fixed = np.stack([rectify(lab.T, ruler, run.scale).T for lab in labels])
                     values[f"{source}+{name}"] = score(labels_to_native(fixed, cd), cd)
+                    values[f"{source}+{name}"]["changed"] = (100 * float((fixed != labels)[numbered].mean())
+                                                             if numbered.any() else 0.0)
             for i in range(cd.n):
                 p = run.a_probs(case, i).numpy().transpose(0, 2, 1)          # (20, rows=SI, cols=AP)
                 gt = cd.gt224[i].T
@@ -1067,13 +1164,20 @@ def run_z4(runs, out, sensitive):
     variants = ("A_raw", "A+R_A", "A+R_GT", "A+R_vol", "JOINT_raw", "JOINT+R_A", "JOINT+R_GT", "JOINT+R_vol")
     lines = ["## Z4 编号标尺后处理（零训练）", "",
              "R_A = 从 A 锚片预测拟合的标尺（可部署），R_GT = 从 GT 锚片（GT 椎管最大片）拟合（上限），R_vol = 全卷多数票、不用锚（对照）。"
-             "每个预测的椎体/椎间盘连通域按标尺重新编号，组织掩膜不变。JOINT 列是所给检查点（参考臂）。", "",
+             "标尺只取前柱（椎管中线的椎间盘一侧：椎体与椎间盘），后部附件（棘突、椎板）不参与建尺和投票；"
+             "每个预测类别的前柱连通域按标尺投票改号，同类的后部像素跟随最近的前柱连通域，组织掩膜不变。"
+             "JOINT 列是所给检查点（参考臂）。", "",
              "| 运行 | " + " | ".join(variants) + " |", "|---|" + "---:|" * len(variants)]
     for label, rows in per_run.items():
         lines.append(f"| {label} | " + " | ".join(fmt(mean_of([rows[c][v] for c in rows], "dice"), 3) for v in variants) + " |")
     lines += ["", "严重错号例数：", "", "| 运行 | " + " | ".join(variants) + " |", "|---|" + "---:|" * len(variants)]
     for label, rows in per_run.items():
         lines.append(f"| {label} | " + " | ".join(str(sum(rows[c][v]["catastrophic"] for c in rows)) for v in variants) + " |")
+    lines += ["", "改号比例（224 网格上被标尺改了类别的预测编号像素 %，病例均值）：", "",
+              "| 运行 | " + " | ".join(v for v in variants if "+" in v) + " |", "|---|" + "---:|" * 6]
+    for label, rows in per_run.items():
+        lines.append(f"| {label} | " + " | ".join(fmt(mean_of([rows[c][v] for c in rows], "changed"), 3)
+                                                  for v in variants if "+" in v) + " |")
     lines += _paired_table(per_run, ("A+R_A", "A+R_GT", "A+R_vol"), "A_raw", sensitive)
     lines += _paired_table(per_run, ("JOINT_raw",), "A+R_A", sensitive)
     lines += _paired_table(per_run, ("JOINT+R_A", "JOINT+R_vol"), "JOINT_raw", sensitive)
@@ -1125,17 +1229,30 @@ def run_z5(runs, out):
                 fg = range(1, 20)
                 tp = sum(cm[c, c] for c in fg)
                 dice = 200 * tp / (cm[1:, :].sum() + cm[:, 1:].sum()) if cm[1:, :].sum() + cm[:, 1:].sum() else None
+                family = np.array([0] + [1] * 9 + [2] + [3] * 9)
+                fc = np.zeros((4, 4), dtype=np.int64)
+                np.add.at(fc, (family[:, None].repeat(20, 1), family[None, :].repeat(20, 0)), cm)
+                tissue = {}
+                for t, name in ((1, "vertebra"), (2, "canal"), (3, "disc")):
+                    denominator = fc[t].sum() + fc[:, t].sum()
+                    tissue[name] = 200 * fc[t, t] / denominator if denominator else None
                 table[run.label][(src, bucket)] = dict(
                     numbered_share=100 * m["numbered_gt"] / total_gt if total_gt else None,
                     wrong_share=100 * m["wrong"] / total_wrong if total_wrong else None,
-                    cond_wrong=m["conditional_wrong_level_percent"], micro_fg_dice=dice)
+                    cond_wrong=m["conditional_wrong_level_percent"], micro_fg_dice=dice,
+                    gt_fg_pixels=int(cm[1:].sum()), pred_fg_pixels=int(cm[:, 1:].sum()),
+                    **{f"tissue_dice_{k}": v for k, v in tissue.items()})
     lines = ["## Z5 按离锚距离分层的错误（零训练）", "",
              "距离 = |i − r_A| × 片间距。编号像素占比 = 该层 GT 编号像素占全部的比例；错号占比 = 该层错号像素占全部错号像素的比例。", "",
-             "| 运行 | 模型 | 分层 | 编号像素占比 % | 错号占比 % | 条件错号 % | 前景 micro Dice % |", "|---|---|---|---:|---:|---:|---:|"]
+             "组织 Dice = 不分节段的椎体/椎管/椎间盘 micro Dice；预测/GT 前景 = 该层预测前景像素数 / GT 前景像素数（>1 = 多分）。", "",
+             "| 运行 | 模型 | 分层 | 编号像素占比 % | 错号占比 % | 条件错号 % | 前景 micro Dice % | 椎体 | 椎管 | 椎间盘 | 预测/GT 前景 |",
+             "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for label, rows in table.items():
         for (src, bucket), v in rows.items():
+            ratio = v["pred_fg_pixels"] / v["gt_fg_pixels"] if v["gt_fg_pixels"] else None
             lines.append(f"| {label} | {src} | {bucket} | {fmt(v['numbered_share'])} | {fmt(v['wrong_share'])} | "
-                         f"{fmt(v['cond_wrong'], 3)} | {fmt(v['micro_fg_dice'])} |")
+                         f"{fmt(v['cond_wrong'], 3)} | {fmt(v['micro_fg_dice'])} | {fmt(v['tissue_dice_vertebra'])} | "
+                         f"{fmt(v['tissue_dice_canal'])} | {fmt(v['tissue_dice_disc'])} | {fmt(ratio, 3)} |")
     lines += ["", "**判定**：>15 mm 层的错号占比 ≥ 50% 才做相对锚的内外侧坐标（P4）。", ""]
     results = {label: {f"{src}|{bucket}": v for (src, bucket), v in rows.items()} for label, rows in table.items()}
     _write(out / "z5", results, lines, [], [])
