@@ -11,12 +11,12 @@ import pytest
 import SimpleITK as sitk
 from PIL import Image
 
-from freqssl.config import ExperimentConfig
-from freqssl.data import build_training_data
-from freqssl.engine import run_experiment
-from freqssl.evaluation import anatomical_diagnostics, prepare_validation
-from freqssl.reference_data import build_prediction_cache
-from spider_volume import aggregate_cases, volume_metrics
+from levelkey.config import ExperimentConfig
+from levelkey.data.dataset import build_training_data
+from levelkey.training.engine import run_experiment
+from levelkey.evaluation.volumes import anatomical_diagnostics, prepare_validation
+from levelkey.data.reference_cache import build_prediction_cache
+from levelkey.data.volume import aggregate_cases, volume_metrics
 
 
 @pytest.fixture
@@ -112,7 +112,7 @@ def test_reference_cache_requires_the_specified_teacher(config, tmp_path, monkey
         assert manifest["teacher_sha256"] == teacher_hash
 
     # The geometry audit is independent of which teacher produced each cache.
-    monkeypatch.setattr("freqssl.case_context.verify_dataset_geometry", lambda *_: ({}, {}))
+    monkeypatch.setattr("levelkey.data.case_context.verify_dataset_geometry", lambda *_: ({}, {}))
     conditioned = replace(
         source, reference_condition="position", context_geometry_manifest="fixture.json",
         reference_teacher=str(teacher), reference_teacher_sha256=teacher_hash,
