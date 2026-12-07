@@ -16,8 +16,9 @@ upper bounds that no deployable rule may use.
       the GT-selected and middle slice, and softmax averages over the top-3/top-5
       canal slices and over all candidates.
   z3  anchor-label interventions (inference): GT labels at A's anchor, GT slice +
-      GT labels, A labels shifted by one level, uniform labels, another case's
-      anchor; how far does the model follow a shifted anchor?
+      GT labels, A labels shifted by one level, level identity erased (tissue kept)
+      or reversed, uniform labels, another case's anchor; how far does the model
+      follow a shifted anchor, and does it use level identity at all?
   z4  level-ruler post-processing (A from the cache, JOINT by inference): parse the
       anchor prediction into an ordered ruler (dynamic programming) and renumber
       every predicted vertebra/disc component; GT-anchor ruler = upper bound,
@@ -338,6 +339,24 @@ def shift_labels(labels, step):
         lo, hi = classes[0], classes[-1]
         mask = (labels >= lo) & (labels <= hi)
         out[mask] = np.clip(labels[mask].astype(np.int64) + step, lo, hi)
+    return out
+
+
+def level_blind(probabilities):
+    """Keep P(tissue) per pixel; spread each tissue's mass evenly over its 9 levels."""
+    out = probabilities.clone()
+    for classes in (VERTEBRA, DISC):
+        index = list(classes)
+        out[index] = probabilities[index].sum(0, keepdim=True) / len(index)
+    return out
+
+
+def level_reversed(probabilities):
+    """Same confident maps, level order reversed within each tissue (L5<->T9, L5/S1<->T9/T10)."""
+    out = probabilities.clone()
+    for classes in (VERTEBRA, DISC):
+        index = list(classes)
+        out[index] = probabilities[index[::-1]]
     return out
 
 
@@ -1066,6 +1085,8 @@ def run_z3(runs, out, sensitive):
                 "shift_up": dict(case_probability=shift_levels(a_r, 1)),
                 "shift_down": dict(case_probability=shift_levels(a_r, -1)),
                 "uniform": dict(case_probability=torch.full_like(a_r, 1 / 20)),
+                "level_blind": dict(case_probability=level_blind(a_r)),
+                "level_reversed": dict(case_probability=level_reversed(a_r)),
                 "other_case": dict(case_image=run.image(other.case, r_other),
                                    case_probability=run.a_probs(other.case, r_other)),
             }
@@ -1087,9 +1108,12 @@ def run_z3(runs, out, sensitive):
         follow[run.label] = {k: dict(pixels=int(v[0]), follow_percent=100 * v[1] / v[0] if v[0] else None,
                                      unchanged_percent=100 * v[2] / v[0] if v[0] else None)
                              for k, v in follows.items()}
-    variants = ("base", "GT_at_rA", "GT_slice_GT_labels", "A_at_GT_slice", "shift_up", "shift_down", "uniform", "other_case")
+    variants = ("base", "GT_at_rA", "GT_slice_GT_labels", "A_at_GT_slice", "shift_up", "shift_down",
+                "level_blind", "level_reversed", "uniform", "other_case")
     lines = ["## Z3 锚标签干预（推理，零训练）", "",
-             "只替换病例参考分支的输入；目标三联片和 i±1 分支不变。GT_* 读 valid 标签，只作上限。shift = A 概率整体平移一节（端点截断）。", "",
+             "只替换病例参考分支的输入；目标三联片和 i±1 分支不变。GT_* 读 valid 标签，只作上限。shift = A 概率整体平移一节（端点截断）。"
+             "level_blind = 每像素保留组织概率（椎体/椎管/椎间盘/背景），组织内 9 个节段均分（抹掉节段身份）；"
+             "level_reversed = 组织内节段顺序反转（L5↔T9，L5/S1↔T9/T10），概率图仍然很确定。", "",
              "| 运行 | " + " | ".join(variants) + " |", "|---|" + "---:|" * len(variants)]
     for label, rows in per_run.items():
         lines.append(f"| {label} | " + " | ".join(fmt(mean_of([rows[c][v] for c in rows if v in rows[c]], "dice"), 3)
@@ -1115,7 +1139,9 @@ def run_z3(runs, out, sensitive):
                 lines.append(f"- {label} {c}：base {fmt(v['base']['dice'])}，GT_at_rA {fmt(v['GT_at_rA']['dice'])}，"
                              f"GT_slice_GT_labels {fmt(v['GT_slice_GT_labels']['dice'])}")
     lines += ["", "**判定**：GT_slice_GT_labels 比 base 高 < 0.3pp 且救不回 126，则“把锚做准”（P5/P6）在此标注量下不做；"
-              "平移跟随率 ≥ 50% 说明错锚会直接传播，B1 必须带可靠性门。", ""]
+              "平移跟随率 ≥ 50% 说明错锚会直接传播，B1 必须带可靠性门。"
+              "level_blind 与 level_reversed 都与 base 相差 < 0.3pp、而 uniform 大跌，说明病例分支只用锚片的组织布局、不用节段编号；"
+              "level_blind 大跌而 level_reversed 不跌，说明它要的是“确定的概率图”而不是正确的编号。", ""]
     results = {"per_run": per_run, "follow": follow, "sensitive": sens}
     _write(out / "z3", results, lines, _flat(per_run), ["run", "case", "variant", "dice", "union", "disc", "cond_wrong", "catastrophic"])
     return lines
@@ -1209,14 +1235,18 @@ def run_z5(runs, out):
     table = {}
     for run in runs:
         acc = {src: defaultdict(lambda: np.zeros((20, 20), np.int64)) for src in ("A", "JOINT")}
+        back = {src: defaultdict(lambda: np.zeros((20, 20), np.int64)) for src in ("A", "JOINT")}
         for case, cd in sorted(run.cases.items()):
             r = run.anchor(case)
             a_native = labels_to_native(run.a_labels(case), cd)
             _, joint_native = run.baseline(case)
+            front = anterior_mask(cd.png[r])         # canal line of the anchor's GT labels (diagnostic)
             for i in range(cd.n):
                 bucket = "anchor" if i == r else distance_bin(abs(i - r) * cd.slice_mm)
-                acc["A"][bucket] += slice_confusion(a_native[i], cd.png[i])
-                acc["JOINT"][bucket] += slice_confusion(joint_native[i], cd.png[i])
+                for src, native in (("A", a_native), ("JOINT", joint_native)):
+                    acc[src][bucket] += slice_confusion(native[i], cd.png[i])
+                    if front is not None and front.shape == cd.png[i].shape:
+                        back[src][bucket] += slice_confusion(native[i][~front], cd.png[i][~front])
         table[run.label] = {}
         for src, buckets in acc.items():
             total_wrong = sum(numbering_metrics(cm)["wrong"] for cm in buckets.values())
@@ -1236,7 +1266,10 @@ def run_z5(runs, out):
                 for t, name in ((1, "vertebra"), (2, "canal"), (3, "disc")):
                     denominator = fc[t].sum() + fc[:, t].sum()
                     tissue[name] = 200 * fc[t, t] / denominator if denominator else None
+                mb = numbering_metrics(back[src][bucket])
                 table[run.label][(src, bucket)] = dict(
+                    posterior_numbered=100 * mb["numbered_gt"] / m["numbered_gt"] if m["numbered_gt"] else None,
+                    posterior_wrong=100 * mb["wrong"] / m["wrong"] if m["wrong"] else None,
                     numbered_share=100 * m["numbered_gt"] / total_gt if total_gt else None,
                     wrong_share=100 * m["wrong"] / total_wrong if total_wrong else None,
                     cond_wrong=m["conditional_wrong_level_percent"], micro_fg_dice=dice,
@@ -1244,14 +1277,16 @@ def run_z5(runs, out):
                     **{f"tissue_dice_{k}": v for k, v in tissue.items()})
     lines = ["## Z5 按离锚距离分层的错误（零训练）", "",
              "距离 = |i − r_A| × 片间距。编号像素占比 = 该层 GT 编号像素占全部的比例；错号占比 = 该层错号像素占全部错号像素的比例。", "",
-             "组织 Dice = 不分节段的椎体/椎管/椎间盘 micro Dice；预测/GT 前景 = 该层预测前景像素数 / GT 前景像素数（>1 = 多分）。", "",
-             "| 运行 | 模型 | 分层 | 编号像素占比 % | 错号占比 % | 条件错号 % | 前景 micro Dice % | 椎体 | 椎管 | 椎间盘 | 预测/GT 前景 |",
-             "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+             "组织 Dice = 不分节段的椎体/椎管/椎间盘 micro Dice；预测/GT 前景 = 该层预测前景像素数 / GT 前景像素数（>1 = 多分）。"
+             "后部 = 锚片 GT 椎管中线背离椎间盘一侧（后部附件），两列分别是后部占该层 GT 编号像素、占该层错号像素的比例。", "",
+             "| 运行 | 模型 | 分层 | 编号像素占比 % | 错号占比 % | 条件错号 % | 后部占编号 % | 后部占错号 % | 前景 micro Dice % | 椎体 | 椎管 | 椎间盘 | 预测/GT 前景 |",
+             "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for label, rows in table.items():
         for (src, bucket), v in rows.items():
             ratio = v["pred_fg_pixels"] / v["gt_fg_pixels"] if v["gt_fg_pixels"] else None
             lines.append(f"| {label} | {src} | {bucket} | {fmt(v['numbered_share'])} | {fmt(v['wrong_share'])} | "
-                         f"{fmt(v['cond_wrong'], 3)} | {fmt(v['micro_fg_dice'])} | {fmt(v['tissue_dice_vertebra'])} | "
+                         f"{fmt(v['cond_wrong'], 3)} | {fmt(v['posterior_numbered'])} | {fmt(v['posterior_wrong'])} | "
+                         f"{fmt(v['micro_fg_dice'])} | {fmt(v['tissue_dice_vertebra'])} | "
                          f"{fmt(v['tissue_dice_canal'])} | {fmt(v['tissue_dice_disc'])} | {fmt(ratio, 3)} |")
     lines += ["", "**判定**：>15 mm 层的错号占比 ≥ 50% 才做相对锚的内外侧坐标（P4）。", ""]
     results = {label: {f"{src}|{bucket}": v for (src, bucket), v in rows.items()} for label, rows in table.items()}
