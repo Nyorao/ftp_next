@@ -8,7 +8,9 @@ cranial levels 7/8 and 17/18 for comparison. Nothing here trains or changes a ru
            level pitches, i.e. vertebra + disc heights), which flags visible but unlabelled
            vertebrae; and the exact class pixels the labelled half of the training batches
            showed over the run's steps after the seeded affine augmentation (same sampler
-           and SeedSequence(seed, epoch, index) as training). --open-unlabeled / --open-test
+           and SeedSequence(seed, epoch, index) as training); and the share of each class's voxels
+           within +-0/1/2 slices of the anchor ("middle") slice (GT max-canal rule, geometric
+           middle, frozen A's choice with --anchor-cache). --open-unlabeled / --open-test
            also count the hidden labels of those pools (counts only; nothing is trained).
   history  CPU, reads every <run>/valid_step_*.json (teacher1 and student1) and, when
            present, score.py's evaluation/*_valid/<group>/<arm>/results.json and
@@ -173,7 +175,9 @@ def cranial_geometry(row_hist):
     return out
 
 
-def case_inventory(root, split, names, size):
+def case_inventory(root, split, names, size, anchor_cache=None):
+    from levelkey.data.reference_cache import select_reference
+    per_slice, stats = [], []
     native = np.zeros(20, np.int64)
     grid = np.zeros(20, np.int64)
     slices_native = np.zeros(20, np.int64)
@@ -185,18 +189,49 @@ def case_inventory(root, split, names, size):
         if png.min() < 0 or png.max() >= 20:
             raise ValueError(f"{name}: labels outside 0..19")
         counts = np.bincount(png.ravel(), minlength=20)
+        per_slice.append(counts)
         native += counts
         slices_native += counts > 0
         small = to_grid(png, size)
         counts224 = np.bincount(small.ravel(), minlength=20)
+        stats.append(dict(canal_area=int(counts224[CANAL]), foreground_area=int(counts224[1:].sum())))
         grid += counts224
         slices_grid += counts224 > 0
         labels224[name] = small
         hist = np.stack([(png == c).sum(1) for c in range(20)])
         row_hist = hist if row_hist is None else row_hist + hist
+    # Anchor ("middle") slices: the deployed rule (max canal area, levelkey/data/reference_cache.py)
+    # applied to GT, the geometric middle, and frozen A's choice when its cache manifest is given.
+    anchors = {"gt_canal": select_reference(stats), "middle": (len(names) - 1) // 2}
+    if anchor_cache is not None:
+        anchors["A_canal"] = select_reference([anchor_cache[n] for n in names])
     info = dict(native=native, grid=grid, slices_native=slices_native, slices_grid=slices_grid,
-                slices=len(names), **cranial_geometry(row_hist))
+                slices=len(names), anchors=anchors, per_slice=np.stack(per_slice), **cranial_geometry(row_hist))
     return info, labels224
+
+
+ANCHOR_CLASSES = (2, 6, 7, 8, 9, 10, 17, 18, 19)
+
+
+def anchor_concentration(cases, radii=(0, 1, 2)):
+    """Share of each class's native voxels within +-r slices of each anchor, per case then averaged."""
+    out = {}
+    kinds = sorted({k for i in cases.values() for k in i["anchors"]})
+    for kind in kinds:
+        for r in radii:
+            for c in ANCHOR_CLASSES:
+                shares = []
+                for i in cases.values():
+                    if kind not in i["anchors"]:
+                        continue
+                    column = i["per_slice"][:, c]
+                    if column.sum() == 0:
+                        continue
+                    a = i["anchors"][kind]
+                    near = column[max(0, a - r):a + r + 1].sum()
+                    shares.append(near / column.sum())
+                out[(kind, r, c)] = (float(np.mean(shares)) if shares else None, len(shares))
+    return kinds, out
 
 
 def pool_summary(cases):
@@ -277,15 +312,22 @@ def run_labels(args, out):
     for pool, cases in pools.items():
         split_dir = "train" if pool.startswith("train") else pool
         inventories[pool] = {}
+        cache = None
+        if args.anchor_cache is not None:
+            manifest = args.anchor_cache / split_dir / "manifest.json"
+            cache = json.loads(manifest.read_text())["slices"] if manifest.exists() else None
         for case, names in cases.items():
-            info, small = case_inventory(root, split_dir, names, size)
+            info, small = case_inventory(root, split_dir, names, size, cache)
             inventories[pool][case] = info
             if pool == "train_labelled_union":
                 grids.update(small)
         print(f"labels: {pool} {len(cases)} cases", flush=True)
+    concentration = {p: anchor_concentration(c) for p, c in inventories.items()}
     results = {"pools": {p: pool_summary(c) for p, c in inventories.items()},
-               "cases": {p: {c: {k: v for k, v in i.items()} for c, i in cases.items()}
+               "cases": {p: {c: {k: v for k, v in i.items() if k != "per_slice"} for c, i in cases.items()}
                          for p, cases in inventories.items()},
+               "anchor_concentration": {p: {f"{k}|{r}|{c}": v for (k, r, c), v in conc[1].items()}
+                                        for p, conc in concentration.items()},
                "runs": {}}
     lines = ["# Rare level audit: labels", "",
              f"Data root `{root}`, network grid {size[0]}. Native = PNG pixels; @grid = after the training "
@@ -351,6 +393,23 @@ def run_labels(args, out):
         if not exp["rare_slices"]:
             lines.append("- none: classes 9 and 19 never appeared in a labelled batch")
         lines.append("")
+    lines += ["## 4. Are the rare classes concentrated on the anchor (\"middle\") slice?", "",
+              "Share of each class's native voxels lying within +-r sagittal slices of the anchor, averaged over the "
+              "cases that contain the class (n). gt_canal = the deployed max-canal rule applied to GT at the network "
+              "grid; middle = slice (n-1)//2; A_canal = frozen A's choice (only with --anchor-cache). If 9/19 are no "
+              "more concentrated than L4 (2), the anchor carries no rare-class-specific location information.", ""]
+    for pool, (kinds, conc) in concentration.items():
+        lines += [f"### {pool}", "", "| class | " + " | ".join(f"{k} ±{r}" for k in kinds for r in (0, 1, 2)) + " |",
+                  "|---|" + "---:|" * (3 * len(kinds))]
+        for c in ANCHOR_CLASSES:
+            cells = []
+            for k in kinds:
+                for r in (0, 1, 2):
+                    m, n = conc[(k, r, c)]
+                    cells.append("—" if m is None else f"{100 * m:.0f}% ({n})")
+            lines.append(f"| {c} {NAMES[c]} | " + " | ".join(cells) + " |")
+        counts = [i["slices"] for i in inventories[pool].values()]
+        lines += ["", f"Slices per case: median {np.median(counts):.0f}, range {min(counts)}-{max(counts)}.", ""]
     write_json(out / "results.json", results)
     rows = []
     for pool, cases in inventories.items():
@@ -833,6 +892,8 @@ def main(argv=None):
     parser.add_argument("--open-unlabeled", action="store_true", help="labels: count the unlabelled training labels")
     parser.add_argument("--open-test", action="store_true", help="labels: count the test labels")
     parser.add_argument("--no-exposure", action="store_true", help="labels: skip the augmentation replay")
+    parser.add_argument("--anchor-cache", type=Path, default=None,
+                        help="labels: a frozen-A reference cache root (<study>/pctXX/cache) to add A's anchor choice")
     parser.add_argument("--train-cases", action="store_true", help="probe: also the run's labelled cases with 9/19")
     parser.add_argument("--biases", type=lambda s: [float(v) for v in s.split(",")], default=list(BIASES))
     parser.add_argument("--device", default="cuda:0")
