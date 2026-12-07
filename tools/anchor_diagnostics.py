@@ -1231,23 +1231,50 @@ def run_z4(runs, out, sensitive):
 
 # ------------------------------------------------------------------------------ Z5
 
+def _z5_cases(per_case, anchors):
+    """Per-case conditional wrong-level % per distance bin, and each case's share of wrong pixels."""
+    info = {}
+    for src, cases in per_case.items():
+        wrong = {case: {b: numbering_metrics(cm)["wrong"] for b, cm in bins.items()} for case, bins in cases.items()}
+        total = sum(sum(w.values()) for w in wrong.values())
+        near = sum(w.get("0_5mm", 0) for w in wrong.values())
+        rows = []
+        for case, bins in cases.items():
+            row = {"case": case, "anchor_index": anchors[case][0], "slices": anchors[case][1],
+                   "share": 100 * sum(wrong[case].values()) / total if total else None,
+                   "share_0_5mm": 100 * wrong[case].get("0_5mm", 0) / near if near else None}
+            for b in ("anchor", *BINS):
+                row[b] = numbering_metrics(bins[b])["conditional_wrong_level_percent"] if b in bins else None
+            rows.append(row)
+        rows.sort(key=lambda r: -(r["share"] or 0))
+        macro = {b: mean_of(rows, b) for b in ("anchor", *BINS)}
+        info[src] = ([r for r in rows if (r["share"] or 0) >= 1], macro)
+    return info
+
+
 def run_z5(runs, out):
-    table = {}
+    table, cases_table = {}, {}
     for run in runs:
         acc = {src: defaultdict(lambda: np.zeros((20, 20), np.int64)) for src in ("A", "JOINT")}
         back = {src: defaultdict(lambda: np.zeros((20, 20), np.int64)) for src in ("A", "JOINT")}
+        per_case = {src: defaultdict(lambda: defaultdict(lambda: np.zeros((20, 20), np.int64))) for src in ("A", "JOINT")}
+        anchors = {}
         for case, cd in sorted(run.cases.items()):
             r = run.anchor(case)
             a_native = labels_to_native(run.a_labels(case), cd)
             _, joint_native = run.baseline(case)
             front = anterior_mask(cd.png[r])         # canal line of the anchor's GT labels (diagnostic)
+            anchors[case] = (r, cd.n)
             for i in range(cd.n):
                 bucket = "anchor" if i == r else distance_bin(abs(i - r) * cd.slice_mm)
                 for src, native in (("A", a_native), ("JOINT", joint_native)):
-                    acc[src][bucket] += slice_confusion(native[i], cd.png[i])
+                    cm_slice = slice_confusion(native[i], cd.png[i])
+                    acc[src][bucket] += cm_slice
+                    per_case[src][case][bucket] += cm_slice
                     if front is not None and front.shape == cd.png[i].shape:
                         back[src][bucket] += slice_confusion(native[i][~front], cd.png[i][~front])
         table[run.label] = {}
+        cases_table[run.label] = _z5_cases(per_case, anchors)
         for src, buckets in acc.items():
             total_wrong = sum(numbering_metrics(cm)["wrong"] for cm in buckets.values())
             total_gt = sum(numbering_metrics(cm)["numbered_gt"] for cm in buckets.values())
@@ -1266,6 +1293,8 @@ def run_z5(runs, out):
                 for t, name in ((1, "vertebra"), (2, "canal"), (3, "disc")):
                     denominator = fc[t].sum() + fc[:, t].sum()
                     tissue[name] = 200 * fc[t, t] / denominator if denominator else None
+                    tissue[f"ratio_{name}"] = fc[:, t].sum() / fc[t].sum() if fc[t].sum() else None
+                tissue["on_background"] = 100 * fc[0, 1:].sum() / fc[:, 1:].sum() if fc[:, 1:].sum() else None
                 mb = numbering_metrics(back[src][bucket])
                 table[run.label][(src, bucket)] = dict(
                     posterior_numbered=100 * mb["numbered_gt"] / m["numbered_gt"] if m["numbered_gt"] else None,
@@ -1288,8 +1317,27 @@ def run_z5(runs, out):
                          f"{fmt(v['cond_wrong'], 3)} | {fmt(v['posterior_numbered'])} | {fmt(v['posterior_wrong'])} | "
                          f"{fmt(v['micro_fg_dice'])} | {fmt(v['tissue_dice_vertebra'])} | "
                          f"{fmt(v['tissue_dice_canal'])} | {fmt(v['tissue_dice_disc'])} | {fmt(ratio, 3)} |")
-    lines += ["", "**判定**：>15 mm 层的错号占比 ≥ 50% 才做相对锚的内外侧坐标（P4）。", ""]
+    lines += ["", "分组织的预测/GT 像素比（>1 = 多分），以及预测前景中落在 GT 背景上的比例：", "",
+              "| 运行 | 模型 | 分层 | 椎体 预测/GT | 椎管 预测/GT | 椎间盘 预测/GT | 落在背景 % |", "|---|---|---|---:|---:|---:|---:|"]
+    for label, rows in table.items():
+        for (src, bucket), v in rows.items():
+            lines.append(f"| {label} | {src} | {bucket} | {fmt(v['tissue_dice_ratio_vertebra'], 3)} | "
+                         f"{fmt(v['tissue_dice_ratio_canal'], 3)} | {fmt(v['tissue_dice_ratio_disc'], 3)} | "
+                         f"{fmt(v['tissue_dice_on_background'])} |")
+    for label, info in cases_table.items():
+        lines += ["", f"{label}：逐病例条件错号 %（各层），按该模型全部错号像素的占比排序，只列占比 ≥ 1% 的病例；"
+                      "末行“病例均值”= 每例等权，对照上表的像素合并值。", ""]
+        for src, (rows, macro) in info.items():
+            lines += [f"**{src}**", "", "| 病例 | 锚/片数 | 占全部错号 % | 占 0–5mm 错号 % | anchor | 0_5mm | 5_15mm | over15mm |",
+                      "|---|---|---:|---:|---:|---:|---:|---:|"]
+            for row in rows:
+                lines.append(f"| {row['case']} | {row['anchor_index']}/{row['slices']} | {fmt(row['share'])} | {fmt(row['share_0_5mm'])} | "
+                             + " | ".join(fmt(row[b], 3) for b in ("anchor", *BINS)) + " |")
+            lines += ["| 病例均值 | | | | " + " | ".join(fmt(macro[b], 3) for b in ("anchor", *BINS)) + " |", ""]
+    lines += ["", "**判定**：>15 mm 层的错号占比 ≥ 50% 才做相对锚的内外侧坐标（P4）。"
+              "0–5 mm 层若被 1–2 个病例占满（病例均值不再是最高层），“锚片附近错号多”只是个例。", ""]
     results = {label: {f"{src}|{bucket}": v for (src, bucket), v in rows.items()} for label, rows in table.items()}
+    results = {"pooled": results, "cases": cases_table}
     _write(out / "z5", results, lines, [], [])
     return lines
 
