@@ -312,4 +312,7 @@ def build_training_data(cfg):
             sampling='random', gt_curriculum=False,
             reference_labels_restricted_to_labeled_files=True, geometry=receipt)
         dataset = ReferenceTrainingDataset(dataset, cfg, cache)
+    if cfg.pseudo_ruler != 'none':
+        from levelkey.data.level_ruler import attach_rulers
+        dataset, manifest['pseudo_ruler'] = attach_rulers(dataset, cfg, labeled)
     return dataset, sampler, manifest

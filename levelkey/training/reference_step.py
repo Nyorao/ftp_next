@@ -8,6 +8,7 @@ each pixel is conditioned on references from the patient it came from.
 """
 import torch
 
+from levelkey.data.level_ruler import rectify_batch
 from levelkey.training.augment import aligned_cutmix, strong_view
 from levelkey.training.losses import segmentation_loss, masked_pseudo_loss, linear_ramp
 
@@ -28,8 +29,11 @@ def train_reference_step(model, optimizer, batch, cfg, device, step):
         for key in ('neighbor_image', 'neighbor_probabilities', 'neighbor_valid'):
             reference[key] = batch['reference_' + key].to(device)
     select = lambda values, mask: {k: v[mask] for k, v in values.items()}
+    ruler_metrics = {}
     with torch.no_grad():
         target = model.teachers[0](image[~labeled], reference=select(reference, ~labeled)).softmax(1)
+        if cfg.pseudo_ruler != 'none':
+            target, ruler_metrics = rectify_batch(target, batch, ~labeled, cfg)
     seed = cfg.seed + step * 104729
     strong = strong_view(image, seed, cfg.noise_std, cfg.gain_std)
     condition = dict(reference)
@@ -69,6 +73,7 @@ def train_reference_step(model, optimizer, batch, cfg, device, step):
         reference_names=list(batch['reference_name']), reference_indices=batch['reference_index'].tolist(),
         context_gamma=[float(m.gamma.detach()) for m in student.context_fusion])
     metrics.update({key + '_s1': value for key, value in coverage.items()})
+    metrics.update(ruler_metrics)
     metrics['reference_gates'] = [float(m.gate.detach().tanh()) for m in student.reference_adapters]
     if neighbors:
         metrics['reference_sources'] = cfg.reference_sources

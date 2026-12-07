@@ -13,6 +13,7 @@ from torch.utils.data import DataLoader
 from levelkey.training.augment import aligned_cutmix, strong_view
 from levelkey.config import ExperimentConfig
 from levelkey.data.dataset import build_training_data
+from levelkey.data.level_ruler import rectify_batch
 from levelkey.evaluation.volumes import evaluate_volumes, prepare_validation
 from levelkey.models.unet import StudentTeacherSystem
 from levelkey.training.losses import linear_ramp, masked_pseudo_loss, segmentation_loss
@@ -73,11 +74,14 @@ def train_step(model, optimizer, batch, cfg, device, step):
     if cfg.method == "supervised":
         weight = 0.0
     teacher_probabilities = None
+    ruler_metrics = {}
     if cfg.method != "supervised":
         with torch.no_grad():
             teacher_probabilities = model.teacher_logits(images[~labeled]).float().softmax(1)
+            if cfg.pseudo_ruler != "none":
+                teacher_probabilities, ruler_metrics = rectify_batch(teacher_probabilities, batch, ~labeled, cfg)
     optimizer.zero_grad(set_to_none=True)
-    metrics = {"unsupervised_weight": weight}
+    metrics = {"unsupervised_weight": weight, **ruler_metrics}
     student = model.students[0]
     seed = cfg.seed + step * 104729
     strong = strong_view(images, seed, cfg.noise_std, cfg.gain_std)
@@ -225,6 +229,7 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
             "reference_condition": cfg.reference_condition,
             "reference_sources": cfg.reference_sources,
             "reference_teacher": cfg.reference_teacher,
+            "pseudo_ruler": cfg.pseudo_ruler,
             "parameters_per_student": [sum(p.numel() for p in s.parameters()) for s in model.students],
             "torch_version": str(torch.__version__), "device": str(device),
             "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,

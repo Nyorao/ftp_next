@@ -63,6 +63,10 @@ from torch.nn import functional as F
 
 from levelkey.config import ExperimentConfig
 from levelkey.data.dataset import _read_transposed
+from levelkey.data.level_ruler import (
+    CANAL, DISC, EIGHT, RULER_GAP_PENALTY, RULER_MIN_PIXELS, TISSUES, VERTEBRA, anterior_mask,
+    consensus_ruler, fill_nearest, fit_ruler, min_pixels, rectify_probabilities, ruler_log_weights,
+)
 from levelkey.data.reference_cache import select_reference
 from levelkey.data.volume import aggregate_cases, reconstruct, volume_metrics
 from levelkey.evaluation.numbering import distance_bin, numbering_metrics
@@ -71,25 +75,14 @@ from levelkey.models.reference import si_coordinates
 from levelkey.training.engine import load_model
 from levelkey.utils import resolve_device, seed_everything, write_json
 
-CANAL = 10
-VERTEBRA = tuple(range(1, 10))
-DISC = tuple(range(11, 20))
-TISSUES = (("vertebra", VERTEBRA), ("disc", DISC))
 CATASTROPHIC_PERCENT = 5.0          # conditional wrong-level, as in the reference studies
 BINS = ("0_5mm", "5_15mm", "over15mm")
-EIGHT = np.ones((3, 3), dtype=bool)  # 8-connectivity for 2D components
 # Sizes below are for the 224 grid of the shipped configs; `scale` = image_size / 224
-# rescales them (only the CPU fixtures use another size).
-RULER_MIN_PIXELS = 20               # smaller anchor components are ignored
-RULER_GAP_PENALTY = 0.5             # x mean component size, per skipped level
+# rescales them (only the CPU fixtures use another size). The ruler itself (fit,
+# consensus, B1 weights) lives in levelkey/data/level_ruler.py, shared with training.
 RECTIFY_MARGIN = 8                  # rows beyond the ruler that still count as covered
 RECTIFY_COVERAGE = 0.5              # component share inside the ruler needed to renumber
-SOFT_SIGMAS = (4.0, 8.0, 16.0)      # rows; B1 precheck
-SOFT_LAMBDA = 1.0
-
-
-def min_pixels(scale=1.0):
-    return max(1, int(round(RULER_MIN_PIXELS * scale ** 2)))
+SOFT_SIGMAS = (2.0, 4.0, 8.0, 16.0)  # rows; B1 precheck
 
 
 # --------------------------------------------------------------------------- setup
@@ -448,168 +441,6 @@ def mean_of(rows, metric):
 # from, and votes with, anterior pixels only; posterior pixels of a class follow
 # the nearest anterior part of the same class.
 
-def anterior_mask(labels):
-    """Anterior-column mask from the canal line; labels (rows=SI, cols=AP) or a stack.
-
-    Per SI row the median canal column (rows without canal take the nearest row's,
-    then a 9-row running median); the side of that line holding the discs (the
-    vertebrae if no disc is predicted) is anterior. None without canal.
-    """
-    stack = labels[None] if labels.ndim == 2 else labels
-    rows_n, cols_n = stack.shape[1:]
-    canal = stack == CANAL
-    count = canal.sum((0, 2))
-    if not count.any():
-        return None
-    cols = np.arange(cols_n)
-    _, canal_rows, canal_cols = np.nonzero(canal)
-    centre = np.zeros(rows_n)
-    for row in np.nonzero(count)[0]:
-        centre[row] = np.median(canal_cols[canal_rows == row])
-    centre, _ = _fill_nearest(centre, count > 0)
-    centre = ndi.median_filter(centre, size=9, mode="nearest")
-    offset = cols[None, :] - centre[:, None]                     # (rows, cols)
-    for classes in (DISC, VERTEBRA):
-        _, r, c = np.nonzero(np.isin(stack, classes))
-        if len(r):
-            side = np.sign(np.median(offset[r, c]))
-            if side != 0:
-                return offset * side > 0
-    return None
-
-
-def _groups(labels, classes, anterior, min_px):
-    """Anterior components of one tissue, sorted along SI; fragments that share
-    >= 50% of the shorter SI extent are merged (one body split in two)."""
-    mask = np.isin(labels, classes)
-    if anterior is not None:
-        mask &= anterior
-    lab, _ = ndi.label(mask, structure=EIGHT)
-    comps = []
-    for k, box in enumerate(ndi.find_objects(lab), 1):
-        if box is None:
-            continue
-        inside = lab[box] == k
-        size = int(inside.sum())
-        if size < min_px:
-            continue
-        rows = np.nonzero(inside)[0] + box[0].start
-        comps.append(dict(size=size, lo=int(rows.min()), hi=int(rows.max()), centroid=float(rows.mean()),
-                          hist=np.bincount(labels[box][inside], minlength=20)))
-    comps.sort(key=lambda c: c["centroid"])
-    groups = []
-    for comp in comps:
-        if groups:
-            g = groups[-1]
-            overlap = min(g["hi"], comp["hi"]) - max(g["lo"], comp["lo"]) + 1
-            if overlap >= 0.5 * min(g["hi"] - g["lo"] + 1, comp["hi"] - comp["lo"] + 1):
-                total = g["size"] + comp["size"]
-                g.update(centroid=(g["centroid"] * g["size"] + comp["centroid"] * comp["size"]) / total,
-                         size=total, lo=min(g["lo"], comp["lo"]), hi=max(g["hi"], comp["hi"]),
-                         hist=g["hist"] + comp["hist"])
-                continue
-        groups.append(dict(comp))
-    return groups
-
-
-def _fit_tissue(comps, classes, order_sign):
-    """Monotone DP: components sorted along SI get increasing positions in `order`."""
-    order = list(classes) if order_sign > 0 else list(classes)[::-1]
-    m, size = len(comps), len(order)
-    if m == 0:
-        return 0.0, []
-    unit = RULER_GAP_PENALTY * float(np.mean([c["size"] for c in comps]))
-    gain = np.array([[c["hist"][cls] for cls in order] for c in comps], dtype=np.float64)
-    best = np.full((m, size), -np.inf)
-    back = np.zeros((m, size), dtype=np.int64)
-    best[0] = gain[0]
-    for j in range(1, m):
-        for level in range(1, size):
-            previous = best[j - 1, :level] - unit * (level - np.arange(level) - 1)
-            k = int(np.argmax(previous))
-            best[j, level] = gain[j, level] + previous[k]
-            back[j, level] = k
-    level = int(np.argmax(best[-1]))
-    total = float(best[-1, level])
-    positions = [level]
-    for j in range(m - 1, 0, -1):
-        level = int(back[j, level])
-        positions.append(level)
-    positions.reverse()
-    return total, [order[p] for p in positions]
-
-
-def fit_ruler(labels, scale=1.0):
-    """Ordered level ruler from one slice's labels (PNG layout, rows = SI).
-
-    Per tissue, anterior-column groups (>= min_pixels) sorted along SI get
-    distinct, monotone level numbers maximising agreement with their own pixels
-    minus a penalty per skipped level; one SI direction for both tissues.
-    Returns ruler {entries [{tissue, cls, lo, hi, centroid, size}], anterior mask}
-    and label-free fit diagnostics (share of anterior pixels whose class the fit
-    changed, skipped levels, groups beyond 9 dropped, canal found).
-    """
-    anterior = anterior_mask(labels)
-    fitted = {}
-    for tissue, classes in TISSUES:
-        comps = _groups(labels, classes, anterior, min_pixels(scale))
-        dropped = 0
-        if len(comps) > len(classes):
-            keep = sorted(sorted(comps, key=lambda c: -c["size"])[:len(classes)], key=lambda c: c["centroid"])
-            dropped, comps = len(comps) - len(keep), keep
-        fitted[tissue] = (comps, dropped)
-    best = None
-    for sign in (1, -1):
-        total, assignment = 0.0, {}
-        for tissue, classes in TISSUES:
-            score_, levels = _fit_tissue(fitted[tissue][0], classes, sign)
-            total += score_
-            assignment[tissue] = levels
-        if best is None or total > best[0]:
-            best = (total, sign, assignment)
-    _, sign, assignment = best
-    entries, changed, pixels, skips = [], 0, 0, 0
-    for tissue, classes in TISSUES:
-        comps, _ = fitted[tissue]
-        levels = assignment[tissue]
-        for comp, cls in zip(comps, levels):
-            entries.append(dict(tissue=tissue, cls=int(cls), lo=comp["lo"], hi=comp["hi"],
-                                centroid=comp["centroid"], size=comp["size"]))
-            changed += comp["size"] - int(comp["hist"][cls])
-            pixels += comp["size"]
-        positions = sorted(classes.index(c) for c in levels)
-        skips += sum(b - a - 1 for a, b in zip(positions, positions[1:]))
-    diagnostics = dict(direction=sign, changed_fraction=changed / pixels if pixels else None,
-                       skipped_levels=skips, dropped_components=sum(f[1] for f in fitted.values()),
-                       components={t: len(fitted[t][0]) for t, _ in TISSUES}, canal_found=anterior is not None)
-    return dict(entries=entries, anterior=anterior), diagnostics
-
-
-def consensus_ruler(labels_rows_si):
-    """No-anchor control: per SI row, the majority level of each tissue over the
-    anterior-column pixels of all slices (canal line from the whole volume)."""
-    stack = np.stack(labels_rows_si)                     # (n, rows, cols)
-    anterior = anterior_mask(stack)
-    front = stack if anterior is None else np.where(anterior[None], stack, 0)
-    entries = []
-    for tissue, classes in TISSUES:
-        counts = np.stack([(front == c).sum((0, 2)) for c in classes])   # (levels, rows)
-        present = counts.sum(0) > 0
-        majority = np.array(classes)[counts.argmax(0)]
-        row = 0
-        while row < len(present):
-            if not present[row]:
-                row += 1
-                continue
-            end = row
-            while end + 1 < len(present) and present[end + 1] and majority[end + 1] == majority[row]:
-                end += 1
-            entries.append(dict(tissue=tissue, cls=int(majority[row]), lo=row, hi=end,
-                                centroid=(row + end) / 2, size=int(counts[:, row:end + 1].sum())))
-            row = end + 1
-    return dict(entries=entries, anterior=anterior)
-
-
 def _row_distance(entries, rows):
     """Rows outside an entry's SI interval; overlapping intervals (tilted bodies) tie-break
     by the distance to the entry's centroid."""
@@ -666,38 +497,17 @@ def rectify(labels, ruler, scale=1.0):
     return out
 
 
-def ruler_weights(entries, n_rows, sigma):
-    """p_ruler(level | row, tissue) as per-class row weights (20, rows); 1 where uncovered."""
-    weights = np.ones((20, n_rows))
-    rows = np.arange(n_rows)
-    for tissue, classes in TISSUES:
-        own = [e for e in entries if e["tissue"] == tissue]
-        if not own:
-            continue
-        w = np.zeros((len(classes), n_rows))
-        for e in own:
-            d = np.maximum(0, np.maximum(e["lo"] - rows, rows - e["hi"]))
-            w[classes.index(e["cls"])] = np.maximum(w[classes.index(e["cls"])], np.exp(-d ** 2 / (2 * sigma ** 2)))
-        total = w.sum(0)
-        covered = w.max(0) >= 1e-3
-        w = np.where(covered, w / np.maximum(total, 1e-12), 1.0)
-        weights[list(classes)] = w
-    return weights
-
-
-def soft_rectify(probabilities, ruler, sigma, lam=SOFT_LAMBDA):
-    """B1: q = P(tissue) * p(level | tissue) * p_ruler^lam on the anterior column,
-    tissue mass kept, posterior pixels unchanged. (20, rows=SI, cols)."""
-    weights = ruler_weights(ruler["entries"], probabilities.shape[1], sigma) ** lam
-    w = np.broadcast_to(weights[:, :, None], probabilities.shape)
-    if ruler["anterior"] is not None:
-        w = np.where(ruler["anterior"][None], w, 1.0)
-    q = probabilities * w
-    for _, classes in TISSUES:
-        index = list(classes)
-        mass = probabilities[index].sum(0)
-        q[index] = q[index] / np.maximum(q[index].sum(0), 1e-12) * mass
-    return q
+def soft_rectify(probabilities, ruler, sigma):
+    """B1 exactly as training applies it (levelkey/data/level_ruler.py), on one
+    unaugmented slice (20, rows=SI, cols=AP): anterior column inside each tissue's
+    ruler span; unchanged without canal or without ruler entries."""
+    if ruler["anterior"] is None or not ruler["entries"]:
+        return probabilities
+    log_weights = torch.from_numpy(ruler_log_weights(ruler["entries"], probabilities.shape[1], sigma))
+    active = torch.from_numpy(ruler["anterior"])[None, None]
+    q = rectify_probabilities(torch.from_numpy(probabilities)[None].double(), log_weights[None, :, :, None],
+                              active)
+    return q[0].numpy().astype(probabilities.dtype)
 
 
 def pseudo_quality(probabilities, gt, confidence, background_confidence):
@@ -711,21 +521,6 @@ def pseudo_quality(probabilities, gt, confidence, background_confidence):
 
 
 # ------------------------------------------------------------------------------ Z0
-
-def _fill_nearest(values, present):
-    """Replace entries without support by the nearest supported entry (index distance)."""
-    index = np.nonzero(present)[0]
-    if not len(index):
-        return values, False
-    positions = np.arange(len(values))
-    k = np.clip(np.searchsorted(index, positions), 1, len(index) - 1) if len(index) > 1 else np.zeros_like(positions)
-    if len(index) > 1:
-        left, right = index[k - 1], index[k]
-        k = np.where(np.abs(positions - left) <= np.abs(right - positions), left, right)
-    else:
-        k = np.full_like(positions, index[0])
-    return values[k], True
-
 
 def _majority(labels, mask, groups, n_groups):
     counts = np.zeros((n_groups, 20), dtype=np.int64)
@@ -776,9 +571,9 @@ def transfer_methods(anchor, cd):
             continue
         row_index = np.broadcast_to(grid_rows[:, None], anchor.shape)
         row_major, row_ok, row_counts = _majority(anchor, mask, row_index, rows_n)
-        row_major, _ = _fill_nearest(row_major, row_ok)
+        row_major, _ = fill_nearest(row_major, row_ok)
         bin_major, bin_ok, _ = _majority(anchor, mask, np.broadcast_to(bins[:, None], anchor.shape), 28)
-        bin_major, _ = _fill_nearest(bin_major, bin_ok)
+        bin_major, _ = fill_nearest(bin_major, bin_ok)
         _, nearest = ndi.distance_transform_edt(~mask, sampling=spacing, return_indices=True)
         nearest_label = anchor[nearest[0], nearest[1]]
         ambiguous_rows = (row_counts[:, list(classes)] > 0).sum(1) >= 2
@@ -1177,7 +972,7 @@ def run_z4(runs, out, sensitive):
                 p = run.a_probs(case, i).numpy().transpose(0, 2, 1)          # (20, rows=SI, cols=AP)
                 gt = cd.gt224[i].T
                 quality["raw"] += pseudo_quality(p, gt, run.cfg.confidence, run.cfg.background_confidence)
-                for name in ("R_A", "R_GT"):
+                for name in ("R_A", "R_GT", "R_vol"):
                     for sigma in SOFT_SIGMAS:
                         q = soft_rectify(p, rulers[name], sigma * run.scale)
                         quality[f"{name}_s{sigma:g}"] += pseudo_quality(q, gt, run.cfg.confidence,
@@ -1215,7 +1010,9 @@ def run_z4(runs, out, sensitive):
     for label, (n, fixed, raw) in typical.items():
         lines.append(f"| {label} | {n} | {fmt(None if fixed is None else fixed - raw, 3, True)} |")
     lines += ["", "B1 软校正预检：A 概率在 valid 上按训练的置信度门（前景 ≥ confidence，背景 ≥ background_confidence）"
-              "选出的伪标签像素，校正前后的覆盖率、准确率、条件错号率（224 网格对 legacy-nearest GT）。", "",
+              "选出的伪标签像素，校正前后的覆盖率、准确率、条件错号率（224 网格对 legacy-nearest GT）。"
+              "校正与训练臂 pseudo_ruler 完全同一实现（levelkey/data/level_ruler.py）：只改前柱、只在该组织标尺的 SI 跨度内，"
+              "组织概率不变；R_A_s8 对应 pseudo_ruler=anchor，R_vol_s8 对应 volume（默认 sigma=8）。", "",
               "| 运行 | 变体 | 覆盖 % | 准确 % | 条件错号 % |", "|---|---|---:|---:|---:|"]
     for label, table in soft.items():
         for key, v in table.items():
@@ -1224,7 +1021,7 @@ def run_z4(runs, out, sensitive):
               "在正常病例上掉 > 0.2pp 说明硬重编号太粗，改用软版本。R_vol 与 R_A 接近说明“锚”本身不是关键，卷级一致性才是。", ""]
     results = {"per_run": per_run, "ruler_fit": fits, "soft_precheck": soft,
                "settings": dict(min_pixels=RULER_MIN_PIXELS, gap_penalty=RULER_GAP_PENALTY, margin=RECTIFY_MARGIN,
-                                coverage=RECTIFY_COVERAGE, sigmas=SOFT_SIGMAS, lam=SOFT_LAMBDA)}
+                                coverage=RECTIFY_COVERAGE, sigmas=SOFT_SIGMAS)}
     _write(out / "z4", results, lines, _flat(per_run), ["run", "case", "variant", "dice", "union", "disc", "cond_wrong", "catastrophic"])
     return lines
 

@@ -51,6 +51,14 @@ class ExperimentConfig:
     reference_windows: tuple[int, int] = (2, 1)
     # case = KV-pos, neighbors = NB-pos, case_neighbors = JOINT-pos.
     reference_sources: str = "case"
+    # B1: rectify the EMA teacher's pseudo labels with a per-volume level ruler
+    # from the frozen A cache (levelkey/data/level_ruler.py). anchor = A's anchor
+    # slice, volume = row-wise majority over all slices of the case.
+    pseudo_ruler: str = "none"
+    pseudo_ruler_teacher: str = ""
+    pseudo_ruler_teacher_sha256: str = ""
+    pseudo_ruler_cache: str = ""
+    pseudo_ruler_sigma: float = 8.0      # rows on the 224 grid; smaller = stronger ruler
     checkpoint_every: int = 0
     num_classes: int = 20
     image_size: int = 224
@@ -120,6 +128,17 @@ class ExperimentConfig:
             raise ValueError("reference_sources must be case, neighbors or case_neighbors")
         if self.reference_sources != "case" and self.reference_condition != "position":
             raise ValueError("Neighbour references require reference_condition=position")
+        if self.pseudo_ruler not in ("none", "anchor", "volume"):
+            raise ValueError("pseudo_ruler must be none, anchor or volume")
+        if self.pseudo_ruler != "none":
+            if self.method != "mean_teacher":
+                raise ValueError("pseudo_ruler rectifies Mean Teacher pseudo labels")
+            if not self.pseudo_ruler_teacher or not self.pseudo_ruler_cache:
+                raise ValueError("pseudo_ruler requires the frozen A teacher and its probability cache")
+        elif self.pseudo_ruler_teacher or self.pseudo_ruler_teacher_sha256 or self.pseudo_ruler_cache:
+            raise ValueError("Pseudo-ruler options require pseudo_ruler anchor or volume")
+        if not math.isfinite(self.pseudo_ruler_sigma) or self.pseudo_ruler_sigma <= 0:
+            raise ValueError("pseudo_ruler_sigma must be finite and positive")
         if type(self.checkpoint_every) is not int or self.checkpoint_every < 0:
             raise ValueError("checkpoint_every must be nonnegative")
         for name in ("num_classes", "base_channels", "max_channels", "max_steps", "eval_every",
