@@ -8,7 +8,6 @@ triplet (i-1, i, i+1) of its case, clamped at the volume ends.
 from itertools import islice
 from pathlib import Path
 import re
-
 import numpy as np
 from PIL import Image
 import torch
@@ -240,12 +239,7 @@ class TwoStreamBatchSampler(Sampler):
 
 
 def build_training_data(cfg):
-    """Build the unchanged sorted-slice supervision budget and its audit trail.
-
-    Split isolation is checked using filenames only, including test filenames.
-    A case shared across labeled/unlabeled training pools is reported explicitly;
-    this API does not silently reinterpret the historical budget as case based.
-    """
+    """Build supervision from explicit cases or the default sorted slice budget."""
     inventories = {split: _slice_names(cfg.root_path, split) for split in ("train", "valid", "test")}
     all_names = inventories["train"]
     maximum = len(all_names) if cfg.max_samples is None else cfg.max_samples
@@ -254,7 +248,25 @@ def build_training_data(cfg):
     if not 0 < cfg.labelnum < maximum:
         raise ValueError("Require 0 < labelnum < selected training samples")
     names = all_names[:maximum]
-    labeled, unlabeled = names[:cfg.labelnum], names[cfg.labelnum:]
+    if cfg.labeled_cases:
+        selected_cases = set(cfg.labeled_cases)
+        labeled = [name for name in all_names if _case_id(name) in selected_cases]
+        missing = selected_cases - {_case_id(name) for name in labeled}
+        if missing:
+            raise ValueError(f"labeled_cases outside the training pool: {sorted(missing)}")
+        if len(labeled) != cfg.labelnum:
+            raise ValueError(f"labeled_cases contain {len(labeled)} slices, expected {cfg.labelnum}")
+        labeled_names = set(labeled)
+        if not labeled_names.issubset(names):
+            raise ValueError("max_samples cuts off slices from labeled_cases")
+        unlabeled = [name for name in names if name not in labeled_names]
+        names = labeled + unlabeled
+        partition_unit = "case"
+        budget_policy = "all slices from explicitly selected training cases"
+    else:
+        labeled, unlabeled = names[:cfg.labelnum], names[cfg.labelnum:]
+        partition_unit = "slice"
+        budget_policy = "first labelnum filenames in lexicographically sorted training PNGs"
     split_cases = {split: sorted({_case_id(name) for name in values})
                    for split, values in inventories.items()}
     overlaps = {f"{first}/{second}": sorted(set(split_cases[first]) & set(split_cases[second]))
@@ -271,8 +283,8 @@ def build_training_data(cfg):
                                     cfg.batch_size, cfg.labeled_bs, cfg.seed)
     manifest = {
         "root_path": str(Path(cfg.root_path).resolve()),
-        "label_budget_policy": "first labelnum filenames in lexicographically sorted training PNGs",
-        "training_partition_unit": "slice", "labeled_files": labeled, "unlabeled_files": unlabeled,
+        "label_budget_policy": budget_policy,
+        "training_partition_unit": partition_unit, "labeled_files": labeled, "unlabeled_files": unlabeled,
         "labeled_cases": labeled_cases, "unlabeled_cases": unlabeled_cases,
         "labeled_unlabeled_shared_cases": shared,
         "case_disjoint_labeled_unlabeled": not bool(shared),

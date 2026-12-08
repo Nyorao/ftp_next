@@ -83,9 +83,15 @@ class ExperimentConfig:
     cpu_threads: int = 4
     eval_batch_size: int = 8
     max_seconds: float = 86400.0
+    labeled_cases: tuple[str, ...] = ()
 
     def __post_init__(self):
         self.reference_windows = tuple(self.reference_windows)
+        if (not isinstance(self.labeled_cases, (list, tuple))
+                or any(not isinstance(case, str) or not case for case in self.labeled_cases)
+                or len(set(self.labeled_cases)) != len(self.labeled_cases)):
+            raise ValueError("labeled_cases must be a list of unique case identifiers")
+        self.labeled_cases = tuple(self.labeled_cases)
 
     @classmethod
     def from_dict(cls, values):
@@ -161,6 +167,10 @@ class ExperimentConfig:
     def to_dict(self):
         values = asdict(self)
         values["reference_windows"] = list(self.reference_windows)
+        if self.labeled_cases:
+            values["labeled_cases"] = list(self.labeled_cases)
+        else:
+            values.pop("labeled_cases")
         return values
 
 

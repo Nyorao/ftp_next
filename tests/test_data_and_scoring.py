@@ -56,6 +56,19 @@ def test_unlabeled_sample_opens_no_mask(config, context, monkeypatch):
     assert dataset.root / "label" / name in opened
 
 
+def test_explicit_training_cases_drive_labeled_batches(config):
+    selected = replace(config, labeled_cases=["SPIDER_002"], slice_context="adaptive")
+    cfg = ExperimentConfig.from_dict(selected.to_dict()).validate()
+    dataset, sampler, split = build_training_data(cfg)
+
+    assert split["training_partition_unit"] == "case"
+    assert split["labeled_cases"] == ["SPIDER_002"]
+    assert split["unlabeled_cases"] == ["SPIDER_001"]
+    assert len(dataset.labeled_names) == cfg.labelnum
+    for batch in sampler:
+        assert [dataset.names[index] in dataset.labeled_names for index in batch] == [True, True, False, False]
+
+
 def test_training_and_validation_open_no_test_files(config, monkeypatch, two_cpu_threads):
     png = Path(config.root_path)
     test_roots = (png / "test", png.parent / "mha" / "test")

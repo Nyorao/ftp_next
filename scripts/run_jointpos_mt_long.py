@@ -29,23 +29,36 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def prepare(output):
+def prepare(output, dataset_dir=None):
     base = ROOT / "configs/reference_joint/seed42"
     jobs = []
     for percent, cases, slices in BUDGETS:
         directory = output / f"pct{percent}"
+        inventory = None
+        data_options = {}
+        if dataset_dir is not None:
+            spider = dataset_dir / "spider"
+            inventory = read(spider / "splits" / f"pct{percent}.json")
+            data_options = dict(root_path=str(spider / "slice_png_order"),
+                                context_geometry_manifest=str(spider / "spider_image_geometry_manifest.json"),
+                                labeled_cases=inventory["labeled_cases"])
         teacher = replace(load_config(base / "A.yaml"), labelnum=slices,
-                          output_dir=str(directory / "A"))
+                          output_dir=str(directory / "A"), **data_options)
         _, sampler, split = build_training_data(teacher)
+        expected_cases = (inventory["labeled_cases"] if inventory is not None
+                          else split["split_cases"]["train"][:cases])
         if (len(split["split_cases"]["train"]) != 168 or split["available_training_slices"] != 3732
                 or len(split["validation_cases"]) != 21 or not split["case_disjoint_labeled_unlabeled"]
-                or split["labeled_cases"] != split["split_cases"]["train"][:cases]):
+                or len(expected_cases) != cases or split["labeled_cases"] != expected_cases):
             raise ValueError(f"Data do not match the {cases}-case budget")
+        if inventory is not None and any(inventory[key] != split[key] for key in (*SPLIT_FIELDS, "split_cases")):
+            raise ValueError(f"Dataset inventory differs from splits/pct{percent}.json")
         settings = dict(max_steps=200 * len(sampler), eval_every=5 * len(sampler), max_seconds=7 * 86400)
         mt = replace(teacher, slice_context="none", output_dir=str(directory / "MT"), **settings)
         joint = replace(load_config(base / "JOINT-pos.yaml"), output_dir=str(directory / "JOINT-pos"),
                         labelnum=slices, reference_teacher=str(directory / "A/last.pt"),
-                        reference_teacher_sha256="", reference_cache=str(directory / "cache"), **settings)
+                        reference_teacher_sha256="", reference_cache=str(directory / "cache"),
+                        **data_options, **settings)
         configs = directory / "configs"
         configs.mkdir(parents=True, exist_ok=True)
         for cfg in (mt, teacher, joint):
@@ -120,13 +133,16 @@ def run_budget(directory, split, mt, teacher, joint):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--dataset-dir", type=Path,
+                        help="Dataset root containing spider/slice_png_order and spider/splits/pct{10,20}.json")
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
     output = args.output_dir.resolve()
+    dataset = args.dataset_dir.resolve() if args.dataset_dir is not None else None
     output.mkdir(parents=True, exist_ok=True)
     with (output / "queue.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        jobs = prepare(output)
+        jobs = prepare(output, dataset)
         if args.prepare_only:
             return
         summary = {}
