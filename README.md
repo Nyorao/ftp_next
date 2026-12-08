@@ -93,6 +93,7 @@ levelkey/                    可导入的包（全部实现）
     geometry.py                  矢状位几何
     case_context.py              PNG 片序与几何清单核对
     reference_cache.py           冻结 A 的概率缓存、参考片选择
+    level_ruler.py               B1：整卷节段标尺（冻结 A 锚定片或全卷多数票）校正伪标签
   models/
     unet.py                      U-Net 骨干、Mean Teacher 学生/教师
     slice_context.py             三片共享编码 + 中心残差融合（A）
@@ -115,6 +116,7 @@ levelkey/                    可导入的包（全部实现）
 scripts/                     命令行入口
   train.py  build_reference_cache.py  evaluate.py  score.py  predict.py
   run_jointpos_mt_long.py      10%/20% 标注长程研究（MT / A / JOINT-pos）
+  run_pseudo_ruler.py          在长程研究上加跑 B1 臂（A-B1 / JOINT-pos-B1）
   summarize_reference_joint.py 三种子汇总
 tools/                       一次性的数据审计、几何清单、分辨率上限、上采样对比、并集下降诊断、锚定片零训练诊断（anchor_diagnostics.py）
 configs/
@@ -163,6 +165,9 @@ python scripts/train.py --resume outputs/reference_joint_20261127/training/seed4
 
 # 10%/20% 标注的长程研究（自动跑 A、缓存、MT、JOINT-pos；重跑同一命令即续训）
 python scripts/run_jointpos_mt_long.py --output-dir outputs/jointpos_mt_long_200e_seed42
+
+# B1：在长程研究上加跑标尺校正伪标签的臂（复用该预算的 A/last.pt 与 cache，与同预算的 A / JOINT-pos 配对比较）
+python scripts/run_pseudo_ruler.py --study outputs/jointpos_mt_long_200e_seed42 --budget 10 --arm A [--ruler volume] [--sigma 4]
 ```
 
 - 输出目录非空时拒绝启动，日志不要写进训练输出目录。
@@ -182,6 +187,7 @@ python -m pytest -q tests/test_smoke.py        # 正式训练前
 - `test_smoke.py`：加载全部配置；A、KV-pos、NB-pos、JOINT-pos 在 32×32 合成数据上训 1 步、暂停、续训到第 2 步并做一次整卷验证。
 - `test_data_and_scoring.py`：无标注样本不打开掩膜、train/test 隔离、缓存的教师哈希、手算的 Dice、病例聚合和编号映射。
 - `test_config_compat.py`：旧配置和旧检查点里已删除方案的键。
+- `test_pseudo_ruler.py`：B1 标尺拟合、校正公式（组织概率不变、非作用像素逐位不变）、标尺字段与目标同一仿射，A / JOINT-pos × anchor / volume 训练启动与续训。
 
 **评估：**
 
