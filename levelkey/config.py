@@ -59,6 +59,10 @@ class ExperimentConfig:
     pseudo_ruler_teacher_sha256: str = ""
     pseudo_ruler_cache: str = ""
     pseudo_ruler_sigma: float = 8.0      # rows on the 224 grid; smaller = stronger ruler
+    # F1: use a pseudo-label pixel only where its tissue (background / vertebra /
+    # canal / disc) equals the frozen A's on the same slice (reference cache);
+    # levelkey/data/tissue_anchor.py. Reference arms only.
+    pseudo_anchor: str = "none"
     checkpoint_every: int = 0
     num_classes: int = 20
     image_size: int = 224
@@ -143,6 +147,10 @@ class ExperimentConfig:
                 raise ValueError("pseudo_ruler requires the frozen A teacher and its probability cache")
         elif self.pseudo_ruler_teacher or self.pseudo_ruler_teacher_sha256 or self.pseudo_ruler_cache:
             raise ValueError("Pseudo-ruler options require pseudo_ruler anchor or volume")
+        if self.pseudo_anchor not in ("none", "tissue"):
+            raise ValueError("pseudo_anchor must be none or tissue")
+        if self.pseudo_anchor != "none" and self.reference_condition != "position":
+            raise ValueError("pseudo_anchor reads the frozen A of a reference arm (reference_condition=position)")
         if not math.isfinite(self.pseudo_ruler_sigma) or self.pseudo_ruler_sigma <= 0:
             raise ValueError("pseudo_ruler_sigma must be finite and positive")
         if type(self.checkpoint_every) is not int or self.checkpoint_every < 0:
@@ -190,6 +198,9 @@ class ExperimentConfig:
             values["labeled_cases"] = list(self.labeled_cases)
         else:
             values.pop("labeled_cases")
+        if self.pseudo_anchor == "none":
+            # Configs written before F1 have no such key; keep them byte-identical.
+            values.pop("pseudo_anchor")
         return values
 
 

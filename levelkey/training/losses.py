@@ -46,12 +46,17 @@ def masked_pseudo_loss(
     confidence: float = 0.8,
     background_confidence: float = 0.95,
     background_weight: float = 0.25,
+    keep: Tensor | None = None,
 ) -> tuple[Tensor, dict[str, float | int | list[int]]]:
     """Use detached hard pseudo labels, with stricter/background-weighted gating.
 
     The reduction denominator is *all* image pixels, including rejected ones.
     Thus a tiny accepted set cannot receive the same total weight as a complete
     pseudo-labeled image. An empty mask returns a differentiable zero.
+
+    ``keep`` (bool, N x H x W) removes pixels from the accepted set before
+    weighting (F1 tissue anchor); coverage then counts the kept pixels only.
+    None leaves the loss exactly as before.
 
     Coverage values all use the total pixel count as denominator, so foreground
     and background coverage sum to overall coverage. Counts and fractions refer
@@ -72,6 +77,11 @@ def masked_pseudo_loss(
     foreground = pseudo_labels != 0
     selected_foreground = foreground & (certainty >= confidence)
     selected_background = ~foreground & (certainty >= background_confidence)
+    if keep is not None:
+        if keep.shape != pseudo_labels.shape or keep.dtype != torch.bool:
+            raise ValueError("keep must be a bool mask of shape (N, H, W)")
+        selected_foreground = selected_foreground & keep
+        selected_background = selected_background & keep
     weights = selected_foreground.float() + background_weight * selected_background.float()
     per_pixel_loss = -logits.float().log_softmax(1).gather(1, pseudo_labels[:, None]).squeeze(1)
     loss = (per_pixel_loss * weights).mean()

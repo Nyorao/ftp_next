@@ -67,7 +67,11 @@ LATERAL_BINS = ((0, 0), (1, 2), (3, 5), (6, 10 ** 6))
 VARIANTS = ("base", "no_case", "no_nb", "no_ref", "V_onehot", "V_T2", "V_gt")
 SCALARS = ("loss", "supervised_s1", "unsupervised_s1", "unsupervised_weight", "coverage_s1",
            "foreground_coverage_s1", "background_coverage_s1", "predicted_foreground_fraction_s1",
-           "grad_norm_s1", "lr")
+           "grad_norm_s1", "lr",
+           # F1 tissue anchor (pseudo_anchor=tissue); absent in other runs.
+           "anchor_excluded_fraction", "anchor_excluded_selected_fraction",
+           "anchor_foreground_on_a_background_selected_fraction",
+           "anchor_background_on_a_foreground_selected_fraction")
 
 
 # ----------------------------------------------------------------- helpers ---
@@ -245,7 +249,8 @@ def onset(series, best_index, threshold):
 def read_training_log(path, window, grad_clip):
     bins = defaultdict(lambda: dict(n=0, sums=defaultdict(float), counts=defaultdict(int), maxima={},
                                     lists=defaultdict(list), pred=np.zeros(20, np.int64),
-                                    selected=np.zeros(20, np.int64), clipped=0))
+                                    selected=np.zeros(20, np.int64), anchored=np.zeros(20, np.int64),
+                                    clipped=0))
     nonfinite = 0
     with Path(path).open() as stream:
         for line in stream:
@@ -276,6 +281,8 @@ def read_training_log(path, window, grad_clip):
             if "predicted_pixels_per_class_s1" in row:
                 b["pred"] += np.asarray(row["predicted_pixels_per_class_s1"], dtype=np.int64)
                 b["selected"] += np.asarray(row["selected_pixels_per_class_s1"], dtype=np.int64)
+            if "anchor_excluded_selected_pixels_per_class" in row:
+                b["anchored"] += np.asarray(row["anchor_excluded_selected_pixels_per_class"], dtype=np.int64)
     out = []
     for index in sorted(bins):
         b = bins[index]
@@ -289,6 +296,9 @@ def read_training_log(path, window, grad_clip):
         total = b["pred"].sum()
         row["pseudo_share"] = (b["pred"] / total).tolist() if total else None
         row["pseudo_accepted"] = [ratio(s, p) for s, p in zip(b["selected"], b["pred"])] if total else None
+        # Share of the teacher's class-c pixels that the tissue anchor removed after the confidence gate.
+        row["anchor_removed"] = ([ratio(a, p) for a, p in zip(b["anchored"], b["pred"])]
+                                 if total and b["anchored"].any() else None)
         out.append(row)
     return out, nonfinite
 
@@ -398,6 +408,20 @@ def run_history(args, out):
                     + "".join((", ".join(f"{v:.3f}" for v in d[k]) if k in d else "—") + " | " for k in gate_keys)
                     + " | ".join(("—" if shares is None else f"{100 * shares[c]:.3f} ({fmt(d['pseudo_accepted'][c], 0, 100)})")
                                  for c in watch) + " |")
+            if any(d.get("anchor_excluded_fraction") is not None for d in r["dynamics"]):
+                lines += ["", "### Tissue anchor (F1): pixels where the EMA teacher's tissue differs from frozen A "
+                          "(% of unlabelled pixels; gated = would have passed the confidence gate)", "",
+                          "| epochs | differs | differs, gated | teacher fg on A bg, gated | teacher bg on A fg, gated | "
+                          + " | ".join(f"removed {NAMES[c]} % of its pseudo pixels" for c in watch) + " |",
+                          "|---|---:|---:|---:|---:|" + "---:|" * len(watch)]
+                for d in r["dynamics"]:
+                    removed = d.get("anchor_removed")
+                    lines.append(
+                        f"| {d['epochs'][0]:g}-{d['epochs'][1]:g} | {fmt(d['anchor_excluded_fraction'], 2, 100)} | "
+                        f"{fmt(d['anchor_excluded_selected_fraction'], 2, 100)} | "
+                        f"{fmt(d['anchor_foreground_on_a_background_selected_fraction'], 2, 100)} | "
+                        f"{fmt(d['anchor_background_on_a_foreground_selected_fraction'], 2, 100)} | "
+                        + " | ".join("—" if removed is None else fmt(removed[c], 1, 100) for c in watch) + " |")
         lines.append("")
     if len(runs) > 1:
         lines += ["## Side by side (primary network, valid Dice %)", "",

@@ -94,6 +94,7 @@ levelkey/                    可导入的包（全部实现）
     case_context.py              PNG 片序与几何清单核对
     reference_cache.py           冻结 A 的概率缓存、参考片选择
     level_ruler.py               B1：整卷节段标尺（冻结 A 锚定片或全卷多数票）校正伪标签
+    tissue_anchor.py             F1：伪标签只保留与冻结 A 组织类别一致的像素
   models/
     unet.py                      U-Net 骨干、Mean Teacher 学生/教师
     slice_context.py             三片共享编码 + 中心残差融合（A）
@@ -117,6 +118,7 @@ scripts/                     命令行入口
   train.py  build_reference_cache.py  evaluate.py  score.py  predict.py
   run_jointpos_mt_long.py      10%/20% 标注长程研究（MT / A / JOINT-pos）
   run_pseudo_ruler.py          在长程研究上加跑 B1 臂（A-B1 / JOINT-pos-B1）
+  run_pseudo_anchor.py         在长程研究上加跑 F1 臂（JOINT-pos-TA）
   summarize_reference_joint.py 三种子汇总
 tools/                       一次性的数据审计、几何清单、分辨率上限、上采样对比、并集下降诊断、锚定片零训练诊断（anchor_diagnostics.py）
 configs/
@@ -168,6 +170,9 @@ python scripts/run_jointpos_mt_long.py --output-dir outputs/jointpos_mt_long_200
 
 # B1：在长程研究上加跑标尺校正伪标签的臂（复用该预算的 A/last.pt 与 cache，与同预算的 A / JOINT-pos 配对比较）
 python scripts/run_pseudo_ruler.py --study outputs/jointpos_mt_long_200e_seed42 --budget 10 --arm A [--ruler volume] [--sigma 4]
+
+# F1：JOINT-pos 的伪标签只在 EMA 教师与冻结 A 组织类别一致处计损失（与同预算 JOINT-pos 配对比较）
+python scripts/run_pseudo_anchor.py --study <长程研究目录> --budget 10 [--checkpoint-every 1720]
 ```
 
 - 输出目录非空时拒绝启动，日志不要写进训练输出目录。

@@ -9,6 +9,7 @@ each pixel is conditioned on references from the patient it came from.
 import torch
 
 from levelkey.data.level_ruler import rectify_batch
+from levelkey.data.tissue_anchor import anchor_keep, route_keep
 from levelkey.training.augment import aligned_cutmix, strong_view
 from levelkey.training.losses import segmentation_loss, masked_pseudo_loss, linear_ramp
 
@@ -34,6 +35,9 @@ def train_reference_step(model, optimizer, batch, cfg, device, step):
         target = model.teachers[0](image[~labeled], reference=select(reference, ~labeled)).softmax(1)
         if cfg.pseudo_ruler != 'none':
             target, ruler_metrics = rectify_batch(target, batch, ~labeled, cfg)
+        keep, anchor_metrics = None, {}
+        if cfg.pseudo_anchor != 'none':
+            keep, anchor_metrics = anchor_keep(target, batch['anchor_tissue'].to(device)[~labeled], cfg)
     seed = cfg.seed + step * 104729
     strong = strong_view(image, seed, cfg.noise_std, cfg.gain_std)
     condition = dict(reference)
@@ -46,6 +50,8 @@ def train_reference_step(model, optimizer, batch, cfg, device, step):
             for j, offset in enumerate(NEIGHBOR_INTENSITY_OFFSETS)], 1)
     mixed, target, donor, mask = aligned_cutmix(strong[~labeled], target, seed + 17,
                                                cfg.cutmix_probability, return_routing=True)
+    if keep is not None:
+        keep = route_keep(keep, donor, mask)
     strong = strong.clone(); strong[~labeled] = mixed
     indices = torch.arange(len(image), device=device)
     indices[~labeled] = indices[~labeled][donor]
@@ -57,7 +63,7 @@ def train_reference_step(model, optimizer, batch, cfg, device, step):
     logits = student(strong, reference=condition)
     supervised = segmentation_loss(logits[labeled], label[labeled])
     unsupervised, coverage = masked_pseudo_loss(logits[~labeled], target,
-        cfg.confidence, cfg.background_confidence, cfg.background_weight)
+        cfg.confidence, cfg.background_confidence, cfg.background_weight, keep=keep)
     ramp = linear_ramp(step, cfg.warmup_steps, cfg.ramp_steps)
     weight = cfg.unsupervised_weight * ramp
     loss = supervised + weight * unsupervised
@@ -74,6 +80,7 @@ def train_reference_step(model, optimizer, batch, cfg, device, step):
         context_gamma=[float(m.gamma.detach()) for m in student.context_fusion])
     metrics.update({key + '_s1': value for key, value in coverage.items()})
     metrics.update(ruler_metrics)
+    metrics.update(anchor_metrics)
     metrics['reference_gates'] = [float(m.gate.detach().tanh()) for m in student.reference_adapters]
     if neighbors:
         metrics['reference_sources'] = cfg.reference_sources

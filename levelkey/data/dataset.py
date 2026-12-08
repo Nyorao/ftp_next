@@ -324,6 +324,14 @@ def build_training_data(cfg):
             sampling='random', gt_curriculum=False,
             reference_labels_restricted_to_labeled_files=True, geometry=receipt)
         dataset = ReferenceTrainingDataset(dataset, cfg, cache)
+        if cfg.pseudo_anchor != 'none':
+            from levelkey.data.tissue_anchor import MIN_SUPPORT, TISSUES, TissueAnchorDataset
+            dataset = TissueAnchorDataset(dataset, cache)
+            manifest['pseudo_anchor'] = dict(anchor=cfg.pseudo_anchor, tissues=list(TISSUES),
+                source='frozen A probabilities of the target slice (reference cache), target affine',
+                teacher_sha256=teacher_hash, cache_manifest_sha256=cache.manifest_hash,
+                neutral='labeled samples and pixels with A support <= min_support',
+                min_support=MIN_SUPPORT, compares_levels=False)
     if cfg.pseudo_ruler != 'none':
         from levelkey.data.level_ruler import attach_rulers
         dataset, manifest['pseudo_ruler'] = attach_rulers(dataset, cfg, labeled)
