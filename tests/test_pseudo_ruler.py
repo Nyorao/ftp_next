@@ -27,14 +27,18 @@ CONFIGS = Path(__file__).resolve().parents[1] / "configs/reference_joint/seed42"
 
 
 def make_case(levels=6, offset=0, canal_peak=5):
-    """(rows = SI, cols = AP, slices); class 1 = most caudal vertebra, discs 11+k above."""
+    """(rows = SI, cols = AP, slices); class 1 = most caudal vertebra.
+
+    SPIDER numbering: disc 11 + c lies below vertebra c (11 = L5/S1 under L5), so the
+    disc above vertebra 1 + k is 12 + k. No L5/S1 disc is drawn.
+    """
     labels = np.zeros((ROWS, COLS, SLICES), dtype=np.uint8)
     for s in range(1, SLICES - 1):
         bottom = ROWS - 8 - offset
         for k in range(levels):
             v_hi = bottom - 11 * k
             labels[v_hi - 7:v_hi + 1, 8:28, s] = 1 + k
-            labels[v_hi - 10:v_hi - 7, 9:27, s] = 11 + k
+            labels[v_hi - 10:v_hi - 7, 9:27, s] = 12 + k
         if abs(s - canal_peak) <= 3:
             for k in range(levels):
                 v_hi = bottom - 11 * k
@@ -84,17 +88,17 @@ def test_fit_ruler_uses_the_anterior_column():
     clean = make_case()[:, :, 5].astype(np.int64)
     ruler, fit = lr.fit_ruler(clean)
     assert fit["changed_fraction"] == 0 and fit["skipped_levels"] == 0 and fit["canal_found"]
-    assert sorted(e["cls"] for e in ruler["entries"]) == [1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16]
+    assert sorted(e["cls"] for e in ruler["entries"]) == [1, 2, 3, 4, 5, 6, 12, 13, 14, 15, 16, 17]
     assert ruler["anterior"][:, 15].all() and not ruler["anterior"][:, 45].any()
     # One mislabelled body: the monotone fit gives it back its level.
     swapped = clean.copy()
     swapped[clean == 3] = 5
     ruler2, fit2 = lr.fit_ruler(swapped)
     assert fit2["changed_fraction"] > 0
-    assert sorted(e["cls"] for e in ruler2["entries"]) == [1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16]
+    assert sorted(e["cls"] for e in ruler2["entries"]) == [1, 2, 3, 4, 5, 6, 12, 13, 14, 15, 16, 17]
     stack = [make_case()[:, :, s].astype(np.int64) for s in range(SLICES)]
     volume = lr.consensus_ruler(stack)
-    assert {e["cls"] for e in volume["entries"]} == {1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16}
+    assert {e["cls"] for e in volume["entries"]} == {1, 2, 3, 4, 5, 6, 12, 13, 14, 15, 16, 17}
 
 
 def test_log_weights_cover_only_the_span():

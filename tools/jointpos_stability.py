@@ -487,7 +487,9 @@ def si_order(cases_labels):
         pairs = [(centroid[c], centroid[c + 1]) for c in (*VERTEBRA[:-1], *DISC[:-1])
                  if c in centroid and c + 1 in centroid]
         down = sum(a > b for a, b in pairs)          # lower level number at a larger PNG row (more caudal)
-        sandwich = [(c, 10 + c) for c in VERTEBRA[:-1] if c in centroid and c + 1 in centroid and 10 + c in centroid]
+        # SPIDER numbering (levelkey/data/volume.py): disc 11 = L5/S1 lies below vertebra 1 = L5,
+        # so the disc between vertebrae c and c + 1 is 11 + c (e.g. L4/L5 = 12 between L5 and L4).
+        sandwich = [(c, 11 + c) for c in VERTEBRA[:-1] if c in centroid and c + 1 in centroid and 11 + c in centroid]
         between = sum(min(centroid[c], centroid[c + 1]) < centroid[d] < max(centroid[c], centroid[c + 1])
                       for c, d in sandwich)
         rows[case] = dict(pairs=len(pairs), caudal_at_larger_row=down, discs_between=between,
