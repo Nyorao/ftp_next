@@ -3,6 +3,10 @@
     python scripts/run_jointpos_mt_long.py --output-dir outputs/jointpos_mt_long_200e_seed42
 
 Rerun the same command to skip finished training and resume from last.pt.
+--with-a200 adds the control arm A-200e: A (adaptive triplet CRF, no reference branches)
+trained with the same 200-epoch schedule as MT and JOINT-pos, after the other arms. It is
+the only arm that separates the triplet CRF / backbone from the reference branches over a
+long run; the frozen A (6000 steps) that JOINT-pos reads is not changed.
 """
 import argparse
 from dataclasses import replace
@@ -29,7 +33,7 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def prepare(output, dataset_dir=None):
+def prepare(output, dataset_dir=None, with_a200=False):
     base = ROOT / "configs/reference_joint/seed42"
     jobs = []
     for percent, cases, slices in BUDGETS:
@@ -59,9 +63,10 @@ def prepare(output, dataset_dir=None):
                         labelnum=slices, reference_teacher=str(directory / "A/last.pt"),
                         reference_teacher_sha256="", reference_cache=str(directory / "cache"),
                         **data_options, **settings)
+        a200 = replace(teacher, output_dir=str(directory / "A-200e"), **settings) if with_a200 else None
         configs = directory / "configs"
         configs.mkdir(parents=True, exist_ok=True)
-        for cfg in (mt, teacher, joint):
+        for cfg in (mt, teacher, joint, *([a200] if a200 is not None else [])):
             path = configs / (Path(cfg.output_dir).name + ".json")
             values = cfg.validate().to_dict()
             if path.exists() and read(path) != values:
@@ -69,7 +74,7 @@ def prepare(output, dataset_dir=None):
             write_json(path, values)
         print(f"{percent}%: {cases} cases, {slices} slices, {len(sampler)} steps/epoch, "
               f"{mt.max_steps} main steps", flush=True)
-        jobs.append((directory, split, mt, teacher, joint))
+        jobs.append((directory, split, mt, teacher, joint, a200))
     return jobs
 
 
@@ -107,7 +112,7 @@ def train(directory, cfg, split):
     return read(run / f"valid_step_{cfg.max_steps}.json")["teacher1"]["overall"]
 
 
-def run_budget(directory, split, mt, teacher, joint):
+def run_budget(directory, split, mt, teacher, joint, a200=None):
     mt_scores = train(directory, mt, split)
     train(directory, teacher, split)
     config = directory / "configs/JOINT-pos.json"
@@ -119,6 +124,7 @@ def run_budget(directory, split, mt, teacher, joint):
             or source["teacher_sha256"] != file_hash(joint.reference_teacher)):
         raise ValueError(f"Reference cache does not match the completed teacher at {directory}")
     joint_scores = train(directory, joint, split)
+    a200_scores = train(directory, a200, split) if a200 is not None else None
     timings = [json.loads(line) for line in (directory / "timings.jsonl").read_text().splitlines()]
     row = dict(labeled_cases=len(split["labeled_cases"]), labeled_slices=mt.labelnum,
                epochs=200, steps=mt.max_steps, teacher_sha256=source["teacher_sha256"],
@@ -127,6 +133,8 @@ def run_budget(directory, split, mt, teacher, joint):
     for metric in ("dice", "dice_union_present"):
         row[metric] = dict(MT=mt_scores[metric], JOINT_pos=joint_scores[metric],
                            difference_pp=100 * (joint_scores[metric] - mt_scores[metric]))
+        if a200_scores is not None:
+            row[metric]["A_200e"] = a200_scores[metric]
     return row
 
 
@@ -136,13 +144,15 @@ def main():
     parser.add_argument("--dataset-dir", type=Path,
                         help="Dataset root containing spider/slice_png_order and spider/splits/pct{10,20}.json")
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--with-a200", action="store_true",
+                        help="also train the control A-200e (triplet CRF, no reference, 200-epoch schedule)")
     args = parser.parse_args()
     output = args.output_dir.resolve()
     dataset = args.dataset_dir.resolve() if args.dataset_dir is not None else None
     output.mkdir(parents=True, exist_ok=True)
     with (output / "queue.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        jobs = prepare(output, dataset)
+        jobs = prepare(output, dataset, args.with_a200)
         if args.prepare_only:
             return
         summary = {}
