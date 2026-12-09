@@ -158,6 +158,7 @@ tools/                       一次性分析脚本，只读已有的 run 和数�
   b1_breakdown.py  ruler_audit.py   B1 的配对拆解；B1 标尺与 GT 的对照
   jointpos_stability.py        JOINT-pos 后期崩溃诊断（history / inputs / probe）
   error_decomposition.py       把丢掉的 Dice 拆成错号、整块结构、远处、边界带，并按离参考片的距离分层
+  boundary_bias.py             V7 放大后扫背景系数（留一法选系数），检验边界外扩是否只是校准偏差
 configs/
   reference_joint/seed{42,43,44}/{A,KV-pos,NB-pos,JOINT-pos,JOINT-pos-TA}.yaml
   plans/                       预先写定的判定规则

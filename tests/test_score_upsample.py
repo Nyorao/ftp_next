@@ -65,6 +65,9 @@ def test_score_offset_linear_equals_evaluate_upsampling_v7(tmp_path, monkeypatch
         v7 = eu.evaluate_run(budget / "JOINT-pos-TA/last.pt", None, None, torch.device("cpu"), False)
         ed.main(["--study", str(tmp_path / "study"), "--budget", "10", "--upsample", "offset_linear",
                  "--geometry-manifest", str(manifest)])
+        import boundary_bias
+        boundary_bias.main(["--study", str(tmp_path / "study"), "--budget", "10", "--arms", "MT", "JOINT-pos-TA",
+                            "--device", "cpu", "--geometry-manifest", str(manifest)])
     evaluation = tmp_path / "study" / "evaluation"
     nearest = json.loads((evaluation / "last_valid/pct10/JOINT-pos-TA/results.json").read_text())
     linear = json.loads((evaluation / "last_valid_offset_linear/pct10/JOINT-pos-TA/results.json").read_text())
@@ -77,3 +80,22 @@ def test_score_offset_linear_equals_evaluate_upsampling_v7(tmp_path, monkeypatch
     ceiling = json.loads((evaluation / "last_valid_offset_linear/ceiling_32/results.json").read_text())
     assert ceiling["upsample"] == "offset_linear"
     assert (evaluation / "last_valid_offset_linear/pct10/error_decomposition.md").is_file()
+    sweep = json.loads((evaluation / "last_valid_offset_linear/pct10/boundary_bias.json").read_text())
+    ta = sweep["arms"]["JOINT-pos-TA"]
+    assert ta["checked_against_score"] is True
+    assert ta["per_case"]["SPIDER_003"]["1.0"]["dice"] == pytest.approx(100 * linear["per_case"][0]["dice"])
+    ratios = [ta["per_case"]["SPIDER_003"][str(w)]["fg_ratio"] for w in sweep["scales"]]
+    assert ratios == sorted(ratios, reverse=True)  # a larger background scale never grows foreground
+    assert len(ta["loo"]["chosen"]) == 1
+
+
+def test_leave_one_out_never_uses_the_scored_case():
+    import boundary_bias
+    scales = [0.5, 1.0, 2.0]
+    # Case c0 alone prefers w=0.5 strongly; the other cases prefer w=2.
+    dice = {"c0": [99.0, 50.0, 10.0], "c1": [70.0, 80.0, 90.0], "c2": [70.0, 80.0, 90.0]}
+    per_case = {c: {w: {"dice": v} for w, v in zip(scales, values)} for c, values in dice.items()}
+    cases, table, chosen, loo = boundary_bias.leave_one_out(per_case, scales)
+    assert cases == ["c0", "c1", "c2"]
+    assert chosen[0] == 2.0 and loo[0] == 10.0      # c0 is scored with the w chosen on c1, c2
+    assert chosen[1] == 0.5 and loo[1] == 70.0     # others c0, c2: means 84.5 / 65 / 50 -> w=0.5

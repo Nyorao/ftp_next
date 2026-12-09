@@ -90,11 +90,15 @@ class OffsetLinear:
                                               dtype=torch.float32, device=device)
         return self.cache[key]
 
-    def __call__(self, probabilities, shape):
+    def interpolate(self, probabilities, shape):
+        """Class maps [C, *shape] before the argmax."""
         import torch
         rows = self.matrix(shape[0], probabilities.shape[-2], probabilities.device)
         cols = self.matrix(shape[1], probabilities.shape[-1], probabilities.device)
-        return torch.einsum("ij,cjk,lk->cil", rows, probabilities.float(), cols).argmax(0)
+        return torch.einsum("ij,cjk,lk->cil", rows, probabilities.float(), cols)
+
+    def __call__(self, probabilities, shape):
+        return self.interpolate(probabilities, shape).argmax(0)
 
     def labels(self, small, shape):
         """Ceiling path: one-hot labels on the network grid, float64 argmax (ties -> lower class),
