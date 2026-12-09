@@ -104,7 +104,7 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 **工程**
 
 - [ ] 目录重构只在 CPU 上核对过，CUDA 未核。
-- [ ] 论文主图 `figures/jointpos_main_20261201/` 需要更新为含组织锚定的 JOINT-pos-TA。
+- [x] 论文主图已更新为含组织锚定的 JOINT-pos-TA：`figures/levelkey_main_20261209/`（2026-12-09）。无锚 JOINT-pos 的旧图留在 `figures/jointpos_main_20261201/`，那里的代码行号仍指向重构前的 `freqssl/`。
 
 对照实验的入口、历史资料和训练产物的保留位置见 [对照实验索引](docs/comparison_experiments.md)。
 
