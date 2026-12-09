@@ -7,6 +7,10 @@ Rerun the same command to skip finished training and resume from last.pt.
 trained with the same 200-epoch schedule as MT and JOINT-pos, after the other arms. It is
 the only arm that separates the triplet CRF / backbone from the reference branches over a
 long run; the frozen A (6000 steps) that JOINT-pos reads is not changed.
+
+--seed N repeats the whole study with another seed (its own frozen A, cache, MT, JOINT-pos);
+labelled cases, data and schedule are unchanged. Use a new --output-dir per seed.
+--budgets 10 runs only the 10% budget. Without these options the configs are unchanged.
 """
 import argparse
 from dataclasses import replace
@@ -33,7 +37,7 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def prepare(output, dataset_dir=None, with_a200=False):
+def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20)):
     base = ROOT / "configs/reference_joint/seed42"
     teacher_base = load_config(base / "A.yaml")
     joint_base = load_config(base / "JOINT-pos.yaml")
@@ -47,11 +51,13 @@ def prepare(output, dataset_dir=None, with_a200=False):
         geometry = spider / "spider_image_geometry_manifest.json"
     jobs = []
     for percent, cases, slices in BUDGETS:
+        if percent not in budgets:
+            continue
         directory = output / f"pct{percent}"
         inventory = read(spider / "splits" / f"pct{percent}.json")
         data_options = dict(root_path=str(root_path), context_geometry_manifest=str(geometry),
                             labeled_cases=inventory["labeled_cases"])
-        teacher = replace(teacher_base, labelnum=slices,
+        teacher = replace(teacher_base, labelnum=slices, seed=seed,
                           output_dir=str(directory / "A"), **data_options)
         _, sampler, split = build_training_data(teacher)
         expected_cases = inventory["labeled_cases"]
@@ -63,7 +69,7 @@ def prepare(output, dataset_dir=None, with_a200=False):
             raise ValueError(f"Dataset inventory differs from splits/pct{percent}.json")
         settings = dict(max_steps=200 * len(sampler), eval_every=5 * len(sampler), max_seconds=7 * 86400)
         mt = replace(teacher, slice_context="none", output_dir=str(directory / "MT"), **settings)
-        joint = replace(joint_base, output_dir=str(directory / "JOINT-pos"),
+        joint = replace(joint_base, output_dir=str(directory / "JOINT-pos"), seed=seed,
                         labelnum=slices, reference_teacher=str(directory / "A/last.pt"),
                         reference_teacher_sha256="", reference_cache=str(directory / "cache"),
                         **data_options, **settings)
@@ -150,13 +156,15 @@ def main():
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--with-a200", action="store_true",
                         help="also train the control A-200e (triplet CRF, no reference, 200-epoch schedule)")
+    parser.add_argument("--seed", type=int, default=42, help="seed of every arm, frozen A included")
+    parser.add_argument("--budgets", type=int, nargs="+", choices=(10, 20), default=[10, 20])
     args = parser.parse_args()
     output = args.output_dir.resolve()
     dataset = args.dataset_dir.resolve() if args.dataset_dir is not None else None
     output.mkdir(parents=True, exist_ok=True)
     with (output / "queue.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        jobs = prepare(output, dataset, args.with_a200)
+        jobs = prepare(output, dataset, args.with_a200, args.seed, tuple(args.budgets))
         if args.prepare_only:
             return
         summary = {}
