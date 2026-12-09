@@ -4,7 +4,8 @@
         --geometry-manifest "$SPIDER_DIR/spider_image_geometry_manifest.json" [--arms MT JOINT-pos-TA]
 
 Reads the predictions that scripts/score.py saved
-(<study>/evaluation/<checkpoint>_valid/pctXX/<arm>/predictions/*.mha), the native label
+(<study>/evaluation/<checkpoint>_valid[_offset_linear]/pctXX/<arm>/predictions/*.mha; pass the same
+--upsample as score.py), the native label
 volumes, and the frozen-A cache manifest (only to locate the anchor slice). No GPU, no
 checkpoint. Prints and writes <study>/evaluation/<checkpoint>_valid/pctXX/error_decomposition.md.
 
@@ -24,8 +25,8 @@ gets one category, first match wins, all in the 2D sagittal slice:
 The points add up exactly to 100 - Dice per arm (asserted), and the counts must match the
 arm's results.json (asserted). Rows are also split by the slice's distance from the
 frozen-A anchor slice (max predicted canal; the reference slice of JOINT-pos), so that
-lateral errors show up. The ceiling row pushes the GT through the 224 round trip
-(score.py's ceiling_<size>): what the conversion alone costs and in which category.
+lateral errors show up. The ceiling row pushes the GT through the same 224 round trip
+(score.py's ceiling_<size>, same --upsample): what the conversion alone costs and where.
 
 How to read it: a coarse region prior (where each class lies) can only fix "structure" and
 "far" points; finer resolution or boundary refinement targets "boundary" beyond the
@@ -195,7 +196,9 @@ def run_study(args):
     from levelkey.cli.score import ceiling_case, verified_spacing
     from levelkey.evaluation.volumes import _audit_raw_case
     study = args.study.resolve()
-    evaluation = study / "evaluation" / f"{args.checkpoint}_valid" / f"pct{args.budget}"
+    root = study / "evaluation" / (f"{args.checkpoint}_valid"
+                                   + ("" if args.upsample == "nearest" else f"_{args.upsample}"))
+    evaluation = root / f"pct{args.budget}"
     if not evaluation.is_dir():
         raise FileNotFoundError(f"{evaluation} missing: run scripts/score.py on this study first")
     arms = args.arms or sorted(p.parent.name for p in evaluation.glob("*/results.json"))
@@ -210,7 +213,7 @@ def run_study(args):
     anchors = anchors_from_cache(find_cache(study, args.budget, arms, args.cache), groups)
     manifest = read_json(args.geometry_manifest)
     results = {arm: {c["case"]: c for c in read_json(evaluation / arm / "results.json")["cases"]} for arm in arms}
-    ceiling_path = study / "evaluation" / f"{args.checkpoint}_valid" / f"ceiling_{config['image_size']}" / "results.json"
+    ceiling_path = root / f"ceiling_{config['image_size']}" / "results.json"
     ceiling_expected = ({c["case"]: c for c in read_json(ceiling_path)["cases"]}
                         if ceiling_path.exists() else None)
     sources = ["ceiling", *arms]
@@ -222,7 +225,8 @@ def run_study(args):
         target = sitk.GetArrayFromImage(image)
         spacing, _ = verified_spacing(record, manifest, image)
         slice_mm = float(spacing[record["slice_axis"]])
-        volumes = {"ceiling": ceiling_case(SimpleNamespace(root=png_root / "valid"), record, config["image_size"])}
+        volumes = {"ceiling": ceiling_case(SimpleNamespace(root=png_root / "valid"), record,
+                                           config["image_size"], args.upsample)}
         if ceiling_expected is not None:
             check_counts(case, volumes["ceiling"], target, ceiling_expected[case]["classes"])
         for arm in arms:
@@ -269,10 +273,10 @@ def fmt(value, digits=2):
     return "–" if value is None else f"{value:.{digits}f}"
 
 
-def report(out, sources, gt_fg_total, band, top):
+def report(out, sources, gt_fg_total, band, top, upsample="nearest"):
     head = "| source | Dice | lost | numbering | structure | boundary | far |"
     rule = "|---|---:|---:|---:|---:|---:|---:|"
-    lines = [f"# Error decomposition (band = {band} native px)", "",
+    lines = [f"# Error decomposition (band = {band} native px, upsample = {upsample})", "",
              "Lost Dice points = 100 - Dice; columns add up to it. structure = whole 2D structures missed "
              "or spurious; far = partial errors beyond the band. ceiling = GT through the 224 round trip.", "",
              "## Overall", "", head, rule]
@@ -349,13 +353,15 @@ def main(argv=None):
     parser.add_argument("--budget", type=int, choices=(10, 20), required=True)
     parser.add_argument("--arms", nargs="+", help="arms under evaluation/<ckpt>_valid/pctXX (default: all scored)")
     parser.add_argument("--checkpoint", choices=("last", "best"), default="last")
+    parser.add_argument("--upsample", choices=("nearest", "offset_linear"), default="nearest",
+                        help="which score.py evaluation to read (same flag as score.py)")
     parser.add_argument("--band", type=int, choices=EDGES, default=3, help="boundary band in native pixels")
     parser.add_argument("--cache", help="frozen-A cache dir (default: an arm's reference_cache, else pctXX/cache)")
     parser.add_argument("--geometry-manifest", type=Path, default=ROOT / "data/spider_image_geometry_manifest.json")
     parser.add_argument("--top", type=int, default=6)
     args = parser.parse_args(argv)
     out, sources, gt_fg_total, evaluation = run_study(args)
-    lines = report(out, sources, gt_fg_total, args.band, args.top)
+    lines = report(out, sources, gt_fg_total, args.band, args.top, args.upsample)
     text = "\n".join(lines) + "\n"
     (evaluation / "error_decomposition.md").write_text(text)
     (evaluation / "error_decomposition.json").write_text(json.dumps(to_json(out, sources, gt_fg_total, args.band)))

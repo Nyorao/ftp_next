@@ -249,4 +249,4 @@ python scripts/predict.py --checkpoint <JOINT-pos-TA last.pt> --input /path/to/s
 ```
 
 - **主 Dice**：先在病例内对 GT 中出现的前景类取平均，再对病例等权平均。`union-present` 还计入预测出但 GT 中没有的前景类。背景不计分。
-- **`scripts/score.py`** 的指标定义在 [`levelkey/evaluation/scoring.py`](levelkey/evaluation/scoring.py) 的 `POLICY`：Dice、IoU（体素计数必须与训练日志一致）、HD95（MedPy 合并写法，另附 MONAI 写法）、双向 ASSD、漏检惩罚版距离、检出率、椎体/椎管/椎间盘分组、错号、224 往返上限，以及组间配对差（bootstrap 95% CI）。结果写在 `<研究目录>/evaluation/<检查点>_valid/`。
+- **`scripts/score.py`** 的指标定义在 [`levelkey/evaluation/scoring.py`](levelkey/evaluation/scoring.py) 的 `POLICY`：Dice、IoU（体素计数必须与训练日志一致）、HD95（MedPy 合并写法，另附 MONAI 写法）、双向 ASSD、漏检惩罚版距离、检出率、椎体/椎管/椎间盘分组、错号、224 往返上限，以及组间配对差（bootstrap 95% CI）。结果写在 `<研究目录>/evaluation/<检查点>_valid/`。加 `--upsample offset_linear` 时，同一 logits 改用带常数偏移的线性放大（`tools/evaluate_upsampling.py` 的 V7，只改推理），结果写在 `<检查点>_valid_offset_linear/`；训练日志计数仍用最近邻预测核对。
