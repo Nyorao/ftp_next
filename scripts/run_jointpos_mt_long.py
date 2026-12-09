@@ -1,6 +1,6 @@
 """Run the seed-42, whole-case 10%/20% JOINT-pos vs single-slice MT study on one GPU.
 
-    python scripts/run_jointpos_mt_long.py --output-dir outputs/jointpos_mt_long_200e_seed42
+    python scripts/run_jointpos_mt_long.py --output-dir outputs/jointpos_mt_long_200e_seed42_for_next
 
 Rerun the same command to skip finished training and resume from last.pt.
 --with-a200 adds the control arm A-200e: A (adaptive triplet CRF, no reference branches)
@@ -39,33 +39,37 @@ def read(path):
 
 def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20)):
     base = ROOT / "configs/reference_joint/seed42"
+    teacher_base = load_config(base / "A.yaml")
+    joint_base = load_config(base / "JOINT-pos.yaml")
+    if dataset_dir is None:
+        root_path = Path(teacher_base.root_path)
+        spider = root_path.parent
+        geometry = Path(teacher_base.context_geometry_manifest).resolve()
+    else:
+        spider = dataset_dir / "spider"
+        root_path = spider / "slice_png_order"
+        geometry = spider / "spider_image_geometry_manifest.json"
     jobs = []
     for percent, cases, slices in BUDGETS:
         if percent not in budgets:
             continue
         directory = output / f"pct{percent}"
-        inventory = None
-        data_options = {}
-        if dataset_dir is not None:
-            spider = dataset_dir / "spider"
-            inventory = read(spider / "splits" / f"pct{percent}.json")
-            data_options = dict(root_path=str(spider / "slice_png_order"),
-                                context_geometry_manifest=str(spider / "spider_image_geometry_manifest.json"),
-                                labeled_cases=inventory["labeled_cases"])
-        teacher = replace(load_config(base / "A.yaml"), labelnum=slices, seed=seed,
+        inventory = read(spider / "splits" / f"pct{percent}.json")
+        data_options = dict(root_path=str(root_path), context_geometry_manifest=str(geometry),
+                            labeled_cases=inventory["labeled_cases"])
+        teacher = replace(teacher_base, labelnum=slices, seed=seed,
                           output_dir=str(directory / "A"), **data_options)
         _, sampler, split = build_training_data(teacher)
-        expected_cases = (inventory["labeled_cases"] if inventory is not None
-                          else split["split_cases"]["train"][:cases])
+        expected_cases = inventory["labeled_cases"]
         if (len(split["split_cases"]["train"]) != 168 or split["available_training_slices"] != 3732
                 or len(split["validation_cases"]) != 21 or not split["case_disjoint_labeled_unlabeled"]
                 or len(expected_cases) != cases or split["labeled_cases"] != expected_cases):
             raise ValueError(f"Data do not match the {cases}-case budget")
-        if inventory is not None and any(inventory[key] != split[key] for key in (*SPLIT_FIELDS, "split_cases")):
+        if any(inventory[key] != split[key] for key in (*SPLIT_FIELDS, "split_cases")):
             raise ValueError(f"Dataset inventory differs from splits/pct{percent}.json")
         settings = dict(max_steps=200 * len(sampler), eval_every=5 * len(sampler), max_seconds=7 * 86400)
         mt = replace(teacher, slice_context="none", output_dir=str(directory / "MT"), **settings)
-        joint = replace(load_config(base / "JOINT-pos.yaml"), output_dir=str(directory / "JOINT-pos"), seed=seed,
+        joint = replace(joint_base, output_dir=str(directory / "JOINT-pos"), seed=seed,
                         labelnum=slices, reference_teacher=str(directory / "A/last.pt"),
                         reference_teacher_sha256="", reference_cache=str(directory / "cache"),
                         **data_options, **settings)
@@ -148,7 +152,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--dataset-dir", type=Path,
-                        help="Dataset root containing spider/slice_png_order and spider/splits/pct{10,20}.json")
+                        help="Override the dataset root from A.yaml with a directory containing spider/")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--with-a200", action="store_true",
                         help="also train the control A-200e (triplet CRF, no reference, 200-epoch schedule)")

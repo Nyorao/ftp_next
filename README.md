@@ -134,23 +134,24 @@ pyproject.toml  requirements.txt
 
 **环境。** 项目记录的环境是 Python 3.10、PyTorch 2.0.1，依赖见 [`requirements.txt`](requirements.txt)。所有脚本都从仓库根目录运行，不需要安装；`pip install -e .` 之后也可以用 `levelkey-train` 等命令或 `python -m levelkey.cli.<命令>`。
 
-**数据与路径。** 配置里的路径支持 `${变量}` 和 `${变量:-默认值}`。
+**数据与路径。** 新训练统一使用 `for_next` 数据。配置里的路径支持 `${变量}` 和 `${变量:-默认值}`。
 
 | 环境变量 | 作用 | 未设置时 |
 |---|---|---|
-| `SPIDER_PNG_ROOT` | SPIDER PNG 根目录（`root_path`） | `/data/zhp/dateset_spine copy/spider/slice_png_order` |
-| `REPO_ROOT` | 仓库内的 `data/`、`outputs/`（几何清单、冻结 A、缓存） | 代码所在的仓库目录 |
+| `SPIDER_PNG_ROOT` | 同一套 `for_next` 数据在当前机器的 PNG 根目录 | `/data/zhp/dataset_spine_for_next/spider/slice_png_order` |
+| `REPO_ROOT` | 仓库目录，用于定位输出、冻结 A 和缓存 | 代码所在的仓库目录 |
 
 ```text
 <root_path>/<split>/image/SPIDER_<病例号>_<切片索引>_<总片数>.png
 <root_path>/<split>/label/SPIDER_<病例号>_<切片索引>_<总片数>.png
 <root_path 的同级>/mha/<split>/{image,label}/      整卷评估用的 MHA
+<root_path 的同级>/spider_image_geometry_manifest.json
+<root_path 的同级>/splits/pct{10,20}.json       长程实验的病例划分
 ```
 
 **训练。** 每个种子三步，以 seed42 为例：
 
 ```bash
-export SPIDER_PNG_ROOT=/path/to/slice_png_order
 python -m pytest -q tests/test_smoke.py        # 正式训练前先跑
 
 # 1. 冻结 A（输出目录就是参考配置里 reference_teacher 所在目录）
@@ -163,13 +164,13 @@ python scripts/build_reference_cache.py --config configs/reference_joint/seed42/
 python scripts/train.py --config configs/reference_joint/seed42/JOINT-pos.yaml
 
 # 中断后续训
-python scripts/train.py --resume outputs/reference_joint_20261127/training/seed42/JOINT-pos/last.pt
+python scripts/train.py --resume outputs/reference_joint_for_next/training/seed42/JOINT-pos/last.pt
 
 # 10%/20% 标注的长程研究（自动跑 A、缓存、MT、JOINT-pos；重跑同一命令即续训）
-python scripts/run_jointpos_mt_long.py --output-dir outputs/jointpos_mt_long_200e_seed42
+python scripts/run_jointpos_mt_long.py --output-dir outputs/jointpos_mt_long_200e_seed42_for_next
 
 # B1：在长程研究上加跑标尺校正伪标签的臂（复用该预算的 A/last.pt 与 cache，与同预算的 A / JOINT-pos 配对比较）
-python scripts/run_pseudo_ruler.py --study outputs/jointpos_mt_long_200e_seed42 --budget 10 --arm A [--ruler volume] [--sigma 4]
+python scripts/run_pseudo_ruler.py --study outputs/jointpos_mt_long_200e_seed42_for_next --budget 10 --arm A [--ruler volume] [--sigma 4]
 
 # F1：JOINT-pos 的伪标签只在 EMA 教师与冻结 A 组织类别一致处计损失（与同预算 JOINT-pos 配对比较）
 python scripts/run_pseudo_anchor.py --study <长程研究目录> --budget 10 [--checkpoint-every 1720]
@@ -177,7 +178,7 @@ python scripts/run_pseudo_anchor.py --study <长程研究目录> --budget 10 [--
 
 - 输出目录非空时拒绝启动，日志不要写进训练输出目录。
 - 续训会核对源码哈希，训练期间不要 `git pull`。
-- seed42 的参考配置固定了原 A 的文件哈希。重新训练 A 后，要把参考配置里的 `reference_teacher_sha256` 清空。
+- 参考臂使用 `outputs/reference_joint_for_next` 下同种子的 A 和缓存，缓存记录 A 的文件哈希。
 - `scripts/train.py --smoke-test` 跑 8 步加一次整卷验证；不带 `--config` 时读 seed42 的 JOINT-pos 配置。
 
 ## 测试评估入口
@@ -198,12 +199,13 @@ python -m pytest -q tests/test_smoke.py        # 正式训练前
 
 ```bash
 # 单个检查点的整卷 Dice / IoU（与训练期验证相同；默认 valid，test 要显式写 --split test）
-python scripts/evaluate.py --checkpoint outputs/reference_joint_20261127/training/seed42/JOINT-pos/last.pt --network teacher1
+python scripts/evaluate.py --checkpoint outputs/reference_joint_for_next/training/seed42/JOINT-pos/last.pt --network teacher1
 
 # 研究目录下所有完成的 run 的完整评分（valid）
-python scripts/score.py --output-dir outputs/jointpos_mt_long_200e_seed42 [--checkpoint best] [--runs pct10/MT ...]
+python scripts/score.py --output-dir outputs/jointpos_mt_long_200e_seed42_for_next \
+  --geometry-manifest /data/zhp/dataset_spine_for_next/spider/spider_image_geometry_manifest.json
 
-# 三种子汇总（第 6000 步 teacher1，判定规则见 configs/plans/reference_joint_20261127.yaml）
+# 2026-11-27 研究的三种子汇总（第 6000 步 teacher1）
 python scripts/summarize_reference_joint.py
 
 # 分割一份新的 3D MHA / NIfTI；冻结 A 移动过位置时加 --reference-teacher
