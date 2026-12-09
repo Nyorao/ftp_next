@@ -85,7 +85,7 @@ CONFIGS=configs/reference_joint/seed42
 
 ```bash
 "$PYTHON" scripts/evaluate.py \
-  --checkpoint "$STUDY/pct10/JOINT-pos/last.pt" \
+  --checkpoint "$STUDY/pct10/JOINT-pos-TA/last.pt" \
   --split valid --network teacher1 --device cuda:0
 ```
 
@@ -102,6 +102,6 @@ CONFIGS=configs/reference_joint/seed42
   --runs pct10/A pct10/A-B1
 ```
 
-- `--runs` 接受相对研究目录的实际 run 名称。B1 与同预算的基础臂配对，例如 `pct10/A` 与 `pct10/A-B1`。F1 与同预算的 `JOINT-pos` 配对。只需要指标时可加 `--no-predictions`。
+- `--runs` 接受相对研究目录的实际 run 名称。B1 与同预算的基础臂配对，例如 `pct10/A` 与 `pct10/A-B1`。主方法 `JOINT-pos-TA` 与同预算的 `MT` 比较，与无锚消融 `JOINT-pos` 配对。只需要指标时可加 `--no-predictions`。
 - 结果位于 `$STUDY/evaluation/last_valid/` 或 `best_valid/`。用 `overall.csv` 看汇总指标，`per_case.csv` 看逐病例变化，`paired.csv` 看同预算下的配对差值及病例 bootstrap 95% CI。以 `arm_a` 和 `arm_b` 列确认差值方向。
 - 主 Dice 对每例中 GT 出现的前景类取均值，再对病例等权平均。`dice_union_present` 也计入只在预测中出现的类别。评估编号改进时一起报告条件错号率和严重错号病例数。严重错号指病例的条件错号率超过 5%。

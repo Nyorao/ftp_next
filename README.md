@@ -85,14 +85,26 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 
 ## TODO
 
-- [ ] **组织锚定的验证。** 目前只有种子 42、10% 标注一次。还缺：20% 标注（对原研究目录重跑长程入口即补训 JOINT-pos-TA）、种子 43 和第三个种子（加 `--with-no-anchor`，确认无锚版本在新种子上也崩溃）、JOINT-pos-TA 对 MT 的配对 CI、test 集。主表用最后一轮；`best.pt` 是在同一验证集上选的，偏乐观。T9（valid 仅 1 例）在 JOINT-pos-TA 的最后一轮仍从第 100 轮的 53.1 降到 27.4。
-- [ ] **test 集。** 所有结论目前只来自 21 例 valid。`scripts/score.py` 只支持 valid，JOINT-pos 读 test 还需要 test 的参考缓存。
+当前重点是整体效果（2026-12-09 决定）；稳定性的后续验证暂缓。
+
+**效果**
+
+- [ ] **编号。** B1 标尺校正伪标签已实现（`run_pseudo_ruler.py`）。在 `for_next` 10% 标注上 +0.87pp 不显著，修好 SPIDER_160/170，却在三次运行里都让 155/187 变差，没过预设门槛，暂不叠加到 JOINT-pos-TA。`tools/ruler_audit.py` 用来检查标尺本身对不对。零训练的体积级编号解码（“最靠尾侧的腰椎为 1”）还没做。
 - [ ] **分辨率转换上限。** 标签以 224 最近邻缩放后再放回原生尺寸，完美预测也只剩 85.39% 主 Dice，椎间盘损失最大。先看 A1（`tools/evaluate_upsampling.py`，只改推理）的配对结果，再决定是否用 nearest-exact 或 384 输入重训（A2）。
-- [ ] **缺失的对照。** 把冻结 A 的概率直接拼到输入的级联模型（最关键），以及同计算量的两个 A 集成。如果它们与 JOINT 持平，参考分支只能算消融。
-- [ ] **错号的证据面太窄。** A 的 5 次严重错号全部来自 SPIDER_126 和 SPIDER_170 两个病人，需要更多种子或更多病例确认。
-- [ ] **体积级编号解码。** 用“最靠尾侧的腰椎为 1”在整卷上做零训练后处理，看能否替代参考分支对错号的作用。
+- [ ] **缺失的对照。** 把冻结 A 的概率直接拼到输入的级联模型（最关键），以及同计算量的两个 A 集成。如果它们与 JOINT-pos-TA 持平，参考分支只能算消融。
+- [ ] **错号的证据面太窄。** 旧划分上 A 的 5 次严重错号全部来自 SPIDER_126 和 SPIDER_170 两个病人，需要更多种子或更多病例确认。
 - [ ] **教师生成文本模块。** 冻结 A 写出整卷摘要（椎体范围、缺失节段、切片位置），注入 CRF 之后的 stride 16/8。先做零训练检查，再和数值向量、打乱文本、级联模型对照。
-- [ ] **工程。** 目录重构只在 CPU 上核对过，CUDA 未核；`docs/` 和 `figures/*/README.md` 里还写着重构前的 `freqssl/...` 路径。
+- [ ] **test 集。** 主结论都来自 21 例 valid，JOINT-pos-TA 还没有 test 结果。`scripts/score.py` 只评 valid；`scripts/evaluate.py --split test` 只给 Dice/IoU。
+
+**稳定性（暂缓）**
+
+- [ ] **组织锚定的验证。** 目前只有种子 42、10% 标注一次。还缺：20% 标注（对原研究目录重跑长程入口即补训 JOINT-pos-TA）、种子 43 和第三个种子（加 `--with-no-anchor`，确认无锚版本在新种子上也崩溃）、JOINT-pos-TA 对 MT 的配对 CI。主表用最后一轮；`best.pt` 是在同一验证集上选的，偏乐观。T9（valid 仅 1 例）在 JOINT-pos-TA 的最后一轮仍从第 100 轮的 53.1 降到 27.4。
+- [ ] **A-200e 对照**（`--with-a200`）：判断后期崩溃是不是参考分支特有。
+
+**工程**
+
+- [ ] 目录重构只在 CPU 上核对过，CUDA 未核。
+- [ ] `docs/` 和 `figures/*/README.md` 是重构前的历史记录，路径还写着 `freqssl/...`。论文主图 `figures/jointpos_main_20261201/` 画的是 JOINT-pos，没有组织锚定。
 
 ## 目录结构
 
@@ -112,12 +124,12 @@ levelkey/                    可导入的包（全部实现）
   models/
     unet.py                      U-Net 骨干、Mean Teacher 学生/教师
     slice_context.py             三片共享编码 + 中心残差融合（A）
-    reference.py                 位置键参考分支（KV-pos / NB-pos / JOINT-pos）
+    reference.py                 位置键参考分支（KV-pos / NB-pos / JOINT-pos / JOINT-pos-TA）
   training/
     engine.py                    训练循环、检查点、续训、源码快照
     losses.py                    监督损失与伪标签损失
     augment.py                   强视图与 CutMix
-    reference_step.py            参考组的一步训练
+    reference_step.py            参考组的一步训练（含 B1 标尺、组织锚定）
   inference/
     predictor.py                 新影像整卷分割
     context_cache.py             三片滑窗缓存
@@ -134,13 +146,21 @@ scripts/                     命令行入口
   run_pseudo_ruler.py          在长程研究上加跑 B1 臂（A-B1 / JOINT-pos-B1）
   run_pseudo_anchor.py         给只有 JOINT-pos 的旧研究补训 JOINT-pos-TA，并写出两者的对比
   summarize_reference_joint.py 三种子汇总
-tools/                       一次性的数据审计、几何清单、分辨率上限、上采样对比、并集下降诊断、锚定片零训练诊断（anchor_diagnostics.py）、B1 配对拆解（b1_breakdown.py）
+tools/                       一次性分析脚本，只读已有的 run 和数据，不在源码哈希里
+  prepare_geometry_manifest.py 生成几何清单（data/ 里的清单由它产生）
+  audit_spider_sources.py  audit_spider_followup.py   SPIDER 原始发布的数据审计
+  resolution_ceiling.py  simulate_resolution_ceiling.py  evaluate_upsampling.py   224 往返的分辨率上限、上采样方式对比（A1）
+  diagnose_union_drop.py       union-present Dice 下降的分解
+  anchor_diagnostics.py        参考片（锚定片）零训练诊断 Z0–Z5，含 B1 预检
+  rare_level_audit.py          T9、T9/T10 稀有节段审计
+  b1_breakdown.py  ruler_audit.py   B1 的配对拆解；B1 标尺与 GT 的对照
+  jointpos_stability.py        JOINT-pos 后期崩溃诊断（history / inputs / probe）
 configs/
   reference_joint/seed{42,43,44}/{A,KV-pos,NB-pos,JOINT-pos,JOINT-pos-TA}.yaml
   plans/                       预先写定的判定规则
 data/                        几何清单及其审计记录（随仓库提交）
 tests/                       CPU 合成数据测试
-docs/  figures/              按日期记录的设计与结论；论文主图
+docs/  figures/              截至 2026-12-02 按日期记录的设计与结论（历史，不再更新）；论文主图
 pyproject.toml  requirements.txt
 ```
 
@@ -184,7 +204,7 @@ python scripts/train.py --resume outputs/reference_joint_for_next/training/seed4
 # --with-no-anchor 再加无锚 JOINT-pos 消融，--with-a200 再加 200 轮的 A 对照
 python scripts/run_jointpos_mt_long.py --output-dir outputs/jointpos_mt_long_200e_seed42_for_next
 
-# B1：在长程研究上加跑标尺校正伪标签的臂（复用该预算的 A/last.pt 与 cache，与同预算的 A / JOINT-pos 配对比较）
+# B1（实验性，未叠加到主方法）：在长程研究上加跑标尺校正伪标签的臂（复用该预算的 A/last.pt 与 cache，与同预算的 A / JOINT-pos 配对比较）
 python scripts/run_pseudo_ruler.py --study outputs/jointpos_mt_long_200e_seed42_for_next --budget 10 --arm A [--ruler volume] [--sigma 4]
 
 # 给只有 JOINT-pos 的旧研究补训 JOINT-pos-TA（与同预算 JOINT-pos 配对比较；for_next 研究直接重跑长程入口即可）

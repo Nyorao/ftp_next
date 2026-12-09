@@ -34,7 +34,7 @@ from levelkey.evaluation.scoring import (
 from levelkey.utils import file_hash, resolve_device, write_json
 
 ROOT = Path(__file__).resolve().parents[2]
-ARM_ORDER = ("MT", "A", "KV-pos", "NB-pos", "JOINT-pos")
+ARM_ORDER = ("MT", "A", "A-200e", "KV-pos", "NB-pos", "JOINT-pos", "JOINT-pos-TA")
 
 
 # ------------------------------------------------------------- inference ---
