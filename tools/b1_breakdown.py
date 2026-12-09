@@ -1,7 +1,7 @@
 """Where does an arm's Dice change come from? Paired breakdown of a B1 (pseudo_ruler) run vs its base.
 
     python tools/b1_breakdown.py --study outputs/jointpos_mt_long_200e_seed42 \
-        --pair pct10/A=pct10/A-B1 --pair pct20/A=pct20/A-B1
+        --pair pct10/A=pct10/A-B1 --pair pct20/A=pct20/A-B1 [--cases SPIDER_155 SPIDER_181]
 
 Needs scripts/score.py results of both runs (<study>/evaluation/<checkpoint>_valid/) and
 the run directories. Reads files only; no GPU. Prints and writes <study>/evaluation/b1_breakdown.md.
@@ -22,7 +22,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from levelkey.data.volume import CLASS_NAMES  # noqa: E402
 from levelkey.evaluation.scoring import CATASTROPHIC_PERCENT, bootstrap  # noqa: E402
+
+SHORT = ["bg"] + [n.split()[0] for n in CLASS_NAMES[1:10]] + ["canal"] + [n.split()[0] for n in CLASS_NAMES[11:]]
 
 METRICS = (("dice", "Dice", 100), ("tissue_dice_vertebra", "tissue vertebra", 100),
            ("tissue_dice_disc", "tissue disc", 100), ("tissue_dice_canal", "tissue canal", 100),
@@ -79,10 +82,35 @@ def curve(run, network="teacher1"):
     return values
 
 
-def report(study, evaluation, base_name, b1_name):
+def where_labels_go(row, minimum=2.0):
+    """'L1 94 / T12 5' for one GT row of a confusion matrix (percent of GT voxels)."""
+    total = row.sum()
+    order = np.argsort(row)[::-1]
+    return " / ".join(f"{SHORT[k]} {100 * row[k] / total:.0f}" for k in order if 100 * row[k] / total >= minimum)
+
+
+def case_detail(case, full_a, full_b):
+    """Per-class Dice changes and where each numbered GT class goes, base vs B1."""
+    ca = next(c for c in full_a["cases"] if c["case"] == case)
+    cb = next(c for c in full_b["cases"] if c["case"] == case)
+    lines = [f"### {case}", "", "| GT class | GT voxels | Dice base → B1 | base: GT voxels go to (%) | B1: GT voxels go to (%) |",
+             "|---|---:|---:|---|---|"]
+    ma, mb = np.asarray(ca["confusion"]), np.asarray(cb["confusion"])
+    for ra, rb in zip(ca["classes"], cb["classes"]):
+        k = ra["class_id"]
+        if not ra["gt_voxels"] and not ra["pred_voxels"] and not rb["pred_voxels"]:
+            continue
+        dice = lambda r: "–" if r["dice"] is None else f"{100 * r['dice']:.1f}"
+        go = lambda m: where_labels_go(m[k]) if m[k].sum() else f"(absent; predicted {int(m[:, k].sum())} vox)"
+        lines.append(f"| {SHORT[k]} | {ra['gt_voxels']} | {dice(ra)} → {dice(rb)} | {go(ma)} | {go(mb)} |")
+    return lines + [""]
+
+
+def report(study, evaluation, base_name, b1_name, detail=()):
     lines = [f"## {base_name} → {b1_name}", ""]
-    a = {r["case"]: r for r in read(evaluation / base_name / "results.json")["per_case"]}
-    b = {r["case"]: r for r in read(evaluation / b1_name / "results.json")["per_case"]}
+    full_a, full_b = read(evaluation / base_name / "results.json"), read(evaluation / b1_name / "results.json")
+    a = {r["case"]: r for r in full_a["per_case"]}
+    b = {r["case"]: r for r in full_b["per_case"]}
     if set(a) != set(b):
         raise ValueError("The two runs were scored on different cases")
     top = max(a, key=lambda c: abs(b[c]["dice"] - a[c]["dice"]))
@@ -124,7 +152,10 @@ def report(study, evaluation, base_name, b1_name):
                   "| step | " + " | ".join(str(s) for s in steps) + " |", "|---|" + "---:|" * len(steps),
                   "| Δ | " + " | ".join(f"{d:+.2f}" for d in diffs) + " |", "",
                   f"Second half: mean {np.mean(half):+.2f} pp, B1 ahead at {sum(d > 0 for d in half)}/{len(half)} evaluations."]
-    return lines + [""]
+    lines.append("")
+    for case in detail:
+        lines += case_detail(case, full_a, full_b)
+    return lines
 
 
 def main():
@@ -132,13 +163,14 @@ def main():
     parser.add_argument("--study", type=Path, required=True)
     parser.add_argument("--pair", action="append", required=True, help="BASE=B1, run directories relative to --study")
     parser.add_argument("--checkpoint", choices=("last", "best"), default="last")
+    parser.add_argument("--cases", nargs="*", default=(), help="also print per-class Dice and label destinations")
     args = parser.parse_args()
     study = args.study.resolve()
     evaluation = study / "evaluation" / f"{args.checkpoint}_valid"
     lines = [f"# B1 breakdown ({args.checkpoint}.pt, valid)", ""]
     for pair in args.pair:
         base, b1 = pair.split("=", 1)
-        lines += report(study, evaluation, base, b1)
+        lines += report(study, evaluation, base, b1, args.cases)
     text = "\n".join(lines)
     (evaluation / "b1_breakdown.md").write_text(text)
     print(text)
