@@ -104,7 +104,9 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 **工程**
 
 - [ ] 目录重构只在 CPU 上核对过，CUDA 未核。
-- [ ] `docs/` 和 `figures/*/README.md` 是重构前的历史记录，路径还写着 `freqssl/...`。论文主图 `figures/jointpos_main_20261201/` 画的是 JOINT-pos，没有组织锚定。
+- [ ] 论文主图 `figures/jointpos_main_20261201/` 需要更新为含组织锚定的 JOINT-pos-TA。
+
+对照实验的入口、历史资料和训练产物的保留位置见 [对照实验索引](docs/comparison_experiments.md)。
 
 ## 目录结构
 
@@ -149,7 +151,7 @@ scripts/                     命令行入口
 tools/                       一次性分析脚本，只读已有的 run 和数据，不在源码哈希里
   prepare_geometry_manifest.py 生成几何清单（data/ 里的清单由它产生）
   audit_spider_sources.py  audit_spider_followup.py   SPIDER 原始发布的数据审计
-  resolution_ceiling.py  simulate_resolution_ceiling.py  evaluate_upsampling.py   224 往返的分辨率上限、上采样方式对比（A1）
+  resolution_ceiling.py  evaluate_upsampling.py   用真实标签计算分辨率上限，比较上采样方式（A1）
   diagnose_union_drop.py       union-present Dice 下降的分解
   anchor_diagnostics.py        参考片（锚定片）零训练诊断 Z0–Z5，含 B1 预检
   rare_level_audit.py          T9、T9/T10 稀有节段审计
@@ -160,7 +162,7 @@ configs/
   plans/                       预先写定的判定规则
 data/                        几何清单及其审计记录（随仓库提交）
 tests/                       CPU 合成数据测试
-docs/  figures/              截至 2026-12-02 按日期记录的设计与结论（历史，不再更新）；论文主图
+docs/  figures/              对照实验索引、历史实验依据与论文图源
 pyproject.toml  requirements.txt
 ```
 
@@ -240,9 +242,6 @@ python scripts/evaluate.py --checkpoint outputs/reference_joint_for_next/trainin
 # 研究目录下所有完成的 run 的完整评分（valid）
 python scripts/score.py --output-dir outputs/jointpos_mt_long_200e_seed42_for_next \
   --geometry-manifest /data/zhp/dataset_spine_for_next/spider/spider_image_geometry_manifest.json
-
-# 2026-11-27 研究的三种子汇总（第 6000 步 teacher1）
-python scripts/summarize_reference_joint.py
 
 # 分割一份新的 3D MHA / NIfTI；冻结 A 移动过位置时加 --reference-teacher
 python scripts/predict.py --checkpoint <JOINT-pos-TA last.pt> --input /path/to/spine.mha --output outputs/pred.mha

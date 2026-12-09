@@ -1,6 +1,6 @@
 # ContextUNet 的多源信息扩展与少标注能力：调研与方案
 
-日期：2026-11-30。依据：`claud_research`（head 5a48c26）的源码、仓库 `data/` 下的三份几何文件、SPIDER 原文与公开发布页、`docs/innovation_roadmap_20261127.md`（下称“路线图”）和 `docs/todo_two_modules_20261127.md`（下称“TODO”）。**没有训练，没有读 `outputs/`，没有接触集群上的原始数据。** 本次新增：本文、只读核查脚本 `experiments/audit_spider_sources.py` 及其测试。脚本不在 `engine.snapshot_sources` 的列表里，拉取后不影响正在跑的 seed43/44 的续训哈希。
+日期：2026-11-30。依据：`claud_research`（head 5a48c26）的源码、仓库 `data/` 下的三份几何文件、SPIDER 原文与公开发布页、`docs/innovation_roadmap_20261127.md`（下称“路线图”）和历史方案 `b1708bf:docs/todo_two_modules_20261127.md`（下称“TODO”）。**没有训练，没有读 `outputs/`，没有接触集群上的原始数据。** 本次新增：本文、只读核查脚本 `experiments/audit_spider_sources.py` 及其测试。脚本不在 `engine.snapshot_sources` 的列表里，拉取后不影响正在跑的 seed43/44 的续训哈希。
 
 > **2026-12-01 更新**：D5 已在集群上运行。转换无损，标注病例和 valid 中没有部分可见椎体标签，第 0 节第 3 条的担忧不成立；T1 覆盖 190/210。结果和解读见第 10 节，后续核查脚本为 `experiments/audit_spider_followup.py`。D5 的测试文件已在 0bef2a1 随测试精简删除。
 
