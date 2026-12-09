@@ -2,15 +2,14 @@
 # Same protocol as source_base() of the KV-pos/NB-pos/JOINT-pos configs of this seed;
 # build_reference_cache.py checks the teacher's seed, slice_context and reference_condition.
 # output_dir is where those configs expect last.pt. scripts/train.py refuses a non-empty
-# directory, so an existing A is never overwritten. A retrained A has a new file hash:
-# clear reference_teacher_sha256 in the reference configs (seed 42 pins the original A).
+# directory, so an existing A is never overwritten. The cache records the new A hash.
 #   python scripts/train.py --config <this file>
-root_path: ${SPIDER_PNG_ROOT:-/data/zhp/dateset_spine copy/spider/slice_png_order}
-output_dir: ${REPO_ROOT}/outputs/case_reference_followup_20261116/training/seed44/A
+root_path: ${SPIDER_PNG_ROOT:-/data/zhp/dataset_spine_for_next/spider/slice_png_order}
+output_dir: ${REPO_ROOT}/outputs/reference_joint_for_next/training/seed44/A
 schema_version: 3
 method: mean_teacher
 slice_context: adaptive
-context_geometry_manifest: ${REPO_ROOT}/data/spider_image_geometry_manifest.json
+context_geometry_manifest: ${SPIDER_PNG_ROOT:-/data/zhp/dataset_spine_for_next/spider/slice_png_order}/../spider_image_geometry_manifest.json
 reference_condition: none
 checkpoint_every: 0
 num_classes: 20

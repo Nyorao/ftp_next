@@ -1,16 +1,16 @@
 # Joint KV-pos study (docs/reference_joint_20261127.md), arm KV-pos: case reference only (original KV-pos, rerun on this cache).
 # Seed 42. Frozen A teacher of the same seed; build its cache first:
 #   python scripts/build_reference_cache.py --config <this file>
-root_path: ${SPIDER_PNG_ROOT:-/data/zhp/dateset_spine copy/spider/slice_png_order}
-output_dir: ${REPO_ROOT}/outputs/reference_joint_20261127/training/seed42/KV-pos
+root_path: ${SPIDER_PNG_ROOT:-/data/zhp/dataset_spine_for_next/spider/slice_png_order}
+output_dir: ${REPO_ROOT}/outputs/reference_joint_for_next/training/seed42/KV-pos
 schema_version: 3
 method: mean_teacher
 slice_context: adaptive
-context_geometry_manifest: ${REPO_ROOT}/data/spider_image_geometry_manifest.json
+context_geometry_manifest: ${SPIDER_PNG_ROOT:-/data/zhp/dataset_spine_for_next/spider/slice_png_order}/../spider_image_geometry_manifest.json
 reference_condition: position
-reference_teacher: ${REPO_ROOT}/outputs/case_reference_20261112/screen/A/last.pt
-reference_teacher_sha256: 97b32618832b0f0a23e63298b8fedbd3725755a2d324106c87f14a4dccd8ceb6
-reference_cache: ${REPO_ROOT}/outputs/reference_joint_20261127/cache/seed42
+reference_teacher: ${REPO_ROOT}/outputs/reference_joint_for_next/training/seed42/A/last.pt
+reference_teacher_sha256: ''
+reference_cache: ${REPO_ROOT}/outputs/reference_joint_for_next/cache/seed42
 reference_windows:
 - 2
 - 1
