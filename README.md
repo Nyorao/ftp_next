@@ -120,7 +120,7 @@ scripts/                     命令行入口
   run_pseudo_ruler.py          在长程研究上加跑 B1 臂（A-B1 / JOINT-pos-B1）
   run_pseudo_anchor.py         在长程研究上加跑 F1 臂（JOINT-pos-TA）
   summarize_reference_joint.py 三种子汇总
-tools/                       一次性的数据审计、几何清单、分辨率上限、上采样对比、并集下降诊断、锚定片零训练诊断（anchor_diagnostics.py）
+tools/                       一次性的数据审计、几何清单、分辨率上限、上采样对比、并集下降诊断、锚定片零训练诊断（anchor_diagnostics.py）、B1 配对拆解（b1_breakdown.py）
 configs/
   reference_joint/seed{42,43,44}/{A,KV-pos,NB-pos,JOINT-pos}.yaml
   plans/                       预先写定的判定规则
