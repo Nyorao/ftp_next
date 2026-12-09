@@ -8,16 +8,19 @@
 
 输出标签：`0` 背景，`1–9` 椎体，`10` 椎管，`11–19` 椎间盘。椎体和椎间盘用数据集的相对编号，所以“编号错位”（把 L4 认成 L3）是主要的错误来源之一。
 
-主方法是 **LevelKey**，实验代号 **JOINT-pos**（配置、输出目录和脚本参数都用代号）。它在三片上下文 Mean Teacher（下称 **A**）上并联两个参考分支：一个读同一病例的参考片，一个读前后片。对照组：
+主方法是 **LevelKey**，实验代号 **JOINT-pos-TA**（配置、输出目录和脚本参数都用代号）。它在三片上下文 Mean Teacher（下称 **A**）上并联两个参考分支，一个读同一病例的参考片，一个读前后片；训练时再用冻结 A 的组织类别过滤伪标签（组织锚定，F1）。对照组：
 
 | 代号 | 内容 |
 |---|---|
 | A | 三片上下文 Mean Teacher，也是参考组用的冻结教师 |
 | KV-pos | A + 病例参考片分支 |
 | NB-pos | A + 前后片分支 |
-| JOINT-pos（LevelKey） | A + 两个分支 |
+| JOINT-pos | A + 两个分支，不带组织锚定（消融） |
+| JOINT-pos-TA（LevelKey） | JOINT-pos + 组织锚定 |
 
-目前的结果（开发验证集 21 例，种子 42/43/44，第 6000 步 EMA 教师）：
+长程研究（`for_next` 划分，种子 42，10% 标注，200 轮，valid 21 例，最后一轮 teacher1）：单片 MT 76.08，JOINT-pos 60.69（第 35 轮最好 79.61，后期椎管和 L5 向背景泛滥），JOINT-pos-TA 79.26（最好 79.63，最好到最后只降 0.37）。20% 标注下 JOINT-pos 也从 81.91 降到 77.78，JOINT-pos-TA 尚未训练。这些都是单种子 valid 结果，没有读 test。
+
+加入组织锚定之前、旧数据划分上的结果（开发验证集 21 例，种子 42/43/44，第 6000 步 EMA 教师）：
 
 | 组 | 主 Dice % | union-present Dice % | 严重错号次数（63 次病例预测中） |
 |---|---|---|---|
@@ -67,11 +70,22 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 4. 损失（[`losses.py`](levelkey/training/losses.py)）：有标注片 `0.5 × CE + 0.5 × soft Dice`；无标注片用教师 argmax 硬伪标签，前景置信阈值 0.80、背景 0.95，背景像素权重 0.25；无监督权重在 600 步预热后经 1200 步线性升到 1。
 5. 只对学生反传，梯度裁剪 12，AdamW（lr 3e-4）；EMA 衰减 0.99。默认训练 6000 步，每 500 步做一次整卷验证，按验证集 Dice 保存 `best.pt`。
 
+**组织锚定**（[`tissue_anchor.py`](levelkey/data/tissue_anchor.py)，`pseudo_anchor: tissue`，只在 JOINT-pos-TA 中开启）。它只改第 4 步的无标注损失：
+
+- 把 20 类合成 4 种组织：背景 0、椎体 1–9、椎管 10、椎间盘 11–19。
+- 冻结 A 在目标片本身上的缓存概率按组织求和后取 argmax，并随目标片做同一个空间增强，得到每个像素的 A 组织。
+- EMA 教师硬伪标签的组织与 A 组织不同的像素，不计入伪标签损失（前景和背景都一样）；其余像素照旧走置信阈值。
+- 只比较组织，从不比较节段号，所以它不会改编号，也不会给像素新标签，只会去掉像素。
+- 仿射填充区（A 概率支撑 ≤ 0.5）和有标注样本不受影响；保留掩膜随 CutMix 用同一个供体和矩形搬运。
+- 推理与 JOINT-pos 完全相同，冻结 A 本来就是参考组的输入，不增加参数和推理计算。
+
+动机：不带锚定的 JOINT-pos 在长程训练后期出现伪标签确认偏差，无标注片和验证片上椎管、L5 大面积淹没背景，有标注片正常。组织锚定的上限是冻结 A 的组织判断，A 认错组织的像素拿不到伪标签信号。
+
 参考组要两套权重：冻结的 A 先预测整卷，参考模型再分割。
 
 ## TODO
 
-- [ ] **长程研究评分。** 10%/20% 标注的长程研究已训完（单片 MT 和 JOINT-pos 各 200 轮，冻结 A 按 A.yaml 训 6000 步），用 `scripts/score.py` 在真实数据上评分。同时报告最后一轮（epoch 200）和 `best.pt`，后者是在同一验证集上选的，偏乐观。
+- [ ] **组织锚定的验证。** 目前只有种子 42、10% 标注一次。还缺：20% 标注（对原研究目录重跑长程入口即补训 JOINT-pos-TA）、种子 43 和第三个种子（加 `--with-no-anchor`，确认无锚版本在新种子上也崩溃）、JOINT-pos-TA 对 MT 的配对 CI、test 集。主表用最后一轮；`best.pt` 是在同一验证集上选的，偏乐观。T9（valid 仅 1 例）在 JOINT-pos-TA 的最后一轮仍从第 100 轮的 53.1 降到 27.4。
 - [ ] **test 集。** 所有结论目前只来自 21 例 valid。`scripts/score.py` 只支持 valid，JOINT-pos 读 test 还需要 test 的参考缓存。
 - [ ] **分辨率转换上限。** 标签以 224 最近邻缩放后再放回原生尺寸，完美预测也只剩 85.39% 主 Dice，椎间盘损失最大。先看 A1（`tools/evaluate_upsampling.py`，只改推理）的配对结果，再决定是否用 nearest-exact 或 384 输入重训（A2）。
 - [ ] **缺失的对照。** 把冻结 A 的概率直接拼到输入的级联模型（最关键），以及同计算量的两个 A 集成。如果它们与 JOINT 持平，参考分支只能算消融。
@@ -116,13 +130,13 @@ levelkey/                    可导入的包（全部实现）
   cli/                         各命令的实现，由 scripts/ 调用
 scripts/                     命令行入口
   train.py  build_reference_cache.py  evaluate.py  score.py  predict.py
-  run_jointpos_mt_long.py      10%/20% 标注长程研究（MT / A / JOINT-pos；--with-anchor 加 JOINT-pos-TA）
+  run_jointpos_mt_long.py      10%/20% 标注长程研究（MT / A / JOINT-pos-TA；--with-no-anchor 加无锚 JOINT-pos 消融）
   run_pseudo_ruler.py          在长程研究上加跑 B1 臂（A-B1 / JOINT-pos-B1）
-  run_pseudo_anchor.py         在长程研究上加跑 F1 臂（JOINT-pos-TA）
+  run_pseudo_anchor.py         给只有 JOINT-pos 的旧研究补训 JOINT-pos-TA，并写出两者的对比
   summarize_reference_joint.py 三种子汇总
 tools/                       一次性的数据审计、几何清单、分辨率上限、上采样对比、并集下降诊断、锚定片零训练诊断（anchor_diagnostics.py）、B1 配对拆解（b1_breakdown.py）
 configs/
-  reference_joint/seed{42,43,44}/{A,KV-pos,NB-pos,JOINT-pos}.yaml
+  reference_joint/seed{42,43,44}/{A,KV-pos,NB-pos,JOINT-pos,JOINT-pos-TA}.yaml
   plans/                       预先写定的判定规则
 data/                        几何清单及其审计记录（随仓库提交）
 tests/                       CPU 合成数据测试
@@ -157,29 +171,30 @@ python -m pytest -q tests/test_smoke.py        # 正式训练前先跑
 # 1. 冻结 A（输出目录就是参考配置里 reference_teacher 所在目录）
 python scripts/train.py --config configs/reference_joint/seed42/A.yaml
 
-# 2. 冻结 A 的概率缓存（224² 全池约 8 GB），KV-pos / NB-pos / JOINT-pos 共用
-python scripts/build_reference_cache.py --config configs/reference_joint/seed42/JOINT-pos.yaml
+# 2. 冻结 A 的概率缓存（224² 全池约 8 GB），所有参考组共用，用哪个参考配置建都一样
+python scripts/build_reference_cache.py --config configs/reference_joint/seed42/JOINT-pos-TA.yaml
 
-# 3. 参考模型（KV-pos、NB-pos 换成对应配置）
-python scripts/train.py --config configs/reference_joint/seed42/JOINT-pos.yaml
+# 3. 主方法 LevelKey（无锚消融 JOINT-pos、KV-pos、NB-pos 换成对应配置）
+python scripts/train.py --config configs/reference_joint/seed42/JOINT-pos-TA.yaml
 
 # 中断后续训
-python scripts/train.py --resume outputs/reference_joint_for_next/training/seed42/JOINT-pos/last.pt
+python scripts/train.py --resume outputs/reference_joint_for_next/training/seed42/JOINT-pos-TA/last.pt
 
-# 10%/20% 标注的长程研究（自动跑 A、缓存、MT、JOINT-pos；重跑同一命令即续训）
+# 10%/20% 标注的长程研究（依次跑 MT、A、缓存、JOINT-pos-TA；重跑同一命令即续训）
+# --with-no-anchor 再加无锚 JOINT-pos 消融，--with-a200 再加 200 轮的 A 对照
 python scripts/run_jointpos_mt_long.py --output-dir outputs/jointpos_mt_long_200e_seed42_for_next
 
 # B1：在长程研究上加跑标尺校正伪标签的臂（复用该预算的 A/last.pt 与 cache，与同预算的 A / JOINT-pos 配对比较）
 python scripts/run_pseudo_ruler.py --study outputs/jointpos_mt_long_200e_seed42_for_next --budget 10 --arm A [--ruler volume] [--sigma 4]
 
-# F1：JOINT-pos 的伪标签只在 EMA 教师与冻结 A 组织类别一致处计损失（与同预算 JOINT-pos 配对比较）
+# 给只有 JOINT-pos 的旧研究补训 JOINT-pos-TA（与同预算 JOINT-pos 配对比较；for_next 研究直接重跑长程入口即可）
 python scripts/run_pseudo_anchor.py --study <长程研究目录> --budget 10 [--checkpoint-every 1720]
 ```
 
 - 输出目录非空时拒绝启动，日志不要写进训练输出目录。
 - 续训会核对源码哈希，训练期间不要 `git pull`。
 - 参考臂使用 `outputs/reference_joint_for_next` 下同种子的 A 和缓存，缓存记录 A 的文件哈希。
-- `scripts/train.py --smoke-test` 跑 8 步加一次整卷验证；不带 `--config` 时读 seed42 的 JOINT-pos 配置。
+- `scripts/train.py --smoke-test` 跑 8 步加一次整卷验证；不带 `--config` 时读 seed42 的 JOINT-pos-TA 配置。
 
 ## 测试评估入口
 
@@ -190,16 +205,17 @@ python -m pytest -q tests                      # 全部
 python -m pytest -q tests/test_smoke.py        # 正式训练前
 ```
 
-- `test_smoke.py`：加载全部配置；A、KV-pos、NB-pos、JOINT-pos 在 32×32 合成数据上训 1 步、暂停、续训到第 2 步并做一次整卷验证。
+- `test_smoke.py`：加载全部配置；A、KV-pos、NB-pos、JOINT-pos、JOINT-pos-TA 在 32×32 合成数据上训 1 步、暂停、续训到第 2 步并做一次整卷验证。
 - `test_data_and_scoring.py`：无标注样本不打开掩膜、train/test 隔离、缓存的教师哈希、手算的 Dice、病例聚合和编号映射。
 - `test_config_compat.py`：旧配置和旧检查点里已删除方案的键。
 - `test_pseudo_ruler.py`：B1 标尺拟合、校正公式（组织概率不变、非作用像素逐位不变）、标尺字段与目标同一仿射，A / JOINT-pos × anchor / volume 训练启动与续训。
+- `test_pseudo_anchor.py`：组织锚定只比组织不比节段、CutMix 搬运、带与不带保留掩膜的损失、A 组织随目标片同一仿射、训练启动与续训；JOINT-pos-TA.yaml 与 JOINT-pos.yaml 只差锚定开关；长程入口默认训练 JOINT-pos-TA，且配置与 `run_pseudo_anchor.py` 写出的一致。
 
 **评估：**
 
 ```bash
 # 单个检查点的整卷 Dice / IoU（与训练期验证相同；默认 valid，test 要显式写 --split test）
-python scripts/evaluate.py --checkpoint outputs/reference_joint_for_next/training/seed42/JOINT-pos/last.pt --network teacher1
+python scripts/evaluate.py --checkpoint outputs/reference_joint_for_next/training/seed42/JOINT-pos-TA/last.pt --network teacher1
 
 # 研究目录下所有完成的 run 的完整评分（valid）
 python scripts/score.py --output-dir outputs/jointpos_mt_long_200e_seed42_for_next \
@@ -209,7 +225,7 @@ python scripts/score.py --output-dir outputs/jointpos_mt_long_200e_seed42_for_ne
 python scripts/summarize_reference_joint.py
 
 # 分割一份新的 3D MHA / NIfTI；冻结 A 移动过位置时加 --reference-teacher
-python scripts/predict.py --checkpoint <JOINT-pos last.pt> --input /path/to/spine.mha --output outputs/pred.mha
+python scripts/predict.py --checkpoint <JOINT-pos-TA last.pt> --input /path/to/spine.mha --output outputs/pred.mha
 ```
 
 - **主 Dice**：先在病例内对 GT 中出现的前景类取平均，再对病例等权平均。`union-present` 还计入预测出但 GT 中没有的前景类。背景不计分。

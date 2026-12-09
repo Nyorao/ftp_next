@@ -5,7 +5,7 @@ writes ``<reference_cache>/{train,valid}`` (FP16, about 7.5 GB for the full
 3732-slice pool at 224x224). An existing complete cache is verified instead of
 rebuilt; an incomplete one is reported and left for the user to inspect.
 
-    python scripts/build_reference_cache.py --config configs/reference_joint/seed42/JOINT-pos.yaml
+    python scripts/build_reference_cache.py --config configs/reference_joint/seed42/JOINT-pos-TA.yaml
 """
 import argparse
 from dataclasses import replace
@@ -26,7 +26,8 @@ def source_base(cfg):
     """The same data protocol with conditioning removed, as A was trained."""
     return replace(cfg, reference_condition='none', reference_sources='case', reference_teacher='',
                    reference_teacher_sha256='', reference_cache='', pseudo_ruler='none',
-                   pseudo_ruler_teacher='', pseudo_ruler_teacher_sha256='', pseudo_ruler_cache='').validate()
+                   pseudo_ruler_teacher='', pseudo_ruler_teacher_sha256='', pseudo_ruler_cache='',
+                   pseudo_anchor='none').validate()
 
 
 def check_teacher(cfg, training_split):

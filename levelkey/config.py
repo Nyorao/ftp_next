@@ -61,7 +61,9 @@ class ExperimentConfig:
     pseudo_ruler_sigma: float = 8.0      # rows on the 224 grid; smaller = stronger ruler
     # F1: use a pseudo-label pixel only where its tissue (background / vertebra /
     # canal / disc) equals the frozen A's on the same slice (reference cache);
-    # levelkey/data/tissue_anchor.py. Reference arms only.
+    # levelkey/data/tissue_anchor.py. Reference arms only. On in the LevelKey main
+    # arm (JOINT-pos-TA.yaml); off = the JOINT-pos ablation, and configs written
+    # before F1 stay byte-identical (to_dict drops the key when off).
     pseudo_anchor: str = "none"
     checkpoint_every: int = 0
     num_classes: int = 20

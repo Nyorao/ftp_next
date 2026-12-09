@@ -1,4 +1,4 @@
-"""Train A, KV-pos, NB-pos or JOINT-pos from a schema-3 YAML: ``python scripts/train.py --config ...``."""
+"""Train A, KV-pos, NB-pos, JOINT-pos or JOINT-pos-TA (LevelKey) from a schema-3 YAML: ``python scripts/train.py --config ...``."""
 
 import argparse
 from dataclasses import replace
@@ -12,11 +12,11 @@ from levelkey.training.engine import load_model, run_experiment
 from levelkey.utils import resolve_device
 
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "configs/reference_joint/seed42/JOINT-pos.yaml"
+DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "configs/reference_joint/seed42/JOINT-pos-TA.yaml"
 
 
 def train_main(argv=None):
-    parser = argparse.ArgumentParser(description="Mean Teacher A and its reference arms (KV-pos, NB-pos, JOINT-pos)")
+    parser = argparse.ArgumentParser(description="Mean Teacher A and its reference arms (KV-pos, NB-pos, JOINT-pos, JOINT-pos-TA = LevelKey)")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--output-dir")

@@ -3,7 +3,10 @@
 Covers the keep rule (tissue, never level), its CutMix routing, the loss with
 and without a keep mask, the per-sample anchor field in the target affine, the
 config switch, and JOINT-pos training through scripts/train.py (start, pause,
-resume), alone and together with the B1 ruler.
+resume), alone and together with the B1 ruler. The LevelKey main arm: the
+shipped JOINT-pos-TA.yaml differs from JOINT-pos.yaml only by the anchor, the
+long-study driver trains it by default (JOINT-pos only as the --with-no-anchor
+ablation) with the config run_pseudo_anchor.py writes for an older study.
 
 Not covered: CUDA, real SPIDER data, any statement about segmentation quality.
 Bit-identity of the switched-off path against the previous commit is checked
@@ -201,3 +204,109 @@ def test_driver_pairs_the_arm_with_joint_pos(spine_data, tmp_path, monkeypatch, 
     comparison = json.loads((directory / "JOINT-pos-TA/comparison.json").read_text())
     assert comparison["base"]["run"] == "JOINT-pos" and comparison["TA"]["run"] == "JOINT-pos-TA"
     assert comparison["TA"]["best_step"] in (2, 4) and (directory / "JOINT-pos-TA/step_2.pt").is_file()
+
+
+# ------------------------------------------------- LevelKey main arm (F1 fixed in) ---
+
+@pytest.mark.parametrize("seed", [42, 43, 44])
+def test_main_arm_config_is_joint_pos_plus_the_anchor(seed):
+    """JOINT-pos-TA.yaml = JOINT-pos.yaml + pseudo_anchor; both build the same frozen-A cache."""
+    from levelkey.cli.build_cache import source_base
+    from levelkey.config import load_config
+    configs = CONFIGS.parent / f"seed{seed}"
+    main, ablation = load_config(configs / "JOINT-pos-TA.yaml"), load_config(configs / "JOINT-pos.yaml")
+    main_values, ablation_values = main.validate().to_dict(), ablation.validate().to_dict()
+    assert main.pseudo_anchor == "tissue" and ablation.pseudo_anchor == "none"
+    assert {k for k in main_values if main_values[k] != ablation_values.get(k)} == {"output_dir", "pseudo_anchor"}
+    assert set(ablation_values) - set(main_values) == set()
+    assert Path(main.output_dir).name == "JOINT-pos-TA" and Path(ablation.output_dir).name == "JOINT-pos"
+    # The cache builder derives A's protocol from either config (it used to refuse the anchored one).
+    assert replace(source_base(main), output_dir="") == replace(source_base(ablation), output_dir="")
+
+
+def load_long_study_driver():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("run_jointpos_mt_long",
+                                                  CONFIGS.parents[2] / "scripts/run_jointpos_mt_long.py")
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+    return driver
+
+
+def fake_long_study(tmp_path, driver, monkeypatch):
+    """A 168-case inventory with the shipped budgets; build_training_data replaced (no images)."""
+    train = [f"SPIDER_{i:03d}" for i in range(168)]
+    valid = [f"SPIDER_{i:03d}" for i in range(200, 221)]
+    spider = tmp_path / "data" / "spider"
+    (spider / "splits").mkdir(parents=True)
+    for percent, cases, _ in driver.BUDGETS:
+        (spider / "splits" / f"pct{percent}.json").write_text(json.dumps(dict(
+            labeled_cases=train[:cases], labeled_files=[], unlabeled_files=[], validation_cases=valid,
+            split_cases=dict(train=train, valid=valid, test=[]))))
+
+    def build(cfg):
+        cases = {slices: cases for _, cases, slices in driver.BUDGETS}[cfg.labelnum]
+        split = dict(split_cases=dict(train=train, valid=valid, test=[]), available_training_slices=3732,
+                     validation_cases=valid, case_disjoint_labeled_unlabeled=True, labeled_cases=train[:cases],
+                     labeled_files=[], unlabeled_files=[])
+        return None, range(cfg.labelnum // 4), split          # sampler: only len() is read
+
+    monkeypatch.setattr(driver, "build_training_data", build)
+    return tmp_path / "data"
+
+
+@pytest.mark.parametrize("with_no_anchor", [False, True])
+def test_long_study_trains_the_main_arm_by_default(with_no_anchor, tmp_path, monkeypatch):
+    driver = load_long_study_driver()
+    data = fake_long_study(tmp_path, driver, monkeypatch)
+    jobs = driver.prepare(tmp_path / "study", data, seed=43, with_no_anchor=with_no_anchor)
+    for (percent, _, slices), job in zip(driver.BUDGETS, jobs):
+        directory, _, mt, teacher, main, ablation, a200 = job
+        written = sorted(p.stem for p in (directory / "configs").iterdir())
+        assert written == sorted(["MT", "A", "JOINT-pos-TA"] + (["JOINT-pos"] if with_no_anchor else []))
+        assert a200 is None and (ablation is not None) == with_no_anchor
+        epoch = slices // 4
+        assert main.pseudo_anchor == "tissue" and main.checkpoint_every == 20 * epoch
+        assert main.max_steps == mt.max_steps == 200 * epoch and main.seed == teacher.seed == 43
+        assert main.reference_teacher == str(directory / "A/last.pt")
+        if with_no_anchor:
+            values, base = main.to_dict(), ablation.to_dict()
+            assert {k for k in values if values[k] != base.get(k)} == {"output_dir", "pseudo_anchor",
+                                                                       "checkpoint_every"}
+            assert ablation.checkpoint_every == 0
+
+
+def test_long_study_main_arm_matches_run_pseudo_anchor(tmp_path, monkeypatch):
+    """Studies that already hold JOINT-pos-TA from run_pseudo_anchor.py are resumed, not refused."""
+    import importlib.util
+    from levelkey.config import ExperimentConfig
+    from levelkey.utils import file_hash
+    driver = load_long_study_driver()
+    data = fake_long_study(tmp_path, driver, monkeypatch)
+    study = tmp_path / "study"
+    driver.prepare(study, data, budgets=(10,), with_no_anchor=True)
+    directory = study / "pct10"
+    written = json.loads((directory / "configs/JOINT-pos-TA.json").read_text())
+    (directory / "configs/JOINT-pos-TA.json").unlink()
+    ablation = ExperimentConfig.from_dict(json.loads((directory / "configs/JOINT-pos.json").read_text()))
+    Path(ablation.reference_teacher).parent.mkdir(parents=True)
+    Path(ablation.reference_teacher).write_bytes(b"frozen A")
+    Path(ablation.reference_cache).mkdir(parents=True)
+    (Path(ablation.reference_cache) / "receipt.json").write_text(
+        json.dumps(dict(teacher_sha256=file_hash(ablation.reference_teacher))))
+    spec = importlib.util.spec_from_file_location("run_pseudo_anchor", CONFIGS.parents[2] / "scripts/run_pseudo_anchor.py")
+    add_on = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(add_on)
+    args = add_on.argparse.Namespace(study=study, budget=10, checkpoint_every=20 * 86)
+    add_on.prepare(args)
+    assert json.loads((directory / "configs/JOINT-pos-TA.json").read_text()) == written
+    driver.prepare(study, data, budgets=(10,), with_no_anchor=True)     # no "Existing protocol differs"
+
+
+def test_long_study_refuses_the_removed_flag(monkeypatch, tmp_path):
+    driver = load_long_study_driver()
+    monkeypatch.setattr(driver.sys, "argv", ["run_jointpos_mt_long.py", "--output-dir", str(tmp_path / "s"),
+                                             "--with-anchor", "--prepare-only"])
+    with pytest.raises(SystemExit):
+        driver.main()
+    assert not (tmp_path / "s").exists()

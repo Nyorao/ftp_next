@@ -1,19 +1,26 @@
-"""Run the seed-42, whole-case 10%/20% JOINT-pos vs single-slice MT study on one GPU.
+"""Run the whole-case 10%/20% LevelKey (JOINT-pos-TA) vs single-slice MT study on one GPU.
 
     python scripts/run_jointpos_mt_long.py --output-dir outputs/jointpos_mt_long_200e_seed42_for_next
 
+Per budget, in order: MT (single slice), frozen A (6000 steps), A's probability cache,
+JOINT-pos-TA. JOINT-pos-TA is the main method: JOINT-pos plus the F1 tissue anchor
+(configs/reference_joint/seed42/JOINT-pos-TA.yaml, pseudo_anchor=tissue), trained for
+200 epochs with a checkpoint every 20 epochs for tools/jointpos_stability.py probe.
 Rerun the same command to skip finished training and resume from last.pt.
---with-a200 adds the control arm A-200e: A (adaptive triplet CRF, no reference branches)
-trained with the same 200-epoch schedule as MT and JOINT-pos, after the other arms. It is
-the only arm that separates the triplet CRF / backbone from the reference branches over a
-long run; the frozen A (6000 steps) that JOINT-pos reads is not changed.
 
---seed N repeats the whole study with another seed (its own frozen A, cache, MT, JOINT-pos);
+--with-no-anchor adds the ablation JOINT-pos after JOINT-pos-TA: the same protocol without
+the anchor (no intermediate checkpoints), i.e. the arm that collapses late without F1.
+--with-a200 adds the control arm A-200e: A (adaptive triplet CRF, no reference branches)
+trained with the same 200-epoch schedule, after the other arms. The frozen A (6000 steps)
+that the reference arms read is not changed.
+--seed N repeats the whole study with another seed (its own frozen A, cache and arms);
 labelled cases, data and schedule are unchanged. Use a new --output-dir per seed.
---budgets 10 runs only the 10% budget. Without these options the configs are unchanged.
---with-anchor adds JOINT-pos-TA right after JOINT-pos: the same protocol plus the F1 tissue
-anchor (pseudo_anchor=tissue) and a checkpoint every 20 epochs, i.e. what
-scripts/run_pseudo_anchor.py --checkpoint-every <20 epochs of steps> writes for that study.
+--budgets 10 runs only the 10% budget.
+
+Studies started before F1 became the main arm keep their configs: JOINT-pos and JOINT-pos-TA
+are written exactly as before (JOINT-pos-TA = what scripts/run_pseudo_anchor.py
+--checkpoint-every <20 epochs of steps> writes), so rerunning on such a study trains only
+the arms that are missing.
 """
 import argparse
 from dataclasses import replace
@@ -40,10 +47,12 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20), with_anchor=False):
+def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20), with_no_anchor=False):
     base = ROOT / "configs/reference_joint/seed42"
     teacher_base = load_config(base / "A.yaml")
-    joint_base = load_config(base / "JOINT-pos.yaml")
+    main_base = load_config(base / "JOINT-pos-TA.yaml")
+    if main_base.pseudo_anchor != "tissue":
+        raise ValueError("JOINT-pos-TA.yaml must switch on the tissue anchor")
     if dataset_dir is None:
         root_path = Path(teacher_base.root_path)
         spider = root_path.parent
@@ -72,16 +81,16 @@ def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20)
             raise ValueError(f"Dataset inventory differs from splits/pct{percent}.json")
         settings = dict(max_steps=200 * len(sampler), eval_every=5 * len(sampler), max_seconds=7 * 86400)
         mt = replace(teacher, slice_context="none", output_dir=str(directory / "MT"), **settings)
-        joint = replace(joint_base, output_dir=str(directory / "JOINT-pos"), seed=seed,
-                        labelnum=slices, reference_teacher=str(directory / "A/last.pt"),
-                        reference_teacher_sha256="", reference_cache=str(directory / "cache"),
-                        **data_options, **settings)
+        levelkey = replace(main_base, output_dir=str(directory / "JOINT-pos-TA"), seed=seed,
+                           labelnum=slices, reference_teacher=str(directory / "A/last.pt"),
+                           reference_teacher_sha256="", reference_cache=str(directory / "cache"),
+                           checkpoint_every=20 * len(sampler), **data_options, **settings)
+        ablation = (replace(levelkey, output_dir=str(directory / "JOINT-pos"), pseudo_anchor="none",
+                            checkpoint_every=main_base.checkpoint_every) if with_no_anchor else None)
         a200 = replace(teacher, output_dir=str(directory / "A-200e"), **settings) if with_a200 else None
-        anchor = (replace(joint, output_dir=str(directory / "JOINT-pos-TA"), pseudo_anchor="tissue",
-                          checkpoint_every=20 * len(sampler)) if with_anchor else None)
         configs = directory / "configs"
         configs.mkdir(parents=True, exist_ok=True)
-        for cfg in (mt, teacher, joint, *(c for c in (a200, anchor) if c is not None)):
+        for cfg in (mt, teacher, levelkey, *(c for c in (ablation, a200) if c is not None)):
             path = configs / (Path(cfg.output_dir).name + ".json")
             values = cfg.validate().to_dict()
             if path.exists() and read(path) != values:
@@ -89,7 +98,7 @@ def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20)
             write_json(path, values)
         print(f"{percent}%: {cases} cases, {slices} slices, {len(sampler)} steps/epoch, "
               f"{mt.max_steps} main steps", flush=True)
-        jobs.append((directory, split, mt, teacher, joint, a200, anchor))
+        jobs.append((directory, split, mt, teacher, levelkey, ablation, a200))
     return jobs
 
 
@@ -127,19 +136,19 @@ def train(directory, cfg, split):
     return read(run / f"valid_step_{cfg.max_steps}.json")["teacher1"]["overall"]
 
 
-def run_budget(directory, split, mt, teacher, joint, a200=None, anchor=None):
+def run_budget(directory, split, mt, teacher, levelkey, ablation=None, a200=None):
     mt_scores = train(directory, mt, split)
     train(directory, teacher, split)
-    config = directory / "configs/JOINT-pos.json"
-    receipt = Path(joint.reference_cache) / "receipt.json"
+    config = directory / "configs" / f"{Path(levelkey.output_dir).name}.json"
+    receipt = Path(levelkey.reference_cache) / "receipt.json"
     if not receipt.exists():
         run_stage(directory, "cache", ["scripts/build_reference_cache.py", "--config", config])
     source = read(receipt)
     if (source["split_checked"] is not True or source["teacher_step"] != teacher.max_steps
-            or source["teacher_sha256"] != file_hash(joint.reference_teacher)):
+            or source["teacher_sha256"] != file_hash(levelkey.reference_teacher)):
         raise ValueError(f"Reference cache does not match the completed teacher at {directory}")
-    joint_scores = train(directory, joint, split)
-    anchor_scores = train(directory, anchor, split) if anchor is not None else None
+    main_scores = train(directory, levelkey, split)
+    ablation_scores = train(directory, ablation, split) if ablation is not None else None
     a200_scores = train(directory, a200, split) if a200 is not None else None
     timings = [json.loads(line) for line in (directory / "timings.jsonl").read_text().splitlines()]
     row = dict(labeled_cases=len(split["labeled_cases"]), labeled_slices=mt.labelnum,
@@ -147,13 +156,13 @@ def run_budget(directory, split, mt, teacher, joint, a200=None, anchor=None):
                extra_seconds={stage: sum(t["seconds"] for t in timings if t["stage"] == stage)
                               for stage in ("A", "cache")})
     for metric in ("dice", "dice_union_present"):
-        row[metric] = dict(MT=mt_scores[metric], JOINT_pos=joint_scores[metric],
-                           difference_pp=100 * (joint_scores[metric] - mt_scores[metric]))
+        row[metric] = dict(MT=mt_scores[metric], JOINT_pos_TA=main_scores[metric],
+                           difference_pp=100 * (main_scores[metric] - mt_scores[metric]))
+        if ablation_scores is not None:
+            row[metric]["JOINT_pos"] = ablation_scores[metric]
+            row[metric]["TA_minus_JOINT_pos_pp"] = 100 * (main_scores[metric] - ablation_scores[metric])
         if a200_scores is not None:
             row[metric]["A_200e"] = a200_scores[metric]
-        if anchor_scores is not None:
-            row[metric]["JOINT_pos_TA"] = anchor_scores[metric]
-            row[metric]["TA_minus_JOINT_pos_pp"] = 100 * (anchor_scores[metric] - joint_scores[metric])
     return row
 
 
@@ -166,16 +175,20 @@ def main():
     parser.add_argument("--with-a200", action="store_true",
                         help="also train the control A-200e (triplet CRF, no reference, 200-epoch schedule)")
     parser.add_argument("--seed", type=int, default=42, help="seed of every arm, frozen A included")
-    parser.add_argument("--with-anchor", action="store_true",
-                        help="also train JOINT-pos-TA (JOINT-pos + F1 tissue anchor) right after JOINT-pos")
+    parser.add_argument("--with-no-anchor", action="store_true",
+                        help="also train the ablation JOINT-pos (JOINT-pos-TA without the tissue anchor)")
+    parser.add_argument("--with-anchor", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--budgets", type=int, nargs="+", choices=(10, 20), default=[10, 20])
     args = parser.parse_args()
+    if args.with_anchor:
+        parser.error("--with-anchor was removed: JOINT-pos-TA is always trained now; "
+                     "add --with-no-anchor for the JOINT-pos ablation")
     output = args.output_dir.resolve()
     dataset = args.dataset_dir.resolve() if args.dataset_dir is not None else None
     output.mkdir(parents=True, exist_ok=True)
     with (output / "queue.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        jobs = prepare(output, dataset, args.with_a200, args.seed, tuple(args.budgets), args.with_anchor)
+        jobs = prepare(output, dataset, args.with_a200, args.seed, tuple(args.budgets), args.with_no_anchor)
         if args.prepare_only:
             return
         summary = {}

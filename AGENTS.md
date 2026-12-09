@@ -46,18 +46,19 @@ tmux list-panes -t "$SESSION" -F '#{session_name} #{pane_pid} #{pane_current_com
 tail -n 20 "$STUDY/queue.log"
 ```
 
-- 长程入口依次跑各预算的 MT、冻结 A、缓存和 JOINT-pos，训练日志在 `$STUDY/pct*/logs/`。只跑一个预算时用 `--budgets 10` 或 `--budgets 20`。用 `--seed` 切换种子时另建研究目录。需要 200 epoch 的 A 对照时加 `--with-a200`。在同一研究内成对验证 F1 时加 `--with-anchor`，JOINT-pos 之后接着训练 `JOINT-pos-TA`（配置与 `run_pseudo_anchor.py --checkpoint-every <20 epoch 的步数>` 写出的一致）。
+- 长程入口依次跑各预算的 MT、冻结 A、缓存和主方法 JOINT-pos-TA（LevelKey = JOINT-pos + F1 组织锚定，每 20 epoch 存一个检查点），训练日志在 `$STUDY/pct*/logs/`。只跑一个预算时用 `--budgets 10` 或 `--budgets 20`。用 `--seed` 切换种子时另建研究目录。需要无锚消融 JOINT-pos 时加 `--with-no-anchor`（在 JOINT-pos-TA 之后训练）。需要 200 epoch 的 A 对照时加 `--with-a200`。`--with-anchor` 已删除，传入会报错。
+- 已有 JOINT-pos 和 JOINT-pos-TA 的旧研究目录可直接用同一命令重跑：两者的配置与旧入口写出的逐字一致，入口只补训缺的阶段。
 - 启动后检查实际训练日志出现步数，并核对对应 run 的 `status.json` 和 PID。记录种子、预算、GPU、PID 或作业 ID，以及日志路径。确认训练能在结束 Codex 会话后继续运行，即可结束启动任务。仅在用户明确要求时持续监控或等待完成。
 
 ### 单个实验臂与派生训练
 
-在独立后台会话或调度作业中运行下列命令。单臂 YAML 的输出和缓存位于 `outputs/reference_joint_for_next/`。标准顺序是先训同种子的 A，再构建缓存，最后训练参考臂。KV-pos 和 NB-pos 使用同种子的对应 YAML 和缓存。
+在独立后台会话或调度作业中运行下列命令。单臂 YAML 的输出和缓存位于 `outputs/reference_joint_for_next/`。标准顺序是先训同种子的 A，再构建缓存，最后训练参考臂。下例训练主方法 JOINT-pos-TA；无锚消融 JOINT-pos、KV-pos 和 NB-pos 使用同种子的对应 YAML 和同一缓存。
 
 ```bash
 CONFIGS=configs/reference_joint/seed42
 "$PYTHON" scripts/train.py --config "$CONFIGS/A.yaml" --device cuda:0 &&
-"$PYTHON" scripts/build_reference_cache.py --config "$CONFIGS/JOINT-pos.yaml" --device cuda:0 &&
-"$PYTHON" scripts/train.py --config "$CONFIGS/JOINT-pos.yaml" --device cuda:0
+"$PYTHON" scripts/build_reference_cache.py --config "$CONFIGS/JOINT-pos-TA.yaml" --device cuda:0 &&
+"$PYTHON" scripts/train.py --config "$CONFIGS/JOINT-pos-TA.yaml" --device cuda:0
 ```
 
 在同一 `for_next` 长程研究的基线与缓存就绪后，可加跑 B1 或 F1。下例只列训练入口，启动时使用相同的后台方式并记录日志。
@@ -66,8 +67,8 @@ CONFIGS=configs/reference_joint/seed42
 # B1 示例采用锚片标尺，σ=8。按同预算的 anchor_diagnostics.py z4 预检选参数。
 "$PYTHON" scripts/run_pseudo_ruler.py --study "$STUDY" --budget 10 --arm A --ruler anchor --sigma 8
 
-# F1 输出到 pct10/JOINT-pos-TA。
-"$PYTHON" scripts/run_pseudo_anchor.py --study "$STUDY" --budget 10
+# 只给仅有 JOINT-pos 的旧研究补训 JOINT-pos-TA，输出到 pct10/JOINT-pos-TA。for_next 研究直接重跑长程入口。
+"$PYTHON" scripts/run_pseudo_anchor.py --study "$STUDY" --budget 10 --checkpoint-every 1720
 ```
 
 ### 日志与续训
