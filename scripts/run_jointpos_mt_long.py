@@ -11,6 +11,9 @@ long run; the frozen A (6000 steps) that JOINT-pos reads is not changed.
 --seed N repeats the whole study with another seed (its own frozen A, cache, MT, JOINT-pos);
 labelled cases, data and schedule are unchanged. Use a new --output-dir per seed.
 --budgets 10 runs only the 10% budget. Without these options the configs are unchanged.
+--with-anchor adds JOINT-pos-TA right after JOINT-pos: the same protocol plus the F1 tissue
+anchor (pseudo_anchor=tissue) and a checkpoint every 20 epochs, i.e. what
+scripts/run_pseudo_anchor.py --checkpoint-every <20 epochs of steps> writes for that study.
 """
 import argparse
 from dataclasses import replace
@@ -37,7 +40,7 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20)):
+def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20), with_anchor=False):
     base = ROOT / "configs/reference_joint/seed42"
     teacher_base = load_config(base / "A.yaml")
     joint_base = load_config(base / "JOINT-pos.yaml")
@@ -74,9 +77,11 @@ def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20)
                         reference_teacher_sha256="", reference_cache=str(directory / "cache"),
                         **data_options, **settings)
         a200 = replace(teacher, output_dir=str(directory / "A-200e"), **settings) if with_a200 else None
+        anchor = (replace(joint, output_dir=str(directory / "JOINT-pos-TA"), pseudo_anchor="tissue",
+                          checkpoint_every=20 * len(sampler)) if with_anchor else None)
         configs = directory / "configs"
         configs.mkdir(parents=True, exist_ok=True)
-        for cfg in (mt, teacher, joint, *([a200] if a200 is not None else [])):
+        for cfg in (mt, teacher, joint, *(c for c in (a200, anchor) if c is not None)):
             path = configs / (Path(cfg.output_dir).name + ".json")
             values = cfg.validate().to_dict()
             if path.exists() and read(path) != values:
@@ -84,7 +89,7 @@ def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20)
             write_json(path, values)
         print(f"{percent}%: {cases} cases, {slices} slices, {len(sampler)} steps/epoch, "
               f"{mt.max_steps} main steps", flush=True)
-        jobs.append((directory, split, mt, teacher, joint, a200))
+        jobs.append((directory, split, mt, teacher, joint, a200, anchor))
     return jobs
 
 
@@ -122,7 +127,7 @@ def train(directory, cfg, split):
     return read(run / f"valid_step_{cfg.max_steps}.json")["teacher1"]["overall"]
 
 
-def run_budget(directory, split, mt, teacher, joint, a200=None):
+def run_budget(directory, split, mt, teacher, joint, a200=None, anchor=None):
     mt_scores = train(directory, mt, split)
     train(directory, teacher, split)
     config = directory / "configs/JOINT-pos.json"
@@ -134,6 +139,7 @@ def run_budget(directory, split, mt, teacher, joint, a200=None):
             or source["teacher_sha256"] != file_hash(joint.reference_teacher)):
         raise ValueError(f"Reference cache does not match the completed teacher at {directory}")
     joint_scores = train(directory, joint, split)
+    anchor_scores = train(directory, anchor, split) if anchor is not None else None
     a200_scores = train(directory, a200, split) if a200 is not None else None
     timings = [json.loads(line) for line in (directory / "timings.jsonl").read_text().splitlines()]
     row = dict(labeled_cases=len(split["labeled_cases"]), labeled_slices=mt.labelnum,
@@ -145,6 +151,9 @@ def run_budget(directory, split, mt, teacher, joint, a200=None):
                            difference_pp=100 * (joint_scores[metric] - mt_scores[metric]))
         if a200_scores is not None:
             row[metric]["A_200e"] = a200_scores[metric]
+        if anchor_scores is not None:
+            row[metric]["JOINT_pos_TA"] = anchor_scores[metric]
+            row[metric]["TA_minus_JOINT_pos_pp"] = 100 * (anchor_scores[metric] - joint_scores[metric])
     return row
 
 
@@ -157,6 +166,8 @@ def main():
     parser.add_argument("--with-a200", action="store_true",
                         help="also train the control A-200e (triplet CRF, no reference, 200-epoch schedule)")
     parser.add_argument("--seed", type=int, default=42, help="seed of every arm, frozen A included")
+    parser.add_argument("--with-anchor", action="store_true",
+                        help="also train JOINT-pos-TA (JOINT-pos + F1 tissue anchor) right after JOINT-pos")
     parser.add_argument("--budgets", type=int, nargs="+", choices=(10, 20), default=[10, 20])
     args = parser.parse_args()
     output = args.output_dir.resolve()
@@ -164,7 +175,7 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     with (output / "queue.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        jobs = prepare(output, dataset, args.with_a200, args.seed, tuple(args.budgets))
+        jobs = prepare(output, dataset, args.with_a200, args.seed, tuple(args.budgets), args.with_anchor)
         if args.prepare_only:
             return
         summary = {}

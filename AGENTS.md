@@ -46,7 +46,7 @@ tmux list-panes -t "$SESSION" -F '#{session_name} #{pane_pid} #{pane_current_com
 tail -n 20 "$STUDY/queue.log"
 ```
 
-- 长程入口依次跑各预算的 MT、冻结 A、缓存和 JOINT-pos，训练日志在 `$STUDY/pct*/logs/`。只跑一个预算时用 `--budgets 10` 或 `--budgets 20`。用 `--seed` 切换种子时另建研究目录。需要 200 epoch 的 A 对照时加 `--with-a200`。
+- 长程入口依次跑各预算的 MT、冻结 A、缓存和 JOINT-pos，训练日志在 `$STUDY/pct*/logs/`。只跑一个预算时用 `--budgets 10` 或 `--budgets 20`。用 `--seed` 切换种子时另建研究目录。需要 200 epoch 的 A 对照时加 `--with-a200`。在同一研究内成对验证 F1 时加 `--with-anchor`，JOINT-pos 之后接着训练 `JOINT-pos-TA`（配置与 `run_pseudo_anchor.py --checkpoint-every <20 epoch 的步数>` 写出的一致）。
 - 启动后检查实际训练日志出现步数，并核对对应 run 的 `status.json` 和 PID。记录种子、预算、GPU、PID 或作业 ID，以及日志路径。确认训练能在结束 Codex 会话后继续运行，即可结束启动任务。仅在用户明确要求时持续监控或等待完成。
 
 ### 单个实验臂与派生训练

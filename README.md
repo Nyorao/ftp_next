@@ -116,7 +116,7 @@ levelkey/                    可导入的包（全部实现）
   cli/                         各命令的实现，由 scripts/ 调用
 scripts/                     命令行入口
   train.py  build_reference_cache.py  evaluate.py  score.py  predict.py
-  run_jointpos_mt_long.py      10%/20% 标注长程研究（MT / A / JOINT-pos）
+  run_jointpos_mt_long.py      10%/20% 标注长程研究（MT / A / JOINT-pos；--with-anchor 加 JOINT-pos-TA）
   run_pseudo_ruler.py          在长程研究上加跑 B1 臂（A-B1 / JOINT-pos-B1）
   run_pseudo_anchor.py         在长程研究上加跑 F1 臂（JOINT-pos-TA）
   summarize_reference_joint.py 三种子汇总
