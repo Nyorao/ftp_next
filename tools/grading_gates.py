@@ -26,6 +26,13 @@ Pre-set G2 rule (primary arm and primary column, default JOINT-pos-TA and Pfirrm
 pass if the bootstrap 95% CI of rho(grade, own loss) is above 0 AND the equalisation
 ceiling is >= 0.3 main-Dice points. Otherwise a grading-text decoder has no target.
 
+G2b (added 2026-12-10, after G2 passed; written before its result): degeneration is
+concentrated at the caudal levels, so a grade can be a proxy for the disc level, which
+the decoder already knows (level embedding, LevelKey). Within-level versions of the
+same two numbers: rho from ranks taken inside each GT level (pooled, case-cluster
+bootstrap CI), and an equalisation ceiling where each high-grade disc is compared
+with the low-grade discs of the same level only. Same thresholds: CI > 0 and >= 0.3.
+
 Reads only what error_decomposition.py reads (score.py predictions, native valid
 labels, frozen-A cache manifest) plus the gradings CSV of train/valid patients. Never
 opens test masks or test gradings, never trains, no GPU. Writes
@@ -173,8 +180,8 @@ def partial_spearman(x, y, z):
     return float(np.corrcoef(*residual)[0, 1])
 
 
-def cluster_bootstrap(rows, key, value, draws, seed):
-    """95% CI of Spearman rho over case-resampled pools; None when too few valid draws."""
+def cluster_bootstrap(rows, statistic, draws, seed):
+    """95% CI of statistic(pool) over case-resampled pools; None when too few valid draws."""
     by_case = defaultdict(list)
     for r in rows:
         by_case[r["case"]].append(r)
@@ -183,12 +190,38 @@ def cluster_bootstrap(rows, key, value, draws, seed):
     values = []
     for _ in range(draws):
         pool = [r for i in rng.integers(0, len(cases), len(cases)) for r in by_case[cases[i]]]
-        rho = spearman([r[key] for r in pool], [r[value] for r in pool])
-        if rho is not None:
-            values.append(rho)
+        value = statistic(pool)
+        if value is not None:
+            values.append(value)
     if len(values) < draws // 2:
         return None
     return [float(np.quantile(values, 0.025)), float(np.quantile(values, 0.975))]
+
+
+def pooled_rho(rows):
+    return spearman([r["g"] for r in rows], [r["own_loss"] for r in rows])
+
+
+def within_level_rho(rows):
+    """Rank correlation with ranks taken inside each GT level, centred, then pooled.
+
+    Levels whose grades or losses are constant contribute nothing (their centred ranks are 0).
+    """
+    by_level = defaultdict(list)
+    for r in rows:
+        by_level[r["level"]].append(r)
+    xs, ys = [], []
+    for group in by_level.values():
+        if len(group) < 2:
+            continue
+        x = stats.rankdata([r["g"] for r in group])
+        y = stats.rankdata([r["own_loss"] for r in group])
+        xs.extend(x - x.mean())
+        ys.extend(y - y.mean())
+    xs, ys = np.asarray(xs), np.asarray(ys)
+    if len(xs) < 3 or not xs.any() or not ys.any():
+        return None
+    return float((xs * ys).sum() / np.sqrt((xs ** 2).sum() * (ys ** 2).sum()))
 
 
 def equalisation(rows, key, high, n_cases):
@@ -207,6 +240,33 @@ def equalisation(rows, key, high, n_cases):
             "main_dice_points": gain}
 
 
+def equalisation_within_level(rows, key, high, n_cases):
+    """As equalisation(), but each high disc is compared with the low discs of its own level."""
+    low = defaultdict(list)
+    for r in rows:
+        if r[key] < high:
+            low[r["level"]].append(r["own_loss"])
+    top = [r for r in rows if r[key] >= high]
+    if not top:
+        return None
+    usable = [r for r in top if low.get(r["level"])]
+    gain = sum(max(0.0, r["own_loss"] - float(np.mean(low[r["level"]]))) / r["n_present"]
+               for r in usable) / n_cases
+    return {"high_n": len(top), "high_with_same_level_reference": len(usable), "main_dice_points": gain}
+
+
+def by_level(rows, key, high):
+    out = {}
+    for level in sorted({r["level"] for r in rows}):
+        group = [r for r in rows if r["level"] == level]
+        out[str(level)] = {"n": len(group), "mean_grade": float(np.mean([r[key] for r in group])),
+                           "high_share": float(np.mean([r[key] >= high for r in group])),
+                           "mean_own_loss": float(np.mean([r["own_loss"] for r in group])),
+                           "mean_own_boundary": float(np.mean([r["own_boundary"] for r in group])),
+                           "mean_gt_voxels": float(np.mean([r["gt_voxels"] for r in group]))}
+    return out
+
+
 def analyse(rows, columns, n_cases, draws, seed, high_rules):
     result = {}
     for col in columns:
@@ -220,7 +280,10 @@ def analyse(rows, columns, n_cases, draws, seed, high_rules):
         entry = {
             "n_discs": len(flat),
             "rho_own": spearman([r["g"] for r in flat], [r["own_loss"] for r in flat]),
-            "rho_own_ci": cluster_bootstrap(flat, "g", "own_loss", draws, seed),
+            "rho_own_ci": cluster_bootstrap(flat, pooled_rho, draws, seed),
+            "rho_within_level": within_level_rho(flat),
+            "rho_within_level_ci": cluster_bootstrap(flat, within_level_rho, draws, seed),
+            "rho_level": spearman([r["g"] for r in flat], [r["level"] for r in flat]),
             "rho_own_size_partialled": partial_spearman(np.array([r["g"] for r in flat]),
                                                         np.array([r["own_loss"] for r in flat]),
                                                         np.array([r["gt_voxels"] for r in flat])),
@@ -237,6 +300,8 @@ def analyse(rows, columns, n_cases, draws, seed, high_rules):
             high = values[len(values) // 2] if len(values) > 2 else values[-1]
         entry["high_threshold"] = high
         entry["equalisation"] = equalisation(flat, "g", high, n_cases)
+        entry["equalisation_within_level"] = equalisation_within_level(flat, "g", high, n_cases)
+        entry["by_level"] = by_level(flat, "g", high)
         result[col] = entry
     return result
 
@@ -295,16 +360,20 @@ def run(args):
     disc_own_total = {arm: sum(r["own_loss"] / r["n_present"] for r in per_disc[arm]) / len(cases) for arm in arms}
     primary_arm = args.primary_arm if args.primary_arm in arms else arms[-1]
     verdict = gate(analysis[primary_arm].get(primary_column), args.min_gain)
+    verdict_within = gate(analysis[primary_arm].get(primary_column), args.min_gain, within=True)
     return dict(evaluation=evaluation, cases=cases, csv=str(path), csv_info=csv_info, columns=columns,
                 linkage=table, shift=shift, per_disc=per_disc, unmatched=dict(unmatched), analysis=analysis,
                 disc_own_total=disc_own_total, primary_arm=primary_arm, primary_column=primary_column,
-                verdict=verdict, graded_counts=population(graded, records))
+                verdict=verdict, verdict_within_level=verdict_within, graded_counts=population(graded, records))
 
 
-def gate(entry, min_gain):
+def gate(entry, min_gain, within=False):
     if entry is None:
         return {"pass": False, "reason": "primary grading column missing or constant"}
-    ci, eq = entry["rho_own_ci"], entry["equalisation"]
+    if within:
+        ci, eq = entry["rho_within_level_ci"], entry["equalisation_within_level"]
+    else:
+        ci, eq = entry["rho_own_ci"], entry["equalisation"]
     gain = None if eq is None else eq["main_dice_points"]
     ok_rho = ci is not None and ci[0] > 0
     ok_gain = gain is not None and gain >= min_gain
@@ -382,9 +451,29 @@ def report(res, args):
                          f"{fmt(e['rho_own_size_partialled'])} | {fmt(e['rho_size'])} | {fmt(e['high_threshold'], 0)} | "
                          f"{eq.get('high_n', '-')} | {fmt(eq.get('high_share_of_discs'))} | "
                          f"{fmt(eq.get('high_share_of_positive_own_loss'))} | {fmt(eq.get('main_dice_points'))} |")
+        lines += ["", "Within level (G2b): ranks inside each GT disc level; equalisation against low-grade "
+                  "discs of the same level.", "",
+                  "| column | rho(grade, level) | rho within level | 95% CI | high discs with same-level reference | "
+                  "equalisation within level pts |", "|---|---:|---:|---|---:|---:|"]
+        for col, e in res["analysis"][arm].items():
+            eq = e["equalisation_within_level"] or {}
+            ci = e["rho_within_level_ci"]
+            lines.append(f"| {col} | {fmt(e['rho_level'])} | {fmt(e['rho_within_level'])} | "
+                         f"{'-' if ci is None else f'[{ci[0]:.2f}, {ci[1]:.2f}]'} | "
+                         f"{eq.get('high_with_same_level_reference', '-')} / {eq.get('high_n', '-')} | "
+                         f"{fmt(eq.get('main_dice_points'))} |")
         lines.append("")
         primary = res["primary_column"]
         if primary in res["analysis"][arm]:
+            e = res["analysis"][arm][primary]
+            lines += [f"{primary} by GT disc level (1 = most caudal):", "",
+                      f"| level | discs | mean grade | share >= {fmt(e['high_threshold'], 0)} | own loss | "
+                      "own boundary | GT voxels |", "|---:|---:|---:|---:|---:|---:|---:|"]
+            for level, g in e["by_level"].items():
+                lines.append(f"| {level} | {g['n']} | {fmt(g['mean_grade'])} | {fmt(g['high_share'])} | "
+                             f"{fmt(g['mean_own_loss'])} | {fmt(g['mean_own_boundary'])} | "
+                             f"{fmt(g['mean_gt_voxels'], 0)} |")
+            lines.append("")
             lines += [f"{primary} by value:", "",
                       "| value | discs | arm Dice | own loss | own boundary | numbering | GT voxels |",
                       "|---:|---:|---:|---:|---:|---:|---:|"]
@@ -398,6 +487,9 @@ def report(res, args):
               f"Primary arm {res['primary_arm']}, column {res['primary_column']}: "
               f"{'PASS' if v['pass'] else 'FAIL'}. CI above 0: {v.get('rho_ci_above_zero')}; "
               f"equalisation {fmt(v.get('equalisation_points'))} pts (needs >= {v.get('min_gain')}). {v['reason']}"]
+    w = res["verdict_within_level"]
+    lines += ["", f"G2b within level: {'PASS' if w['pass'] else 'FAIL'}. CI above 0: {w.get('rho_ci_above_zero')}; "
+              f"equalisation {fmt(w.get('equalisation_points'))} pts (needs >= {w.get('min_gain')}). {w['reason']}"]
     return lines
 
 
