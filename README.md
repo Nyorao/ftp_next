@@ -93,7 +93,7 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 - [ ] **分辨率转换上限。** 标签以 224 最近邻缩放后再放回原生尺寸，完美预测也只剩 85.39% 主 Dice，椎间盘损失最大。先看 A1（`tools/evaluate_upsampling.py`，只改推理）的配对结果，再决定是否用 nearest-exact 或 384 输入重训（A2）。
 - [ ] **缺失的对照。** 把冻结 A 的概率直接拼到输入的级联模型（最关键），以及同计算量的两个 A 集成。如果它们与 JOINT-pos-TA 持平，参考分支只能算消融。
 - [ ] **错号的证据面太窄。** 旧划分上 A 的 5 次严重错号全部来自 SPIDER_126 和 SPIDER_170 两个病人，需要更多种子或更多病例确认。
-- [ ] **教师生成文本模块。** 冻结 A 写出整卷摘要（椎体范围、缺失节段、切片位置），注入 CRF 之后的 stride 16/8。先做零训练检查，再和数值向量、打乱文本、级联模型对照。
+- [ ] **教师生成文本模块。** 冻结 A 写出整卷摘要（椎体范围、缺失节段、切片位置），注入 CRF 之后的 stride 16/8。JOINT-pos-TA 已经读入 A 在参考片和相邻片上的概率，摘要很可能是重复信息。先跑零训练门槛 `tools/teacher_summary_gates.py`（G-a 上限、G-c 与 A 已给信息的冗余、G-d 病例特异性），通过后再和打乱、随机向量、同数据集先验、后处理对照。
 - [ ] **test 集。** 主结论都来自 21 例 valid，JOINT-pos-TA 还没有 test 结果。`scripts/score.py` 只评 valid；`scripts/evaluate.py --split test` 只给 Dice/IoU。
 
 **稳定性（暂缓）**
@@ -159,6 +159,7 @@ tools/                       一次性分析脚本，只读已有的 run 和数�
   jointpos_stability.py        JOINT-pos 后期崩溃诊断（history / inputs / probe）
   error_decomposition.py       把丢掉的 Dice 拆成错号、整块结构、远处、边界带，并按离参考片的距离分层
   boundary_bias.py             V7 放大后扫背景系数（留一法选系数），检验边界外扩是否只是校准偏差
+  teacher_summary_gates.py     教师整卷层级摘要的零训练门槛：摘要准确率、掩码 argmax 上限、与 LevelKey 已读信息的冗余
 configs/
   reference_joint/seed{42,43,44}/{A,KV-pos,NB-pos,JOINT-pos,JOINT-pos-TA}.yaml
   plans/                       预先写定的判定规则
