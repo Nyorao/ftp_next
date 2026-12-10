@@ -171,6 +171,16 @@ def find_cache(study, budget, arms, explicit):
     return study / f"pct{budget}" / "cache"
 
 
+def study_config(study, budget, arms):
+    """config.json of the first listed arm that is a training run (a derived arm such as
+    <arm>+edge from tools/edge_refiner.py has predictions and results.json but no run)."""
+    for arm in arms:
+        path = study / f"pct{budget}" / arm / "config.json"
+        if path.exists():
+            return read_json(path)
+    raise FileNotFoundError(f"no config.json under {study / f'pct{budget}'} for any of {arms}")
+
+
 def check_counts(case, prediction, target, expected):
     gt_counts = np.bincount(target.ravel(), minlength=20)
     pred_counts = np.bincount(prediction.ravel(), minlength=20)
@@ -206,7 +216,7 @@ def run_study(args):
         if not (evaluation / arm / "predictions").is_dir():
             raise FileNotFoundError(f"{evaluation / arm / 'predictions'} missing: score.py was run with "
                                     "--no-predictions, or the arm was not scored")
-    config = read_json(study / f"pct{args.budget}" / arms[0] / "config.json")
+    config = study_config(study, args.budget, arms)
     png_root = Path(config["root_path"])
     volume_root = Path(config.get("volume_root") or png_root.parent / "mha")
     groups = native_slices(png_root, "valid")

@@ -71,6 +71,28 @@ def test_score_offset_linear_equals_evaluate_upsampling_v7(tmp_path, monkeypatch
         import boundary_sources
         boundary_sources.main(["--study", str(tmp_path / "study"), "--budget", "10",
                                "--geometry-manifest", str(manifest)])
+        # Edge refiner: needs the labelled train cases in the manifest.
+        import edge_refiner
+        records = json.loads(manifest.read_text())["records"]
+        for case in ("SPIDER_001", "SPIDER_002"):
+            train = sitk.ReadImage(str(spider_data.parent / f"mha/train/label/{case}.mha"))
+            records.append({"case": case, "split": "train", "metadata_fields_requiring_correction": [],
+                            "verified_geometry": {"size_xyz": list(train.GetSize()),
+                                                  "spacing_xyz_mm": list(train.GetSpacing()),
+                                                  "origin_xyz": list(train.GetOrigin()),
+                                                  "direction": list(train.GetDirection())}})
+        manifest.write_text(json.dumps({"records": records}))
+        refine = ["--study", str(tmp_path / "study"), "--budget", "10", "--arm", "JOINT-pos-TA", "--device", "cpu",
+                  "--geometry-manifest", str(manifest)]
+        edge_refiner.main(["train", *refine, "--name", "zero", "--steps", "0"])
+        edge_refiner.main(["train", *refine, "--name", "nb", "--neighbours", "--steps", "2", "--batch", "2",
+                           "--patch", "32", "--margin", "8", "--workers", "0", "--log-every", "1"])
+        edge_refiner.main(["evaluate", *refine, "--refiners", "zero", "nb"])
+        boundary_sources.main(["--study", str(tmp_path / "study"), "--budget", "10", "--arms", "MT", "JOINT-pos-TA",
+                               "JOINT-pos-TA+nb", "--geometry-manifest", str(manifest)])
+        ed.main(["--study", str(tmp_path / "study"), "--budget", "10", "--upsample", "offset_linear",
+                 "--arms", "JOINT-pos-TA+zero", "JOINT-pos-TA", "--geometry-manifest", str(manifest)])
+        score.main(common + ["--upsample", "offset_linear"])   # tables pick up the refined arms
     evaluation = tmp_path / "study" / "evaluation"
     nearest = json.loads((evaluation / "last_valid/pct10/JOINT-pos-TA/results.json").read_text())
     linear = json.loads((evaluation / "last_valid_offset_linear/pct10/JOINT-pos-TA/results.json").read_text())
@@ -100,6 +122,19 @@ def test_score_offset_linear_equals_evaluate_upsampling_v7(tmp_path, monkeypatch
     assert sum(case["categories"]) == pytest.approx(100 - case["dice"])
     steps = [r["step"] for r in sources["creep"]["JOINT-pos-TA"] if r["network"] == "teacher1"]
     assert steps and steps == sorted(steps)
+    assert sources["creep"]["JOINT-pos-TA+nb"] == []
+    refined = json.loads((evaluation / "last_valid_offset_linear/pct10/edge_refiner_JOINT-pos-TA.json").read_text())
+    assert refined["checked_against_score"] is True
+    assert refined["refiners"]["zero"]["changed_voxels"] == 0          # zero head = the arm, exactly
+    assert refined["refiners"]["zero"]["delta"] == 0.0
+    zero = json.loads((evaluation / "last_valid_offset_linear/pct10/JOINT-pos-TA+zero/results.json").read_text())
+    assert [c["classes"] for c in zero["cases"]] == [c["classes"] for c in linear["cases"]]
+    assert refined["refiners"]["nb"]["neighbours"] is True
+    assert set(sources["per_case"]) >= {"JOINT-pos-TA+nb"}
+    log = (tmp_path / "study/pct10/refiners/nb/train_log.jsonl").read_text().splitlines()
+    assert [json.loads(line)["step"] for line in log] == [1, 2]
+    overall = (evaluation / "last_valid_offset_linear/overall.csv").read_text()
+    assert "JOINT-pos-TA+nb" in overall and "JOINT-pos-TA+zero" in overall
 
 
 def test_leave_one_out_never_uses_the_scored_case():

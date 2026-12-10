@@ -90,7 +90,7 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 **效果**
 
 - [ ] **编号。** B1 标尺校正伪标签已实现（`run_pseudo_ruler.py`）。在 `for_next` 10% 标注上 +0.87pp 不显著，修好 SPIDER_160/170，却在三次运行里都让 155/187 变差，没过预设门槛，暂不叠加到 JOINT-pos-TA。`tools/ruler_audit.py` 用来检查标尺本身对不对。零训练的体积级编号解码（“最靠尾侧的腰椎为 1”）还没做。
-- [ ] **边界细节。** V7（`scripts/score.py --upsample offset_linear`）已是正式评估口径。`for_next` 10% 标注上 JOINT-pos-TA 为 85.77，224 往返上限 94.91；自身丢的 9.14 点里边界占 5.77，且偏多分（FP 4.23 / FN 1.52），MT 和 A 同向。先跑 `tools/boundary_bias.py`（背景系数留一法，加不确定点上限）和 `tools/boundary_sources.py`（外扩随训练的变化、界面拆分、毫米偏移、前后片投票上限），再在伪标签边界带、384 重训（上限 98.81）和原分辨率边界细化之间选。
+- [ ] **边界细节。** V7（`scripts/score.py --upsample offset_linear`）已是正式评估口径。`for_next` 10% 标注上 JOINT-pos-TA 为 85.77，224 往返上限 94.91；自身边界丢 5.76 点，其中背景→椎间盘外扩 2.63（18/21 例偏大，约 +0.18 mm），低对比度边缘占 52%，训练中没有越训越胖；背景系数留一法只有 +0.06，不确定点上限 +7.46。下一步是 `tools/edge_refiner.py`：冻结 JOINT-pos-TA，在它的组织边缘 ±2 mm 带内用原生分辨率图像重判组织，层号沿用原预测，只用本预算的有标注病例（扰动 GT）训练；`--neighbours` 加读 i±1 原生切片。预设判读：配对 Δ ≥ +0.5 且区间 > 0、背景→椎间盘下降则保留；否则考虑 384 重训（上限 98.81）。
 - [ ] **缺失的对照。** 把冻结 A 的概率直接拼到输入的级联模型（最关键），以及同计算量的两个 A 集成。如果它们与 JOINT-pos-TA 持平，参考分支只能算消融。
 - [ ] **错号的证据面太窄。** 旧划分上 A 的 5 次严重错号全部来自 SPIDER_126 和 SPIDER_170 两个病人，需要更多种子或更多病例确认。
 - [x] **教师生成文本模块（已停）。** 冻结 A 写整卷层级摘要，注入 CRF 之后的 stride 16/8。`tools/teacher_summary_gates.py` 在 `for_next` seed 42 10% 标注上全部门槛未过：真值层级集合对 JOINT-pos-TA 主 Dice 的上限 −0.00，真值逐片类别 +0.19，A 的摘要当约束 −0.90（删掉 TA 已检出的顶层），整列错开一节的病例为 0。不做摘要文本，也不做编号参照模块。
@@ -161,6 +161,7 @@ tools/                       一次性分析脚本，只读已有的 run 和数�
   boundary_bias.py             V7 放大后扫背景系数（留一法选系数），检验边界外扩是否只是校准偏差；另报不确定点细化的上限
   boundary_sources.py          边界误差来源：外扩随训练的变化、按界面拆分、毫米偏移、位置与对比度、前后片投票上限
   grading_gates.py             分级文本解码器的零训练门槛 G1/G2
+  edge_refiner.py              原生分辨率边缘带细化（冻结臂之后；train / evaluate，输出 score.py 格式的 <arm>+<name>）
   teacher_summary_gates.py     教师整卷层级摘要的零训练门槛：摘要准确率、掩码 argmax 上限、与 LevelKey 已读信息的冗余
 configs/
   reference_joint/seed{42,43,44}/{A,KV-pos,NB-pos,JOINT-pos,JOINT-pos-TA}.yaml

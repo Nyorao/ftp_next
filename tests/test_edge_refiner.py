@@ -1,0 +1,121 @@
+"""tools/edge_refiner.py: perturbation, 224-grid emulation, identity at initialisation, relabelling."""
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import edge_refiner as er  # noqa: E402
+
+
+def square(size=80, low=20, high=60, value=1):
+    tissue = np.zeros((size, size), dtype=np.uint8)
+    tissue[low:high, low:high] = value
+    return tissue
+
+
+def test_perturbation_without_shift_or_noise_is_the_identity():
+    tissue = square()
+    tissue[30:40, 62:70] = 2
+    rng = np.random.default_rng(0)
+    assert np.array_equal(er.perturb(tissue, 0.5, rng, 0.0, 0.0, 8.0, shift=0.0), tissue)
+    assert np.array_equal(er.perturb(tissue, 0.5, rng, 0.0, 0.0, 8.0), tissue)
+
+
+def test_uniform_shift_moves_axis_aligned_edges_by_the_shift_in_mm():
+    tissue = square()                                   # 40 x 40 px at 0.5 mm
+    rng = np.random.default_rng(0)
+    grown = er.perturb(tissue, 0.5, rng, 0.0, 0.0, 8.0, shift=1.0)
+    assert (grown[40, 18:62] == 1).all() and grown[40, 17] == 0 and grown[40, 62] == 0   # +2 px per side
+    shrunk = er.perturb(tissue, 0.5, rng, 0.0, 0.0, 8.0, shift=-1.0)
+    assert (shrunk[40, 22:58] == 1).all() and shrunk[40, 21] == 0 and shrunk[40, 58] == 0
+    # Euclidean growth: area = side^2 + 4 * side * r + pi r^2 with r = 2 px.
+    assert abs(int((grown == 1).sum()) - (1600 + 4 * 40 * 2 + np.pi * 4)) < 8
+
+
+def test_components_get_their_own_offsets():
+    tissue = np.zeros((60, 120), dtype=np.uint8)
+    tissue[20:40, 10:40] = 1
+    tissue[20:40, 70:100] = 1
+    areas = []
+    for seed in range(20):
+        out = er.perturb(tissue, 0.5, np.random.default_rng(seed), 1.5, 0.0, 8.0)
+        areas.append(((out[:, :55] == 1).sum(), (out[:, 55:] == 1).sum()))
+    left, right = np.array(areas).T
+    assert not np.array_equal(left, right)
+
+
+def test_emulated_maps_are_distributions_that_keep_interiors():
+    tissue = square(96, 20, 76)
+    tissue[40:56, 76:90] = 3
+    maps = er.emulate_coarse(tissue, (2.5, 2.5), np.random.default_rng(0), 0.6, (0.7, 2.5))
+    assert maps.shape == (4, 96, 96)
+    assert torch.allclose(maps.sum(0), torch.ones(96, 96), atol=1e-5)
+    argmax = maps.argmax(0).numpy()
+    interior = er.edge_band(tissue, (0.5, 0.5), 4.0)
+    assert np.array_equal(argmax[~interior], tissue[~interior])
+
+
+def test_untrained_refiner_returns_the_arm_labels_exactly():
+    torch.manual_seed(0)
+    rng = np.random.default_rng(0)
+    logits = torch.from_numpy(rng.normal(size=(20, 9, 11)).astype(np.float32)) * 3
+    logits[0] += 2
+    probabilities = logits.softmax(0)
+    maps = torch.nn.functional.interpolate(probabilities[None], size=(37, 45), mode="bilinear",
+                                           align_corners=False)[0]
+    labels = maps.argmax(0).numpy().astype(np.uint8)
+    model = er.EdgeRefiner(3, 8).eval()
+    payload = {"settings": {**er.SETTINGS, "grid_mm": 0.5, "band_mm": 50.0}}
+    images = [rng.normal(size=(37, 45)) for _ in range(3)]
+    with torch.inference_mode():
+        out = er.refine_slice(model, payload, labels, er.tissue_maps(maps), images, (0.7, 0.4), "cpu")
+    assert np.array_equal(out, labels)
+    assert np.array_equal(er.tissue_maps(maps).argmax(0).numpy(), er.FAMILY[labels])
+
+
+def test_relabel_takes_levels_from_the_nearest_same_tissue_and_never_creates_a_tissue():
+    labels = np.zeros((30, 40), dtype=np.uint8)
+    labels[5:12, 5:30] = 2          # L4 vertebra
+    labels[12:15, 5:30] = 12        # L4/L5 disc
+    labels[15:22, 5:30] = 1         # L5 vertebra
+    refined = er.FAMILY[labels].copy()
+    refined[22, 5:30] = 1           # grow the lower vertebra by one row
+    refined[4, 5:30] = 1            # grow the upper vertebra by one row
+    refined[25, 33] = 2             # canal pixel: label 10
+    refined[0, 0] = 3               # disc pixel far away: nearest disc level
+    band = np.ones_like(labels, dtype=bool)
+    band[0, 0] = False              # outside the band: never changes
+    out = er.relabel(labels, refined, band, (1.0, 1.0))
+    assert (out[22, 5:30] == 1).all() and (out[4, 5:30] == 2).all()
+    assert out[25, 33] == 10 and out[0, 0] == 0
+    no_disc = labels.copy()
+    no_disc[no_disc == 12] = 0
+    refined = er.FAMILY[no_disc].copy()
+    refined[12, 10] = 3
+    assert er.relabel(no_disc, refined, np.ones_like(band), (1.0, 1.0))[12, 10] == 0
+
+
+def test_training_sample_shapes_and_band():
+    rng = np.random.default_rng(0)
+    tissue = square(200, 60, 140)
+    tissue[95:105, 60:140] = 3
+    images = rng.normal(size=(1, 200, 200)).astype(np.float16)
+    item = {"images": images, "tissue": tissue, "network_px": (2.5, 2.5),
+            "edges": np.argwhere(er.label_edges(tissue)).astype(np.int32)}
+    settings = {**er.SETTINGS, "patch": 64, "margin": 16}
+    image, coarse, target, band = er.make_sample(item, settings, rng)
+    assert image.shape == (1, 64, 64) and coarse.shape == (4, 64, 64)
+    assert target.shape == band.shape == (64, 64) and band.dtype == torch.bool
+    assert torch.allclose(coarse.sum(0), torch.ones(64, 64), atol=1e-5)
+    logits = er.refined_logits(er.EdgeRefiner(1, 8), image[None].float(), coarse[None])
+    assert torch.equal(logits.argmax(1)[0], coarse.argmax(0))   # zero head: input decision
+
+
+def test_network_shape_follows_the_transposed_png_resize():
+    assert er.network_shape(224) == (224, 224)
+    assert er.network_shape((160, 224)) == (224, 160)

@@ -338,7 +338,7 @@ def run_study(args):
         if not (evaluation / arm / "predictions").is_dir():
             raise FileNotFoundError(f"{evaluation / arm / 'predictions'} missing: score.py was run with "
                                     "--no-predictions, or the arm was not scored")
-    config = ed.read_json(study / f"pct{args.budget}" / arms[0] / "config.json")
+    config = ed.study_config(study, args.budget, arms)
     png_root = Path(config["root_path"])
     volume_root = Path(config.get("volume_root") or png_root.parent / "mha")
     groups = ed.native_slices(png_root, "valid")
