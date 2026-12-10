@@ -54,6 +54,22 @@ Pre-set reading (primary arm, default JOINT-pos-TA; main Dice, case-first, last.
                   level-set (F4) text has no target.
 A text module is worth training only if G-a, G-c and G-d pass.
 
+Whole-column shift (from the base confusions, no extra inference): two predictions whose level
+numbers differ by one everywhere are both plausible orderings, so only a reliable numbering
+reference can pick one. Per case, every predicted vertebra/disc level k is relabelled k - d
+(d in -2..2, same d for both tissues; a level that would leave 1..9 keeps its label) and d* is
+the d with the best main Dice. d* > 0 = the prediction sits d levels too cranial. GT picks d*,
+so the gain is the ceiling of ANY global numbering reference (text, ruler or landmark).
+  S-a shift ceiling   oracle gain of the primary arm's shift cases (d* != 0 and gain >= 1 point,
+                      other cases count 0, so that picking the best of five offsets on noise is not
+                      counted), averaged over all cases: >= +0.3 main Dice. Fail: whole-column
+                      shifts are not a target on this arm; a numbering reference has nothing to fix.
+                      Shifts of only part of the column are not counted (they stay in wrong level %).
+  S-b teacher shares  for every primary-arm case with d* != 0 and gain >= 1 point, A's own d* on
+                      the same case (A arm scored with --arms A). A case where A has the same d*
+                      cannot be fixed by anything A writes (text included); a case where A has
+                      d* = 0 means the reference already reached LevelKey and was not used.
+
 Reads valid label PNGs and the train label PNGs (labelled vs unlabelled accuracy is an
 analysis, nothing is tuned on it); never opens test data. Writes
 <study>/evaluation/<checkpoint>_valid[_offset_linear]/pctXX/teacher_summary_gates.{md,json}
@@ -501,6 +517,83 @@ def changed_lines(arm, per_case):
     return lines + [""]
 
 
+def shift_confusion(cm, d):
+    """Relabel predicted vertebra / disc level k -> k - d (columns), within 1..9 of each tissue."""
+    out = np.zeros_like(cm)
+    for column in range(20):
+        target = column
+        for first in (1, 11):
+            if first <= column <= first + 8 and first <= column - d <= first + 8:
+                target = column - d
+        out[:, target] += cm[:, column]
+    return out
+
+
+def shift_oracle(cm, shifts=(-2, -1, 0, 1, 2)):
+    """Best global level offset d* of one case and the main Dice / wrong level it would give."""
+    rows = {d: confusion_metrics(shift_confusion(cm, d)) for d in shifts}
+    best = max(shifts, key=lambda d: (rows[d]["dice"], -abs(d)))
+    return {"d": int(best), "dice": rows[0]["dice"], "dice_best": rows[best]["dice"],
+            "gain": rows[best]["dice"] - rows[0]["dice"],
+            "wrong_level": rows[0]["wrong_level_percent"], "wrong_level_best": rows[best]["wrong_level_percent"]}
+
+
+def shift_section(base_cms, primary, min_gain=1.0):
+    """Shift oracle per case and arm, the S-a ceiling and the S-b split by A's own offset."""
+    per_arm = {arm: {case: shift_oracle(cm) for case, cm in cms.items()} for arm, cms in base_cms.items()}
+    rows = per_arm[primary]
+    shifted = sorted(c for c, r in rows.items() if r["d"] != 0 and r["gain"] >= min_gain)
+    raw = np.array([r["gain"] for r in rows.values()])
+    gains = np.array([r["gain"] if c in shifted else 0.0 for c, r in rows.items()])
+    low, high = bootstrap(gains) if len(gains) else (0.0, 0.0)
+    teacher = per_arm.get("A")
+    split = {"same": [], "a_correct": [], "other": [], "unknown": []}
+    for case in shifted:
+        if teacher is None or case not in teacher:
+            split["unknown"].append(case)
+        elif teacher[case]["d"] == rows[case]["d"]:
+            split["same"].append(case)
+        elif teacher[case]["d"] == 0:
+            split["a_correct"].append(case)
+        else:
+            split["other"].append(case)
+    points = {k: float(sum(rows[c]["gain"] for c in v) / max(len(rows), 1)) for k, v in split.items()}
+    return {"per_arm": per_arm, "ceiling": float(gains.mean()) if len(gains) else 0.0, "ci": [low, high],
+            "ceiling_all_cases": float(raw.mean()) if len(raw) else 0.0, "min_gain": min_gain,
+            "pass": bool(len(gains) and gains.mean() >= MARGIN), "shifted_cases": shifted,
+            "teacher_split": split, "teacher_split_points": points}
+
+
+def shift_lines(shift, primary):
+    lines = ["## Whole-column shift (oracle offset per case)", "",
+             f"S-a ceiling on {primary}: {shift['ceiling']:+.2f} main Dice [{shift['ci'][0]:+.2f}, "
+             f"{shift['ci'][1]:+.2f}] -> {'pass' if shift['pass'] else 'fail'} (pre-set >= +{MARGIN}; only cases "
+             f"with d* != 0 and gain >= {shift['min_gain']:g} point). Best offset on every case, noise included: "
+             f"{shift['ceiling_all_cases']:+.2f}.", ""]
+    arms = list(shift["per_arm"])
+    lines += ["| case | " + " | ".join(f"{a} d* | {a} gain | {a} wrong % (d*)" for a in arms) + " |",
+              "|---|" + "---:|---:|---|" * len(arms)]
+    for case in sorted(shift["per_arm"][primary]):
+        cells = []
+        for a in arms:
+            r = shift["per_arm"][a].get(case)
+            cells.append("– | – | –" if r is None else
+                         f"{r['d']:+d} | {r['gain']:.2f} | {fmt(r['wrong_level'])} -> {fmt(r['wrong_level_best'])}")
+        if any(shift["per_arm"][a].get(case, {}).get("d", 0) != 0 for a in arms):
+            lines.append(f"| {case} | " + " | ".join(cells) + " |")
+    s, pts = shift["teacher_split"], shift["teacher_split_points"]
+    lines += ["", "Rows: cases where any arm has d* != 0. d* > 0: predicted levels sit d* levels too cranial.", "",
+              f"S-b, {primary} cases with d* != 0 and gain >= 1 point ({len(shift['shifted_cases'])}):", "",
+              f"- A has the same d* (no A-derived reference can fix): {', '.join(s['same']) or 'none'} "
+              f"({pts['same']:.2f} main-Dice points of the ceiling)",
+              f"- A has d* = 0 (reference already in LevelKey's inputs, unused): {', '.join(s['a_correct']) or 'none'} "
+              f"({pts['a_correct']:.2f} points)",
+              f"- A shifted differently: {', '.join(s['other']) or 'none'} ({pts['other']:.2f} points)"]
+    if s["unknown"]:
+        lines.append(f"- A not scored: {', '.join(s['unknown'])} (add --arms A)")
+    return lines + [""]
+
+
 def gate_results(per_case, accuracy, k_count):
     g = {"G-a ceiling (gt_vol - base)": paired(per_case, "base", "gt_vol"),
          "G-b teacher (a_vol - base)": paired(per_case, "base", "a_vol"),
@@ -582,6 +675,7 @@ def run(args):
         slice_masks = {case: {"names": e["names"], "a_avail": [allowed_mask(levels) for levels in e["a_avail"]]}
                        for case, e in valid.items()}
         shuffles = derangements(sorted(valid), args.shuffles)
+        base_cms = {}
         for arm in arms:
             scored = evaluation / arm / "results.json"
             expected = {c["case"]: c for c in ed.read_json(scored)["cases"]} if scored.exists() else None
@@ -592,13 +686,16 @@ def run(args):
             per_case = {case: {v: confusion_metrics(cm) for v, cm in by_variant.items()}
                         for case, by_variant in cms.items()}
             shuffle_mean(per_case, len(shuffles))
+            base_cms[arm] = {case: by_variant["base"] for case, by_variant in cms.items()}
             result["arms"][arm] = {"network": network, "checked_against_score": expected is not None,
                                    "per_case": per_case}
             lines += (arm_lines(arm, per_case, len(shuffles)) + changed_lines(arm, per_case)
                       + pair_lines(arm, per_case, valid))
         gates = gate_results(result["arms"][primary]["per_case"], accuracy, len(shuffles))
         result["gates"] = gates
-        lines += gate_lines(gates)
+        shift = shift_section(base_cms, primary)
+        result["shift"] = shift
+        lines += gate_lines(gates) + shift_lines(shift, primary)
     return evaluation, lines, result
 
 

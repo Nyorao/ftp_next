@@ -121,3 +121,32 @@ def test_gates_read_paired_differences():
     assert "train a text module" in "\n".join(tsg.gate_lines(gates))
     per_case["c0"]["a_vol"]["dice"] = 70.0       # one large loss: mean below the margin
     assert not tsg.gate_results(per_case, accuracy, 1)["G-c redundancy (a_vol - a_avail)"]["pass"]
+
+
+def test_shift_oracle_undoes_a_whole_column_shift():
+    target = np.zeros((40, 10, 2), dtype=np.int64)
+    layout = [(1, 30, 36), (11, 27, 30), (2, 20, 27), (12, 17, 20), (3, 10, 17), (13, 7, 10), (4, 0, 7)]
+    for cls, top, bottom in layout:
+        target[top:bottom, :8] = cls
+    target[:, 8:] = 10
+    cranial = target.copy()                       # every level labelled one level too cranial
+    level = (target >= 1) & (target <= 9) | (target >= 11)
+    cranial[level] += 1
+    cm = tsg.confusion(target, cranial)
+    oracle = tsg.shift_oracle(cm)
+    assert oracle["d"] == 1 and oracle["dice_best"] == pytest.approx(100.0) and oracle["gain"] > 50
+    assert oracle["wrong_level_best"] == pytest.approx(0.0)
+    assert (tsg.shift_confusion(cm, 0) == cm).all() and tsg.shift_confusion(cm, 2).sum() == cm.sum()
+    same = tsg.shift_oracle(tsg.confusion(target, target))
+    assert same["d"] == 0 and same["gain"] == 0
+    section = tsg.shift_section({"JOINT-pos-TA": {"c1": cm, "c2": tsg.confusion(target, target)},
+                                 "A": {"c1": cm, "c2": tsg.confusion(target, target)}}, "JOINT-pos-TA")
+    assert section["shifted_cases"] == ["c1"] and section["teacher_split"]["same"] == ["c1"]
+    assert section["pass"] and section["ceiling"] == pytest.approx(oracle["gain"] / 2)
+    small = {"JOINT-pos-TA": {"c1": cm, "c2": cm}}
+    noisy = tsg.shift_section(small, "JOINT-pos-TA", min_gain=1e9)       # nothing counts as a shift case
+    assert noisy["ceiling"] == 0 and noisy["ceiling_all_cases"] > 50 and not noisy["pass"]
+    section = tsg.shift_section({"JOINT-pos-TA": {"c1": cm}, "A": {"c1": tsg.confusion(target, target)}},
+                                "JOINT-pos-TA")
+    assert section["teacher_split"]["a_correct"] == ["c1"]
+    assert "A has d* = 0" in "\n".join(tsg.shift_lines(section, "JOINT-pos-TA"))
