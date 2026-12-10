@@ -16,6 +16,12 @@ on the case it is measured on. Pre-set reading:
     fix it in training (loss / calibration), cheap.
   * gain < 1 point: the boundary errors are local; resolution (384 input or a
     native-resolution boundary head) is the next lever.
+Also reports, at w = 1, how far an uncertain-point refiner (PointRend-style: re-predict only
+the voxels whose top-two V7 probability margin is below m) could go: share of voxels touched,
+share of wrong voxels inside them, and the Dice if those voxels were set to the GT (oracle).
+Pre-set: oracle gain >= 2 points at m = 0.5 while touching <= 5% of voxels -> a native-resolution
+point refiner has room; < 50% of wrong voxels covered at m = 0.5 -> the errors are confident and
+need de-biasing, not uncertain-point refinement.
 Writes <study>/evaluation/<checkpoint>_valid_offset_linear/pctXX/boundary_bias.md (+ .json).
 """
 from __future__ import annotations
@@ -32,6 +38,20 @@ sys.path.insert(0, str(ROOT))
 
 FAMILY = np.array([0] + [1] * 9 + [2] + [3] * 9)
 SCALES = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0)
+MARGINS = (0.1, 0.2, 0.3, 0.5)
+
+
+def uncertainty_coverage(prediction, target, margin, margins=MARGINS):
+    """Per margin m: voxels with top-two margin < m, wrong voxels among them, oracle confusion."""
+    wrong = prediction != target
+    out = {}
+    for m in margins:
+        uncertain = margin < m
+        oracle = np.where(uncertain, target, prediction)
+        out[m] = {"voxels": int(target.size), "touched": int(uncertain.sum()), "wrong": int(wrong.sum()),
+                  "covered": int((wrong & uncertain).sum()),
+                  "confusion": np.bincount(target.ravel() * 20 + oracle.ravel(), minlength=400).reshape(20, 20)}
+    return out
 
 
 def case_scores(confusion):
@@ -49,7 +69,7 @@ def case_scores(confusion):
 
 
 def sweep_arm(run, checkpoint, network, scales, manifest, device, expected=None):
-    """{case: {scale: confusion[20,20]}} for one run."""
+    """({case: {scale: confusion[20,20]}}, network, {case: uncertainty coverage at w = 1}) for one run."""
     import SimpleITK as sitk
     import torch
     from levelkey.cli.score import _network_outputs, verified_spacing
@@ -63,7 +83,7 @@ def sweep_arm(run, checkpoint, network, scales, manifest, device, expected=None)
     seed_everything(cfg)
     dataset, records = prepare_validation(cfg, split="valid")
     indices = {name: index for index, name in enumerate(dataset.names)}
-    linear, out = OffsetLinear(), {}
+    linear, out, coverage = OffsetLinear(), {}, {}
     model.eval()
     with torch.inference_mode():
         for record in records:
@@ -71,10 +91,13 @@ def sweep_arm(run, checkpoint, network, scales, manifest, device, expected=None)
             target = sitk.GetArrayFromImage(image).astype(np.int64)
             verified_spacing(record, manifest, image)
             slices = {w: [] for w in scales}
+            margins = []
             for scores, shape, logits in _network_outputs(model, dataset, indices, record, device, network,
                                                           cfg.eval_batch_size):
                 probabilities = scores.float().softmax(0) if logits else scores
                 maps = linear.interpolate(probabilities, shape)
+                top = maps.topk(2, dim=0).values
+                margins.append((top[0] - top[1]).cpu().numpy().astype(np.float32).T.copy())
                 for w in scales:
                     scaled = maps.clone()
                     scaled[0] *= w
@@ -85,6 +108,9 @@ def sweep_arm(run, checkpoint, network, scales, manifest, device, expected=None)
                 prediction = reconstruct(slices[w], *layout).astype(np.int64)
                 out[record["case"]][w] = np.bincount(target.ravel() * 20 + prediction.ravel(),
                                                      minlength=400).reshape(20, 20)
+                if w == 1.0:
+                    coverage[record["case"]] = uncertainty_coverage(prediction, target,
+                                                                    reconstruct(margins, *layout))
             if expected is not None:
                 confusion = out[record["case"]][1.0]
                 for row in expected[record["case"]]["classes"]:
@@ -96,7 +122,7 @@ def sweep_arm(run, checkpoint, network, scales, manifest, device, expected=None)
                                              f"from score.py offset_linear {want}")
             print(f"{run.name} {record['case']}", flush=True)
     del model
-    return out, network
+    return out, network, coverage
 
 
 def leave_one_out(per_case, scales):
@@ -143,9 +169,31 @@ def report(results, scales, budget):
                 mean[key] = f"{np.mean(values):.{3 if key == 'fg_ratio' else 2}f}" if values else "–"
             lines.append(f"| {w:g} | {mean['dice']} | {mean['tissue_vertebra']} | {mean['tissue_canal']} "
                          f"| {mean['tissue_disc']} | {mean['fg_ratio']} |")
+    lines += ["", "## Uncertainty coverage at w = 1 (upper bound of an uncertain-point refiner)", "",
+              "touched = voxels with top-two V7 probability margin < m; covered = wrong voxels among them; "
+              "oracle = Dice if every touched voxel took its GT label (means over cases).", "",
+              "| arm | m | touched % | covered % of wrong | oracle Dice | oracle Δ |", "|---|---:|---:|---:|---:|---:|"]
+    for arm, data in results.items():
+        base = np.mean([data["per_case"][c][1.0]["dice"] for c in sorted(data["per_case"])])
+        for m, rows in data.get("coverage_summary", {}).items():
+            lines.append(f"| {arm} | {m:g} | {rows['touched_pct']:.2f} | {rows['covered_pct']:.1f} | "
+                         f"{rows['oracle_dice']:.2f} | {rows['oracle_dice'] - base:+.2f} |")
     lines += ["", "Reading (pre-set): LOO gain >= 1 point with CI > 0 -> calibration offset, fix in training; "
-              "< 1 point -> local boundary errors, resolution is the next lever."]
+              "< 1 point -> local boundary errors, resolution is the next lever. Oracle gain >= 2 points at "
+              "m = 0.5 with <= 5% of voxels touched -> a native-resolution point refiner has room; < 50% of "
+              "wrong voxels covered at m = 0.5 -> the errors are confident, de-bias first."]
     return lines
+
+
+def summarize_coverage(coverage):
+    """Means over cases per margin, plus per-case oracle Dice."""
+    summary = {}
+    for m in MARGINS:
+        rows = [coverage[c][m] for c in sorted(coverage)]
+        summary[m] = {"touched_pct": float(np.mean([100 * r["touched"] / r["voxels"] for r in rows])),
+                      "covered_pct": float(np.mean([100 * r["covered"] / max(r["wrong"], 1) for r in rows])),
+                      "oracle_dice": float(np.mean([case_scores(r["confusion"])["dice"] for r in rows]))}
+    return summary
 
 
 def main(argv=None):
@@ -172,10 +220,12 @@ def main(argv=None):
         expected = ({c["case"]: c for c in json.loads(scored.read_text())["cases"]} if scored.exists() else None)
         if expected is None:
             print(f"WARNING {scored} missing: w=1 not cross-checked against score.py", flush=True)
-        confusions, network = sweep_arm(run, args.checkpoint, args.network, scales, manifest, device, expected)
+        confusions, network, coverage = sweep_arm(run, args.checkpoint, args.network, scales, manifest, device,
+                                                  expected)
         results[arm] = {"network": network, "checked_against_score": expected is not None,
                         "per_case": {case: {w: case_scores(cm) for w, cm in by_scale.items()}
-                                     for case, by_scale in confusions.items()}}
+                                     for case, by_scale in confusions.items()},
+                        "coverage_summary": summarize_coverage(coverage)}
     lines = report(results, scales, args.budget)
     evaluation.mkdir(parents=True, exist_ok=True)
     text = "\n".join(lines) + "\n"

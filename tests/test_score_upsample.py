@@ -68,6 +68,9 @@ def test_score_offset_linear_equals_evaluate_upsampling_v7(tmp_path, monkeypatch
         import boundary_bias
         boundary_bias.main(["--study", str(tmp_path / "study"), "--budget", "10", "--arms", "MT", "JOINT-pos-TA",
                             "--device", "cpu", "--geometry-manifest", str(manifest)])
+        import boundary_sources
+        boundary_sources.main(["--study", str(tmp_path / "study"), "--budget", "10",
+                               "--geometry-manifest", str(manifest)])
     evaluation = tmp_path / "study" / "evaluation"
     nearest = json.loads((evaluation / "last_valid/pct10/JOINT-pos-TA/results.json").read_text())
     linear = json.loads((evaluation / "last_valid_offset_linear/pct10/JOINT-pos-TA/results.json").read_text())
@@ -87,6 +90,16 @@ def test_score_offset_linear_equals_evaluate_upsampling_v7(tmp_path, monkeypatch
     ratios = [ta["per_case"]["SPIDER_003"][str(w)]["fg_ratio"] for w in sweep["scales"]]
     assert ratios == sorted(ratios, reverse=True)  # a larger background scale never grows foreground
     assert len(ta["loo"]["chosen"]) == 1
+    coverage = ta["coverage_summary"]
+    assert set(coverage) == {str(m) for m in boundary_bias.MARGINS}
+    assert all(row["oracle_dice"] >= ta["per_case"]["SPIDER_003"]["1.0"]["dice"] - 1e-9 for row in coverage.values())
+    sources = json.loads((evaluation / "last_valid_offset_linear/pct10/boundary_sources.json").read_text())
+    assert {"ceiling", "MT", "JOINT-pos-TA"} <= set(sources["per_case"])
+    case = sources["per_case"]["JOINT-pos-TA"]["SPIDER_003"]
+    assert case["dice"] == pytest.approx(100 * linear["per_case"][0]["dice"])
+    assert sum(case["categories"]) == pytest.approx(100 - case["dice"])
+    steps = [r["step"] for r in sources["creep"]["JOINT-pos-TA"] if r["network"] == "teacher1"]
+    assert steps and steps == sorted(steps)
 
 
 def test_leave_one_out_never_uses_the_scored_case():
@@ -99,3 +112,17 @@ def test_leave_one_out_never_uses_the_scored_case():
     assert cases == ["c0", "c1", "c2"]
     assert chosen[0] == 2.0 and loo[0] == 10.0      # c0 is scored with the w chosen on c1, c2
     assert chosen[1] == 0.5 and loo[1] == 70.0     # others c0, c2: means 84.5 / 65 / 50 -> w=0.5
+
+
+def test_uncertainty_coverage_oracle_only_touches_low_margin_voxels():
+    import boundary_bias
+    target = np.zeros((4, 4, 2), dtype=np.int64)
+    target[1:3, 1:3] = 1
+    prediction = target.copy()
+    prediction[0, 0, 0] = 1          # confident error
+    prediction[3, 3, 1] = 1          # uncertain error
+    margin = np.ones(target.shape, dtype=np.float32)
+    margin[3, 3, 1] = 0.05
+    out = boundary_bias.uncertainty_coverage(prediction, target, margin, margins=(0.1,))[0.1]
+    assert (out["touched"], out["wrong"], out["covered"]) == (1, 2, 1)
+    assert out["confusion"][0, 1] == 1 and out["confusion"].sum() == target.size
