@@ -150,6 +150,31 @@ def test_moved_voxels_and_new_components():
     assert er.new_components(base, prediction, target, axis=0)[0] == 2
 
 
+def test_removed_components_are_arm_pieces_gone_whole():
+    target = np.zeros((1, 12, 12), dtype=np.int64)
+    target[0, 2:5, 2:5] = 2
+    target[0, 7:10, 2:5] = 3
+    base = target.copy()
+    prediction = base.copy()
+    prediction[0, 2:5, 2:5] = 0          # the class-2 piece is deleted whole (9 correct voxels)
+    prediction[0, 7, 2:5] = 0            # the class-3 piece only shrinks
+    assert list(er.new_components(prediction, base, target, axis=0)) == [1, 9, 9]
+
+
+def test_ceiling_maps_match_score_ceiling_labels():
+    from torch.nn import functional as F
+    from levelkey.evaluation.upsample import OffsetLinear
+    rng = np.random.default_rng(3)
+    label = np.zeros((90, 70), dtype=np.int64)
+    for _ in range(10):
+        r, c = rng.integers(0, 80), rng.integers(0, 60)
+        label[r:r + rng.integers(3, 12), c:c + rng.integers(3, 12)] = rng.integers(1, 20)
+    maps, labels = er.ceiling_maps(label, 32)
+    small = F.interpolate(torch.as_tensor(label)[None, None].float(), size=32, mode="nearest")[0, 0]
+    assert np.array_equal(labels, OffsetLinear().labels(small.numpy().astype(np.int64), label.shape))
+    assert np.allclose(maps.sum(0), 1.0)
+
+
 def test_training_sample_shapes_and_band():
     rng = np.random.default_rng(0)
     tissue = square(200, 60, 140)

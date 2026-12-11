@@ -3,10 +3,10 @@
 Train (GPU, minutes; only the arm's own labelled training files, read from its split.json):
     python tools/edge_refiner.py train --study "$STUDY" --budget 10 --arm JOINT-pos-TA \
         --geometry-manifest "$GEO" --device cuda:0 --name edge [--neighbours]
-Evaluate on valid (writes a score.py-format arm "<arm>+<name>" next to score.py's output; with
---level-rules nearest component also "<arm>+<name>-cc"):
+Evaluate on valid (writes a score.py-format arm "<arm>+<name>-cc" next to score.py's output; with
+--level-rules nearest component also "<arm>+<name>"):
     python tools/edge_refiner.py evaluate --study "$STUDY" --budget 10 --arm JOINT-pos-TA \
-        --refiners edge edge_nb --geometry-manifest "$GEO" --device cuda:0 [--level-rules nearest component]
+        --refiners edge --geometry-manifest "$GEO" --device cuda:0 [--level-rules nearest component] [--ceiling]
 
 Why. boundary_sources (2026-12-10, for_next pct10) put most of JOINT-pos-TA's own boundary loss on
 the background side of discs (bg->disc +2.63 of 5.76 points, +0.18 mm in 18/21 cases) and on
@@ -21,7 +21,9 @@ log tissue maps. Its last layer starts at zero: an untrained refiner returns the
 exactly. Only pixels within --band-mm of the arm's own tissue edges may change. A pixel whose
 tissue changes to vertebra or disc takes the level label of a pixel of that tissue in the arm's
 prediction of the same slice, so numbering stays the arm's; a tissue the arm did not predict in
-that slice is never created. Level rules (--level-rules):
+that slice is never created. Level rules (--level-rules; default component, chosen 2026-12-11 on
+for_next pct10 valid: Dice +0.08 [+0.04, +0.12] over nearest, ASSD and HD95 lower, 532 -> 16
+disconnected pieces):
   nearest    the nearest arm pixel of that tissue (Euclidean, in-plane mm).
   component  only an arm pixel of that tissue in the same connected component of the refined
              tissue map (8-connected, per slice), nearest within it; a changed pixel whose
@@ -44,7 +46,13 @@ Evaluate asserts that the unrefined labels reproduce score.py --upsample offset_
 boundary_sources.py and grading_gates.py then accept --arms <arm> <arm>+<name>) and
 edge_refiner_<arm>.md with the paired change, how the changed voxels moved (right / right
 tissue wrong level / wrong tissue, before and after) and the connected components the
-refinement created per slice and class that touch no arm component of that class. Pre-set reading: refined - arm main Dice >= +0.5
+refinement created per slice and class that touch no arm component of that class (and the arm
+components it removed whole). --ceiling also runs every refiner on the 224 ceiling (reference
+labels -> torch nearest to the network grid -> offset_linear back, as score.py's ceiling rows):
+how far the refiner undoes the 224 round trip when the input has no network error. Pre-set
+(2026-12-11): ceiling + refiner >= 96.86 (half of the 384 ceiling gain 94.91 -> 98.81) -> the
+224 grid no longer limits the refined pipeline and 384 retraining is deprioritised; below ->
+384 stays the next resolution lever. Pre-set reading: refined - arm main Dice >= +0.5
 with case-bootstrap CI > 0, and bg->disc own boundary down in boundary_sources -> keep the
 refiner as the detail module; CI spanning 0 -> the synthetic perturbations do not transfer to
 the arm's real errors; then 384 retraining is the remaining resolution lever.
@@ -474,6 +482,21 @@ def refine_slice(model, payload, labels, maps, images, sampling, device, rule="n
     return relabel(labels, refined, band, sampling, rule)
 
 
+def ceiling_maps(png_label, image_size):
+    """Reference PNG labels (transposed layout) -> torch nearest to the network grid -> float64 class maps
+    [20, *shape] on the PNG grid (offset_linear) and their argmax, = OffsetLinear.labels (score.py ceiling)."""
+    from levelkey.evaluation.upsample import offset_linear_matrix
+    label = torch.as_tensor(png_label)
+    small = F.interpolate(label[None, None].float(), size=image_size, mode="nearest")[0, 0].numpy().astype(np.int64)
+    shape = tuple(png_label.shape)
+    rows = offset_linear_matrix(shape[0], small.shape[0])
+    cols = offset_linear_matrix(shape[1], small.shape[1])
+    maps = np.zeros((20, *shape))
+    for c in np.unique(small):
+        maps[c] = rows @ (small == c).astype(np.float64) @ cols.T
+    return maps, maps.argmax(0).astype(np.uint8)   # ties -> lower class, as OffsetLinear.labels
+
+
 MOVES = ("right->wrong level", "right->wrong tissue", "wrong->right", "wrong->wrong level", "wrong->wrong tissue")
 
 
@@ -522,6 +545,7 @@ def evaluate(args):
     from levelkey.data.volume import save_volume
     from levelkey.evaluation.scoring import (OffsetLinear, aggregate, bootstrap, case_rows, policy,
                                              tissue_and_confusion)
+    from levelkey.data.dataset import _read_transposed
     from levelkey.evaluation.volumes import prepare_validation
     from levelkey.training.engine import load_model
     from levelkey.utils import file_hash, resolve_device, seed_everything, write_json
@@ -554,6 +578,13 @@ def evaluate(args):
     changed = {key: np.zeros(3, dtype=np.int64) for key in outputs}   # changed, became right, became wrong
     moves = {key: np.zeros(len(MOVES), dtype=np.int64) for key in outputs}
     fragments = {key: np.zeros(3, dtype=np.int64) for key in outputs}
+    removed = {key: np.zeros(3, dtype=np.int64) for key in outputs}
+    ceiling_base, ceiling_cases = [], {key: [] for key in outputs}
+    ceiling_scored = evaluation.parent / f"ceiling_{cfg.image_size if isinstance(cfg.image_size, int) else cfg.image_size[0]}" / "results.json"
+    ceiling_expected = ({c["case"]: c for c in json.loads(ceiling_scored.read_text())["cases"]}
+                        if args.ceiling and ceiling_scored.exists() else None)
+    if args.ceiling and ceiling_expected is None:
+        print(f"WARNING {ceiling_scored} missing: ceiling labels not cross-checked against score.py", flush=True)
     arm_model.eval()
     with torch.inference_mode():
         for number, record in enumerate(records, 1):
@@ -567,6 +598,7 @@ def evaluate(args):
             sampling = in_plane(spacing, axis)
             count = target.shape[axis]
             base_slices, refined = [], {key: [] for key in outputs}
+            ceiling_slices, ceiling_refined = [], {key: [] for key in outputs}
             for k, (scores, shape, logits) in enumerate(_network_outputs(arm_model, dataset, indices, record, device,
                                                                          network, cfg.eval_batch_size)):
                 probabilities = scores.float().softmax(0) if logits else scores
@@ -584,6 +616,26 @@ def evaluate(args):
                     for key, (source, rule) in outputs.items():
                         if source == name:
                             refined[key].append(relabel(labels, refined_tissue, band, sampling, rule))
+                if args.ceiling:
+                    png = _read_transposed(dataset.root / "label" / record["slice_names"][k], torch.long).numpy()
+                    if tuple(png.shape) != tuple(shape):
+                        raise ValueError(f"{record['slice_names'][k]}: label {png.shape} != image {shape}")
+                    c_maps, c_labels = ceiling_maps(png, cfg.image_size)
+                    c_maps = torch.from_numpy(c_maps).float().transpose(1, 2)
+                    c_labels = c_labels.T
+                    if flip:
+                        c_maps, c_labels = c_maps.flip(1), c_labels[::-1]
+                    c_labels = np.ascontiguousarray(c_labels)
+                    ceiling_slices.append(c_labels)
+                    c_tissue = tissue_maps(c_maps.to(device))
+                    for name, (model, payload) in refiners.items():
+                        stack = [image.take(k, axis)]
+                        if payload["neighbours"]:
+                            stack += [image.take(max(0, k - 1), axis), image.take(min(count - 1, k + 1), axis)]
+                        refined_tissue, band = refine_tissue(model, payload, c_labels, c_tissue, stack, sampling, device)
+                        for key, (source, rule) in outputs.items():
+                            if source == name:
+                                ceiling_refined[key].append(relabel(c_labels, refined_tissue, band, sampling, rule))
             base = np.stack(base_slices, axis=axis).astype(np.int64)
             if base.shape != target.shape:
                 raise ValueError(f"{record['case']}: prediction {base.shape} != reference {target.shape}")
@@ -600,6 +652,23 @@ def evaluate(args):
             base_cases.append({"case": record["case"], "slices": record["slice_count"],
                                "spacing_zyx_mm": list(spacing), "classes": case_rows(base, target, spacing),
                                "tissue_dice": tissue_b, "confusion": confusion_b})
+            if args.ceiling:
+                upper = np.stack(ceiling_slices, axis=axis).astype(np.int64)
+                if ceiling_expected is not None:
+                    confusion = np.bincount(target.ravel() * 20 + upper.ravel(), minlength=400).reshape(20, 20)
+                    for row in ceiling_expected[record["case"]]["classes"]:
+                        c = row["class_id"]
+                        got = (int(confusion[c].sum()), int(confusion[:, c].sum()), int(confusion[c, c]))
+                        want = (row["gt_voxels"], row["pred_voxels"], row["intersection_voxels"])
+                        if got != want:
+                            raise AssertionError(f"{record['case']} class {c}: ceiling counts {got} differ from "
+                                                 f"score.py ceiling {want}")
+                ceiling_base.append({"case": record["case"], "confusion": tissue_and_confusion(upper, target)[1]})
+                for name in outputs:
+                    refined_upper = np.stack(ceiling_refined[name], axis=axis).astype(np.int64)
+                    ceiling_cases[name].append({"case": record["case"],
+                                                "tissue_dice": tissue_and_confusion(refined_upper, target)[0],
+                                                "confusion": tissue_and_confusion(refined_upper, target)[1]})
             for name in outputs:
                 prediction = np.stack(refined[name], axis=axis).astype(np.int64)
                 moved = prediction != base
@@ -607,6 +676,7 @@ def evaluate(args):
                                   int((moved & (base == target)).sum())]
                 moves[name] += moved_voxels(base, prediction, target)
                 fragments[name] += new_components(base, prediction, target, axis)
+                removed[name] += new_components(prediction, base, target, axis)   # arm pieces gone whole
                 tissue_r, confusion_r = tissue_and_confusion(prediction, target)
                 cases[name].append({"case": record["case"], "slices": record["slice_count"],
                                     "spacing_zyx_mm": list(spacing), "classes": case_rows(prediction, target, spacing),
@@ -623,7 +693,10 @@ def evaluate(args):
     summary = {"arm": args.arm, "checkpoint": args.checkpoint, "base": aggregate(base_cases)["overall"],
                "base_case_dice": {c["case"]: case_dice(c["confusion"]) for c in base_cases},
                "base_per_group": aggregate(base_cases)["per_group"],
-               "checked_against_score": expected is not None, "refiners": {}}
+               "checked_against_score": expected is not None, "refiners": {},
+               "ceiling": None if not args.ceiling else {
+                   "checked_against_score": ceiling_expected is not None, "folder": ceiling_scored.parent.name,
+                   "case_dice": {c["case"]: case_dice(c["confusion"]) for c in ceiling_base}}}
     total = int(sum(c["confusion"].sum() for c in base_cases))
     for name, (source, rule) in outputs.items():
         model, payload = refiners[source]
@@ -653,11 +726,23 @@ def evaluate(args):
             "moves": dict(zip(MOVES, (int(v) for v in moves[name]))),
             "new_components": {"count": int(fragments[name][0]), "voxels": int(fragments[name][1]),
                                "voxels_equal_reference": int(fragments[name][2])},
+            "removed_components": {"count": int(removed[name][0]), "voxels": int(removed[name][1]),
+                                   "voxels_equal_reference": int(removed[name][2])},
             "case_dice": {c["case"]: d for c, d in zip(cases[name], dice)},
             "delta": float(diff.mean()), "ci": [low, high], "better": int((diff > 0).sum()),
             "worse": int((diff < 0).sum()), "changed_voxels": int(changed[name][0]),
             "changed_percent": 100 * changed[name][0] / max(total, 1),
             "became_right": int(changed[name][1]), "became_wrong": int(changed[name][2])}
+        if args.ceiling:
+            upper = np.array([summary["ceiling"]["case_dice"][c["case"]] for c in ceiling_cases[name]])
+            refined_upper = np.array([case_dice(c["confusion"]) for c in ceiling_cases[name]])
+            gain = refined_upper - upper
+            low, high = bootstrap(gain) if len(gain) > 1 else (float(gain[0]), float(gain[0]))
+            disc = [c["tissue_dice"]["disc"] for c in ceiling_cases[name] if c["tissue_dice"]["disc"] is not None]
+            summary["refiners"][name]["ceiling"] = {
+                "dice": float(refined_upper.mean()), "delta": float(gain.mean()), "ci": [low, high],
+                "better": int((gain > 0).sum()), "worse": int((gain < 0).sum()),
+                "disc_tissue_dice_case_mean": float(100 * np.mean(disc)) if disc else None}
     lines = report(summary)
     text = "\n".join(lines) + "\n"
     (evaluation / f"edge_refiner_{args.arm}.md").write_text(text)
@@ -707,7 +792,32 @@ def report(summary):
                      + " | ".join(str(row["moves"][m]) for m in MOVES)
                      + f" | {fresh['count']} | {fresh['voxels']} | {fresh['voxels_equal_reference']} |")
     lines += ["", "New components = connected pieces (per slice, per class, 8-connected) of the refined labels "
-              "that touch no piece of the same class in the arm's labels.", ""]
+              "that touch no piece of the same class in the arm's labels. Removed components = pieces of the "
+              "arm's labels that no longer touch any refined piece of their class (deleted whole).", "",
+              "| arm | removed components | their voxels | of which = GT |", "|---|---:|---:|---:|"]
+    for name, row in summary["refiners"].items():
+        gone = row["removed_components"]
+        lines.append(f"| {summary['arm']}+{name} | {gone['count']} | {gone['voxels']} | {gone['voxels_equal_reference']} |")
+    if summary.get("ceiling"):
+        upper = summary["ceiling"]["case_dice"]
+        lines += ["", "## Refiner on the network-grid ceiling", "",
+                  "Input = reference labels -> torch nearest to the network grid -> offset_linear back (score.py's "
+                  "ceiling rows" + (", counts checked" if summary["ceiling"]["checked_against_score"] else
+                                    ", WARNING: not checked against score.py") + "); same refiner, same band and "
+                  "level rule. Δ = refined ceiling - ceiling per case, 95% case bootstrap.", "",
+                  "| input | Dice | Δ [95% CI] | better/worse cases | disc tissue Dice (case mean) |",
+                  "|---|---:|---|---|---:|",
+                  f"| {summary['ceiling']['folder']} | {np.mean(list(upper.values())):.2f} | – | – | – |"]
+        for name, row in summary["refiners"].items():
+            c = row.get("ceiling")
+            if c:
+                lines.append(f"| {summary['ceiling']['folder']}+{name} | {c['dice']:.2f} | {c['delta']:+.2f} [{c['ci'][0]:+.2f}, "
+                             f"{c['ci'][1]:+.2f}] | {c['better']}/{c['worse']} | "
+                             f"{number(c['disc_tissue_dice_case_mean'])} |")
+        lines += ["", "Pre-set (2026-12-11): refined ceiling >= 96.86 (half of the 384 ceiling gain, 94.91 -> 98.81) "
+                  "-> the 224 grid no longer limits the refined pipeline, deprioritise 384 retraining; below -> "
+                  "384 stays the next resolution lever. Best case for the refiner: its input has no network error."]
+    lines.append("")
     lines += ["", "Per case main Dice (arm / refined):", "",
               "| case | " + summary["arm"] + " | " + " | ".join(summary["refiners"]) + " |",
               "|---|---:|" + "---:|" * len(summary["refiners"])]
@@ -758,8 +868,11 @@ def main(argv=None):
     t.add_argument("--log-every", type=int, default=100)
     e = sub.choices["evaluate"]
     e.add_argument("--refiners", nargs="+", default=["edge"])
-    e.add_argument("--level-rules", nargs="+", choices=tuple(LEVEL_RULES), default=["nearest"],
-                   help="nearest -> <arm>+<name>; component -> <arm>+<name>-cc (both from one refiner pass)")
+    e.add_argument("--level-rules", nargs="+", choices=tuple(LEVEL_RULES), default=["component"],
+                   help="component (default since 2026-12-11) -> <arm>+<name>-cc; nearest -> <arm>+<name> "
+                        "(both from one refiner pass)")
+    e.add_argument("--ceiling", action="store_true",
+                   help="also refine the 224 ceiling (GT through the network grid); report only, no arm folder")
     e.add_argument("--checkpoint", choices=("last", "best"), default="last")
     e.add_argument("--network", choices=("teacher1", "student1"))
     args = parser.parse_args(argv)
