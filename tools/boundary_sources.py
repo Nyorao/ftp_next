@@ -14,7 +14,8 @@ Wrong voxels are classified exactly as there (numbering, structure, boundary, fa
 that the boundary band is in millimetres (--band-mm, in-plane distance to a GT label edge).
 
 S1 creep        Predicted / GT voxels per tissue on the valid cases at every training-time
-                validation step (nearest upsampling, teacher1 and student1), plus voxels moved
+                validation step (the log's own upsampling: nearest before 2026-12-11, offset_linear
+                after; teacher1 and student1), plus voxels moved
                 from GT background into foreground vs from foreground into background. Steps
                 before the pseudo-label warm-up show the supervised loss alone.
 S2 interfaces   Own boundary points by (GT tissue -> predicted tissue): into background,
@@ -491,7 +492,8 @@ def report(out, upsample):
         lines.append(f"| {s} | {fmt(dice)} | " + " | ".join(fmt(v) for v in categories)
                      + f" | {fmt(own, sign=True)} |")
     lines.append("")
-    lines += ["## S1 creep over training (training-time validation, nearest upsampling)", "",
+    lines += ["## S1 creep over training (training-time validation; nearest upsampling for runs trained before "
+              "2026-12-11, offset_linear after)", "",
               "ratio = predicted / GT voxels of the tissue on all valid cases; bg->fg and fg->bg = voxels "
               "moved, as a fraction of GT foreground. 'supervised only' = before the pseudo-label warm-up.", ""]
     for arm in arms:

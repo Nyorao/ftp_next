@@ -3,9 +3,10 @@
 Train (GPU, minutes; only the arm's own labelled training files, read from its split.json):
     python tools/edge_refiner.py train --study "$STUDY" --budget 10 --arm JOINT-pos-TA \
         --geometry-manifest "$GEO" --device cuda:0 --name edge [--neighbours]
-Evaluate on valid (writes a score.py-format arm "<arm>+<name>" next to score.py's output):
+Evaluate on valid (writes a score.py-format arm "<arm>+<name>" next to score.py's output; with
+--level-rules nearest component also "<arm>+<name>-cc"):
     python tools/edge_refiner.py evaluate --study "$STUDY" --budget 10 --arm JOINT-pos-TA \
-        --refiners edge edge_nb --geometry-manifest "$GEO" --device cuda:0
+        --refiners edge edge_nb --geometry-manifest "$GEO" --device cuda:0 [--level-rules nearest component]
 
 Why. boundary_sources (2026-12-10, for_next pct10) put most of JOINT-pos-TA's own boundary loss on
 the background side of discs (bg->disc +2.63 of 5.76 points, +0.18 mm in 18/21 cases) and on
@@ -18,9 +19,15 @@ maps (background, vertebra, canal, disc; per tissue the maximum over its level c
 tissue argmax equals the tissue of the arm's 20-class argmax) and outputs a correction to the
 log tissue maps. Its last layer starts at zero: an untrained refiner returns the arm's labels
 exactly. Only pixels within --band-mm of the arm's own tissue edges may change. A pixel whose
-tissue changes to vertebra or disc takes the level label of the nearest pixel of that tissue in
-the arm's prediction of the same slice, so numbering stays the arm's; a tissue the arm did not
-predict in that slice is never created.
+tissue changes to vertebra or disc takes the level label of a pixel of that tissue in the arm's
+prediction of the same slice, so numbering stays the arm's; a tissue the arm did not predict in
+that slice is never created. Level rules (--level-rules):
+  nearest    the nearest arm pixel of that tissue (Euclidean, in-plane mm).
+  component  only an arm pixel of that tissue in the same connected component of the refined
+             tissue map (8-connected, per slice), nearest within it; a changed pixel whose
+             component holds no arm pixel of that tissue keeps the arm's label. Arm "<arm>+<name>-cc".
+             Added 2026-12-11 after nearest raised HD95 (3.93 -> 4.19) and wrong-level (0.54 -> 0.66%):
+             a pixel next to a disc can be nearest to the vertebra across the disc space.
 
 Training never sees a network output (as CascadePSP, Cheng et al., CVPR 2020: perturbed ground
 truth, no model outputs): the arm trained on its labelled slices, so its outputs there are
@@ -35,7 +42,9 @@ Evaluate asserts that the unrefined labels reproduce score.py --upsample offset_
 (when that results.json exists), writes <study>/evaluation/<ckpt>_valid_offset_linear/pctXX/
 <arm>+<name>/{results.json,predictions/} in score.py's format (error_decomposition.py,
 boundary_sources.py and grading_gates.py then accept --arms <arm> <arm>+<name>) and
-edge_refiner_<arm>.md with the paired change. Pre-set reading: refined - arm main Dice >= +0.5
+edge_refiner_<arm>.md with the paired change, how the changed voxels moved (right / right
+tissue wrong level / wrong tissue, before and after) and the connected components the
+refinement created per slice and class that touch no arm component of that class. Pre-set reading: refined - arm main Dice >= +0.5
 with case-bootstrap CI > 0, and bg->disc own boundary down in boundary_sources -> keep the
 refiner as the detail module; CI spanning 0 -> the synthetic perturbations do not transfer to
 the arm's real errors; then 384 retraining is the remaining resolution lever.
@@ -408,25 +417,46 @@ def load_refiner(path, device):
     return model.to(device).eval(), payload
 
 
-def relabel(labels, refined_tissue, band, sampling):
-    """Arm labels with the refined tissue inside the band; levels from the arm's nearest same tissue."""
+LEVEL_RULES = {"nearest": "", "component": "-cc"}   # rule -> suffix of the evaluated arm name
+EIGHT = np.ones((3, 3), dtype=bool)
+
+
+def relabel(labels, refined_tissue, band, sampling, rule="nearest"):
+    """Arm labels with the refined tissue inside the band; levels from the arm's same tissue (``rule``)."""
+    if rule not in LEVEL_RULES:
+        raise ValueError(f"level rule must be one of {tuple(LEVEL_RULES)}")
     base_tissue = FAMILY[labels]
     out = labels.copy()
     change = band & (refined_tissue != base_tissue)
     out[change & (refined_tissue == 0)] = 0
     out[change & (refined_tissue == 2)] = 10
+    final = np.where(change, refined_tissue, base_tissue)
     for tissue in (1, 3):
         wanted = change & (refined_tissue == tissue)
         source = base_tissue == tissue
         if not wanted.any() or not source.any():
             continue   # never create a tissue the arm did not predict in this slice
-        _, (rows, cols) = ndi.distance_transform_edt(~source, sampling=sampling, return_indices=True)
-        out[wanted] = labels[rows[wanted], cols[wanted]]
+        if rule == "nearest":
+            _, (rows, cols) = ndi.distance_transform_edt(~source, sampling=sampling, return_indices=True)
+            out[wanted] = labels[rows[wanted], cols[wanted]]
+            continue
+        components, _ = ndi.label(final == tissue, structure=EIGHT)
+        for index, box in enumerate(ndi.find_objects(components), 1):
+            if box is None:
+                continue
+            inside = components[box] == index
+            want = wanted[box] & inside
+            known = source[box] & inside
+            if not want.any() or not known.any():
+                continue   # no arm pixel of this tissue connected: the pixel keeps the arm's label
+            _, (rows, cols) = ndi.distance_transform_edt(~known, sampling=sampling, return_indices=True)
+            region = out[box]
+            region[want] = labels[box][rows[want], cols[want]]
     return out
 
 
-def refine_slice(model, payload, labels, maps, images, sampling, device):
-    """labels [H, W] (arm argmax), maps [4, H, W] tissue maps on device, images: native slices."""
+def refine_tissue(model, payload, labels, maps, images, sampling, device):
+    """Refined tissue [H, W] and the arm's edge band [H, W] (labels: arm argmax; maps: [4, H, W] on device)."""
     settings = payload["settings"]
     size = grid_size(labels.shape, sampling, settings["grid_mm"])
     stack = torch.from_numpy(np.stack([normalise(i) for i in images])).to(device)
@@ -435,8 +465,49 @@ def refine_slice(model, payload, labels, maps, images, sampling, device):
     delta = model(resample(stack, size)[None], coarse[None])[0]
     logits = torch.log(maps.clamp_min(1e-4)) + resample(delta, labels.shape)
     refined = logits.argmax(0).cpu().numpy()
-    band = edge_band(FAMILY[labels], sampling, settings["band_mm"])
-    return relabel(labels, refined, band, sampling)
+    return refined, edge_band(FAMILY[labels], sampling, settings["band_mm"])
+
+
+def refine_slice(model, payload, labels, maps, images, sampling, device, rule="nearest"):
+    """labels [H, W] (arm argmax), maps [4, H, W] tissue maps on device, images: native slices."""
+    refined, band = refine_tissue(model, payload, labels, maps, images, sampling, device)
+    return relabel(labels, refined, band, sampling, rule)
+
+
+MOVES = ("right->wrong level", "right->wrong tissue", "wrong->right", "wrong->wrong level", "wrong->wrong tissue")
+
+
+def moved_voxels(base, prediction, target):
+    """Changed voxels by (before, after): right / right tissue but wrong level / wrong tissue."""
+    moved = prediction != base
+    before = base[moved] == target[moved]
+    after_right = prediction[moved] == target[moved]
+    after_tissue = FAMILY[prediction[moved]] == FAMILY[target[moved]]
+    level = after_tissue & ~after_right
+    wrong_tissue = ~after_tissue
+    return np.array([int((before & level).sum()), int((before & wrong_tissue).sum()), int(after_right.sum()),
+                     int((~before & level).sum()), int((~before & wrong_tissue).sum())], dtype=np.int64)
+
+
+def new_components(base, prediction, target, axis):
+    """Per slice and foreground class: components of the prediction that touch no arm component of
+    that class -> [count, voxels, voxels equal to the reference]."""
+    out = np.zeros(3, dtype=np.int64)
+    for k in range(base.shape[axis]):
+        b, p, t = base.take(k, axis), prediction.take(k, axis), target.take(k, axis)
+        moved = p != b
+        if not moved.any():
+            continue
+        for c in np.unique(p[moved]):
+            if c == 0:
+                continue
+            components, count = ndi.label(p == c, structure=EIGHT)
+            kept = np.unique(components[(b == c) & (components > 0)])
+            fresh = np.setdiff1d(np.arange(1, count + 1), kept)
+            if fresh.size:
+                mask = np.isin(components, fresh)
+                out += [fresh.size, int(mask.sum()), int((mask & (t == c)).sum())]
+    return out
 
 
 def case_dice(confusion):
@@ -457,12 +528,14 @@ def evaluate(args):
     device = resolve_device(args.device)
     study = args.study.resolve()
     run = study / f"pct{args.budget}" / args.arm
-    refiners = {}
+    refiners, outputs = {}, {}
     for name in args.refiners:
         model, payload = load_refiner(run.parent / "refiners" / name / "refiner.pt", device)
         if Path(payload["run"]).name != args.arm:
             raise ValueError(f"refiner {name} was trained on {payload['run']}, not {args.arm}")
         refiners[name] = (model, payload)
+        for rule in dict.fromkeys(args.level_rules):
+            outputs[name + LEVEL_RULES[rule]] = (name, rule)
     checkpoint = run / f"{args.checkpoint}.pt"
     arm_model, cfg, state = load_model(checkpoint, device)
     network = args.network or cfg.primary_network
@@ -477,8 +550,10 @@ def evaluate(args):
     if expected is None:
         print(f"WARNING {scored} missing: unrefined labels not cross-checked against score.py", flush=True)
     linear = OffsetLinear()
-    base_cases, cases = [], {name: [] for name in refiners}
-    changed = {name: np.zeros(3, dtype=np.int64) for name in refiners}   # changed, became right, became wrong
+    base_cases, cases = [], {key: [] for key in outputs}
+    changed = {key: np.zeros(3, dtype=np.int64) for key in outputs}   # changed, became right, became wrong
+    moves = {key: np.zeros(len(MOVES), dtype=np.int64) for key in outputs}
+    fragments = {key: np.zeros(3, dtype=np.int64) for key in outputs}
     arm_model.eval()
     with torch.inference_mode():
         for number, record in enumerate(records, 1):
@@ -491,7 +566,7 @@ def evaluate(args):
             axis, flip = record["slice_axis"], record["undo_vertical_flip"]
             sampling = in_plane(spacing, axis)
             count = target.shape[axis]
-            base_slices, refined = [], {name: [] for name in refiners}
+            base_slices, refined = [], {key: [] for key in outputs}
             for k, (scores, shape, logits) in enumerate(_network_outputs(arm_model, dataset, indices, record, device,
                                                                          network, cfg.eval_batch_size)):
                 probabilities = scores.float().softmax(0) if logits else scores
@@ -505,7 +580,10 @@ def evaluate(args):
                     stack = [image.take(k, axis)]
                     if payload["neighbours"]:
                         stack += [image.take(max(0, k - 1), axis), image.take(min(count - 1, k + 1), axis)]
-                    refined[name].append(refine_slice(model, payload, labels, tissue, stack, sampling, device))
+                    refined_tissue, band = refine_tissue(model, payload, labels, tissue, stack, sampling, device)
+                    for key, (source, rule) in outputs.items():
+                        if source == name:
+                            refined[key].append(relabel(labels, refined_tissue, band, sampling, rule))
             base = np.stack(base_slices, axis=axis).astype(np.int64)
             if base.shape != target.shape:
                 raise ValueError(f"{record['case']}: prediction {base.shape} != reference {target.shape}")
@@ -522,11 +600,13 @@ def evaluate(args):
             base_cases.append({"case": record["case"], "slices": record["slice_count"],
                                "spacing_zyx_mm": list(spacing), "classes": case_rows(base, target, spacing),
                                "tissue_dice": tissue_b, "confusion": confusion_b})
-            for name in refiners:
+            for name in outputs:
                 prediction = np.stack(refined[name], axis=axis).astype(np.int64)
                 moved = prediction != base
                 changed[name] += [int(moved.sum()), int((moved & (prediction == target)).sum()),
                                   int((moved & (base == target)).sum())]
+                moves[name] += moved_voxels(base, prediction, target)
+                fragments[name] += new_components(base, prediction, target, axis)
                 tissue_r, confusion_r = tissue_and_confusion(prediction, target)
                 cases[name].append({"case": record["case"], "slices": record["slice_count"],
                                     "spacing_zyx_mm": list(spacing), "classes": case_rows(prediction, target, spacing),
@@ -542,9 +622,11 @@ def evaluate(args):
     steps_per_epoch = json.loads((run / "split.json").read_text())["steps_per_epoch"]
     summary = {"arm": args.arm, "checkpoint": args.checkpoint, "base": aggregate(base_cases)["overall"],
                "base_case_dice": {c["case"]: case_dice(c["confusion"]) for c in base_cases},
+               "base_per_group": aggregate(base_cases)["per_group"],
                "checked_against_score": expected is not None, "refiners": {}}
     total = int(sum(c["confusion"].sum() for c in base_cases))
-    for name, (model, payload) in refiners.items():
+    for name, (source, rule) in outputs.items():
+        model, payload = refiners[source]
         result = {"run": str(run), "checkpoint": str(checkpoint), "checkpoint_sha256": file_hash(checkpoint),
                   "checkpoint_kind": args.checkpoint, "step": state["step"],
                   "epoch": state["step"] / steps_per_epoch, "max_steps": cfg.max_steps, "network": network,
@@ -552,10 +634,12 @@ def evaluate(args):
                   "slice_context": cfg.slice_context, "reference_condition": cfg.reference_condition,
                   "counts_match_training_validation": False, "upsample": "offset_linear",
                   "policy": {**policy("offset_linear"),
-                             "edge_refiner": "tools/edge_refiner.py on the arm's offset_linear maps"},
+                             "edge_refiner": f"tools/edge_refiner.py on the arm's offset_linear maps, "
+                                             f"level rule {rule}"},
                   "refiner": {key: payload[key] for key in ("neighbours", "settings", "steps", "batch", "lr", "seed",
                                                              "labelled_cases", "labelled_slices_used")},
-                  "refiner_sha256": file_hash(run.parent / "refiners" / name / "refiner.pt"),
+                  "refiner_sha256": file_hash(run.parent / "refiners" / source / "refiner.pt"),
+                  "refiner_name": source, "level_rule": rule,
                   **aggregate(cases[name]),
                   "cases": [{**c, "confusion": c["confusion"].tolist()} for c in cases[name]]}
         write_json(evaluation / f"{args.arm}+{name}" / "results.json", result)
@@ -564,7 +648,11 @@ def evaluate(args):
         diff = dice - base_dice
         low, high = bootstrap(diff) if len(diff) > 1 else (float(diff[0]), float(diff[0]))
         summary["refiners"][name] = {
-            "neighbours": payload["neighbours"], "overall": result["overall"],
+            "neighbours": payload["neighbours"], "level_rule": rule, "overall": result["overall"],
+            "per_group": result["per_group"],
+            "moves": dict(zip(MOVES, (int(v) for v in moves[name]))),
+            "new_components": {"count": int(fragments[name][0]), "voxels": int(fragments[name][1]),
+                               "voxels_equal_reference": int(fragments[name][2])},
             "case_dice": {c["case"]: d for c, d in zip(cases[name], dice)},
             "delta": float(diff.mean()), "ci": [low, high], "better": int((diff > 0).sum()),
             "worse": int((diff < 0).sum()), "changed_voxels": int(changed[name][0]),
@@ -585,19 +673,41 @@ def report(summary):
              "from the arm. Δ = refined - arm per case, 95% case bootstrap. "
              + ("Unrefined labels equal score.py offset_linear (checked)." if summary["checked_against_score"]
                 else "WARNING: unrefined labels not checked against score.py."), "",
-             "| arm | i±1 | Dice | Δ [95% CI] | better/worse cases | vertebra | canal | disc | HD95 | wrongLv% "
+             "| arm | i±1 | levels | Dice | Δ [95% CI] | better/worse cases | vertebra | canal | disc | HD95 | wrongLv% "
              "| changed voxels % | became right | became wrong |",
-             "|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-             f"| {summary['arm']} | – | {100 * base['dice']:.2f} | – | – | {tissue(base, 'vertebra')} | "
+             "|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+             f"| {summary['arm']} | – | – | {100 * base['dice']:.2f} | – | – | {tissue(base, 'vertebra')} | "
              f"{tissue(base, 'canal')} | {tissue(base, 'disc')} | {number(base.get('hd95_mm'))} | "
              f"{number(base.get('pooled_conditional_wrong_level_percent'))} | – | – | – |"]
     for name, row in summary["refiners"].items():
         o = row["overall"]
-        lines.append(f"| {summary['arm']}+{name} | {'yes' if row['neighbours'] else 'no'} | {100 * o['dice']:.2f} | "
+        lines.append(f"| {summary['arm']}+{name} | {'yes' if row['neighbours'] else 'no'} | {row['level_rule']} | "
+                     f"{100 * o['dice']:.2f} | "
                      f"{row['delta']:+.2f} [{row['ci'][0]:+.2f}, {row['ci'][1]:+.2f}] | {row['better']}/{row['worse']} | "
                      f"{tissue(o, 'vertebra')} | {tissue(o, 'canal')} | {tissue(o, 'disc')} | {number(o.get('hd95_mm'))} | "
                      f"{number(o.get('pooled_conditional_wrong_level_percent'))} | {row['changed_percent']:.3f} | "
                      f"{row['became_right']} | {row['became_wrong']} |")
+    groups = ("vertebrae", "canal", "discs")
+
+    def hd95(rows, group):
+        value = next((r.get("hd95_mm") for r in rows if r["structure"] == group), None)
+        return number(value)
+    lines += ["", "HD95 (mm) by structure group (detected pairs):", "",
+              "| arm | " + " | ".join(groups) + " |", "|---|" + "---:|" * len(groups),
+              f"| {summary['arm']} | " + " | ".join(hd95(summary["base_per_group"], g) for g in groups) + " |"]
+    for name, row in summary["refiners"].items():
+        lines.append(f"| {summary['arm']}+{name} | " + " | ".join(hd95(row["per_group"], g) for g in groups) + " |")
+    lines += ["", "Changed voxels by (before -> after) against the reference. 'wrong level' = right tissue, "
+              "wrong level label; only the level rule decides those.", "",
+              "| arm | level rule | " + " | ".join(MOVES) + " | new components | their voxels | of which = GT |",
+              "|---|---|" + "---:|" * (len(MOVES) + 3)]
+    for name, row in summary["refiners"].items():
+        fresh = row["new_components"]
+        lines.append(f"| {summary['arm']}+{name} | {row['level_rule']} | "
+                     + " | ".join(str(row["moves"][m]) for m in MOVES)
+                     + f" | {fresh['count']} | {fresh['voxels']} | {fresh['voxels_equal_reference']} |")
+    lines += ["", "New components = connected pieces (per slice, per class, 8-connected) of the refined labels "
+              "that touch no piece of the same class in the arm's labels.", ""]
     lines += ["", "Per case main Dice (arm / refined):", "",
               "| case | " + summary["arm"] + " | " + " | ".join(summary["refiners"]) + " |",
               "|---|---:|" + "---:|" * len(summary["refiners"])]
@@ -607,7 +717,10 @@ def report(summary):
     lines += ["", "Reading (pre-set): Δ >= +0.5 with CI > 0 and bg->disc own boundary down "
               "(boundary_sources.py --arms <arm> <arm>+<name>) -> keep the refiner; CI spanning 0 -> the "
               "synthetic perturbations do not transfer; 384 retraining is the remaining resolution lever. "
-              "i±1 counts only if its Δ beats the same refiner without neighbours (paired)."]
+              "i±1 counts only if its Δ beats the same refiner without neighbours (paired). "
+              "Level rule (set 2026-12-11 before any -cc result): component (-cc) replaces nearest if its Dice is "
+              "within 0.1 of nearest and its HD95 and wrongLv% are not above the unrefined arm; otherwise keep "
+              "nearest and report its HD95 / wrongLv cost."]
     return lines
 
 
@@ -645,6 +758,8 @@ def main(argv=None):
     t.add_argument("--log-every", type=int, default=100)
     e = sub.choices["evaluate"]
     e.add_argument("--refiners", nargs="+", default=["edge"])
+    e.add_argument("--level-rules", nargs="+", choices=tuple(LEVEL_RULES), default=["nearest"],
+                   help="nearest -> <arm>+<name>; component -> <arm>+<name>-cc (both from one refiner pass)")
     e.add_argument("--checkpoint", choices=("last", "best"), default="last")
     e.add_argument("--network", choices=("teacher1", "student1"))
     args = parser.parse_args(argv)

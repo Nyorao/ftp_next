@@ -100,6 +100,56 @@ def test_relabel_takes_levels_from_the_nearest_same_tissue_and_never_creates_a_t
     assert er.relabel(no_disc, refined, np.ones_like(band), (1.0, 1.0))[12, 10] == 0
 
 
+def test_component_rule_keeps_new_vertebra_with_the_vertebra_it_touches():
+    # Arm: L4 rows 5-9, a dilated L4/L5 disc rows 10-15, L5 from row 16 (its top edge is too low).
+    labels = np.zeros((30, 40), dtype=np.uint8)
+    labels[5:10, 5:30] = 2
+    labels[10:16, 5:30] = 12
+    labels[16:24, 5:30] = 1
+    refined = er.FAMILY[labels].copy()
+    refined[11:16, 5:30] = 1        # the refiner gives rows 11-15 back to vertebra (row 10 stays disc)
+    band = np.ones_like(labels, dtype=bool)
+    nearest = er.relabel(labels, refined, band, (1.0, 1.0), "nearest")
+    component = er.relabel(labels, refined, band, (1.0, 1.0), "component")
+    assert (nearest[11:13, 5:30] == 2).all()        # nearest: across the disc space, wrong level
+    assert (component[11:16, 5:30] == 1).all()      # component: the vertebra it is connected to
+    assert np.array_equal(nearest[labels != 12], labels[labels != 12])
+
+
+def test_component_rule_leaves_unconnected_new_tissue_to_the_arm():
+    labels = np.zeros((30, 40), dtype=np.uint8)
+    labels[5:12, 5:20] = 2
+    refined = er.FAMILY[labels].copy()
+    refined[20:23, 30:33] = 1       # isolated vertebra blob in background
+    band = np.ones_like(labels, dtype=bool)
+    assert (er.relabel(labels, refined, band, (1.0, 1.0), "nearest")[20:23, 30:33] == 2).all()
+    assert (er.relabel(labels, refined, band, (1.0, 1.0), "component")[20:23, 30:33] == 0).all()
+    with pytest.raises(ValueError):
+        er.relabel(labels, refined, band, (1.0, 1.0), "geodesic")
+
+
+def test_moved_voxels_and_new_components():
+    target = np.zeros((2, 10, 10), dtype=np.int64)
+    target[:, 2:5, 2:5] = 2
+    target[:, 6:9, 2:5] = 3
+    base = target.copy()
+    base[0, 2, 2] = 0                       # wrong before
+    prediction = base.copy()
+    prediction[0, 2, 2] = 2                 # wrong -> right
+    prediction[0, 6, 2] = 2                 # right -> wrong level (vertebra 3 labelled 2)
+    prediction[1, 0, 8] = 12                # right -> wrong tissue, a new disc piece
+    prediction[1, 9, 9] = 3                 # right -> wrong tissue, a new piece of class 3 (touches none)
+    moves = dict(zip(er.MOVES, er.moved_voxels(base, prediction, target)))
+    assert moves == {"right->wrong level": 1, "right->wrong tissue": 2, "wrong->right": 1,
+                     "wrong->wrong level": 0, "wrong->wrong tissue": 0}
+    count, voxels, right = er.new_components(base, prediction, target, axis=0)
+    # slice 0: (6,2) labelled 2 sits across row 5 from the class-2 block -> a new wrong-level piece;
+    # slice 1: two new pieces. None equals the reference.
+    assert (count, voxels, right) == (3, 3, 0)
+    prediction[0, 5, 2] = 2                 # now 8-connected to the class-2 block through row 5
+    assert er.new_components(base, prediction, target, axis=0)[0] == 2
+
+
 def test_training_sample_shapes_and_band():
     rng = np.random.default_rng(0)
     tissue = square(200, 60, 140)
