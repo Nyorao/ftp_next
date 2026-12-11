@@ -732,6 +732,7 @@ def probe_run(label, checkpoint, args, device):
     from levelkey.evaluation.volumes import prepare_validation
     from levelkey.training.engine import load_model
     from levelkey.utils import file_hash, seed_everything
+    from levelkey.evaluation.upsample import recorded_upsample
     model, cfg, payload = load_model(checkpoint, device)
     model.eval()
     seed_everything(cfg)
@@ -749,7 +750,11 @@ def probe_run(label, checkpoint, args, device):
     if not args.no_verify:
         if not training_json.exists():
             raise FileNotFoundError(f"{training_json} missing; rerun with --no-verify to skip the baseline check")
-        recorded = {c["case"]: c["classes"] for c in json.loads(training_json.read_text())[network]["cases"]}
+        log = json.loads(training_json.read_text())
+        if recorded_upsample(log, network) != "nearest":
+            raise ValueError(f"{training_json.name} was validated with {recorded_upsample(log, network)}; this tool's "
+                             "baseline uses nearest (pre-2026-12-11 protocol): rerun with --no-verify")
+        recorded = {c["case"]: c["classes"] for c in log[network]["cases"]}
     with torch.inference_mode():
         for record in records:
             case, names = record["case"], record["slice_names"]

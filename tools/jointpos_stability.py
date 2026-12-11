@@ -733,6 +733,7 @@ def probe_checkpoint(label, checkpoint, args, device):
     import torch
     from levelkey.training.engine import load_model
     from levelkey.utils import file_hash, seed_everything
+    from levelkey.evaluation.upsample import recorded_upsample
     model, cfg, payload = load_model(checkpoint, device)
     model.eval()
     seed_everything(cfg)
@@ -759,7 +760,11 @@ def probe_checkpoint(label, checkpoint, args, device):
     if not args.no_verify and "valid" in groups:
         if not record_path.exists():
             raise FileNotFoundError(f"{record_path} missing; rerun with --no-verify to skip the baseline check")
-        recorded = {c["case"]: c["classes"] for c in read_json(record_path)[network]["cases"]}
+        log = read_json(record_path)
+        if recorded_upsample(log, network) != "nearest":
+            raise ValueError(f"{record_path.name} was validated with {recorded_upsample(log, network)}; this tool's "
+                             "baseline uses nearest (pre-2026-12-11 protocol): rerun with --no-verify")
+        recorded = {c["case"]: c["classes"] for c in log[network]["cases"]}
     stats = {g: {v: GroupStats() for v in variants} for g in groups}
     meter = ResidualMeter(backbone) if reference else None
     residuals = {}

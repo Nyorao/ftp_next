@@ -16,6 +16,7 @@ import PIL
 import SimpleITK as sitk
 import torch
 
+from levelkey.evaluation.upsample import DEFAULT_UPSAMPLE, UPSAMPLE_METHODS
 from levelkey.inference.predictor import load_single_network, predict_volume, prediction_image, read_volume
 from levelkey.utils import file_hash, seed_everything
 
@@ -32,6 +33,8 @@ def main(argv=None):
     parser.add_argument("--device", default="auto")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--reference-teacher", type=Path, help="Relocated frozen A checkpoint for reference-conditioned models")
+    parser.add_argument("--upsample", choices=UPSAMPLE_METHODS, default=DEFAULT_UPSAMPLE,
+                        help="network grid -> native grid (default offset_linear; nearest = before 2026-12-11)")
     args = parser.parse_args(argv)
     receipt_path = args.output.with_suffix(".json")
     if args.output.suffix != ".mha":
@@ -66,7 +69,7 @@ def main(argv=None):
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cuda.matmul.allow_tf32 = False
     labels = predict_volume(model, array, plan, cfg.image_size, device, args.batch_size,
-                            str(args.reference_teacher) if args.reference_teacher else None)
+                            str(args.reference_teacher) if args.reference_teacher else None, args.upsample)
     result = prediction_image(labels, receipt["output_geometry"])
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -92,7 +95,7 @@ def main(argv=None):
                     "geometry_manifest_sha256": file_hash(args.geometry_manifest) if args.geometry_manifest else None,
                     "preprocessing": "PIL/Matplotlib gray8 per slice; bilinear resize; mean/std normalization",
                     "image_size": cfg.image_size, "device": str(device),
-                    "batch_size": args.batch_size, "postprocessing": "none",
+                    "batch_size": args.batch_size, "postprocessing": "none", "upsample": args.upsample,
                     "numeric_settings": {"deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
                                          "cudnn_allow_tf32": torch.backends.cudnn.allow_tf32,
                                          "cuda_matmul_allow_tf32": torch.backends.cuda.matmul.allow_tf32},

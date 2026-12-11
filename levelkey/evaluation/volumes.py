@@ -11,13 +11,13 @@ import numpy as np
 from PIL import Image
 import SimpleITK as sitk
 import torch
-from torch.nn import functional as F
 
 from levelkey.data.volume import (
     aggregate_cases, geometry, group_complete_slices, layout_from_reference,
     reconstruct, same_geometry, volume_metrics,
 )
 from levelkey.data.dataset import SpiderSliceDataset
+from levelkey.evaluation.upsample import DEFAULT_UPSAMPLE, OffsetLinear, check_method, slice_labels
 from levelkey.inference.context_cache import iter_cached_logits
 
 
@@ -115,7 +115,7 @@ def anatomical_diagnostics(prediction, target):
             "numbered_gt_pixels": int(numbered.sum()), "same_tissue_wrong_level_pixels": int(wrong_level.sum())}
 
 
-def _context_case_slices(model, dataset, indices, record, device, network, batch_size):
+def _context_case_slices(model, dataset, indices, record, device, network, batch_size, upsample, linear):
     backbones = {"teacher1": model.teachers[0], "student1": model.students[0]}
     if network not in backbones:
         raise ValueError(f"Unknown network: {network}")
@@ -135,25 +135,29 @@ def _context_case_slices(model, dataset, indices, record, device, network, batch
     for start, logits in iterator:
         if not torch.isfinite(logits).all():
             raise ValueError("Nonfinite context logits")
-        predictions = logits.argmax(1).float()[:, None]
-        for offset, prediction in enumerate(predictions):
+        for offset, scores in enumerate(logits):
             # Shape comes only from the input image, never from a reference mask.
             with Image.open(dataset.root / "image" / names[start + offset]) as image:
                 shape = image.size
-            restored = F.interpolate(prediction[None], size=shape, mode="nearest")[0, 0]
-            slices.append(restored.cpu().numpy().astype(np.uint8).T.copy())
+            slices.append(slice_labels(scores, shape, upsample, True, linear).T.copy())
     return slices
 
 
 @torch.inference_mode()
-def evaluate_volumes(model, dataset, records, device, networks=("teacher1",), batch_size=8):
+def evaluate_volumes(model, dataset, records, device, networks=("teacher1",), batch_size=8,
+                     upsample=DEFAULT_UPSAMPLE):
     """Score named networks from the same in-memory checkpoint, independently.
 
-    Each probability map is reduced to labels, resized with nearest-neighbour
-    interpolation to the original transposed PNG shape, then transposed back
-    before native 3D reconstruction. Only one case and one input minibatch are
-    held at a time; no full-dataset probability maps are retained.
+    Each slice's class probabilities go from the network grid to the original
+    transposed PNG shape with ``upsample`` (levelkey/evaluation/upsample.py:
+    ``offset_linear`` = linear on probabilities, then argmax; ``nearest`` = the
+    argmax resized with nearest neighbour, the protocol of runs trained before
+    2026-12-11), then are transposed back before native 3D reconstruction. The
+    method is recorded as ``upsample`` per network. Only one case and one input
+    minibatch are held at a time; no full-dataset probability maps are retained.
     """
+    check_method(upsample)
+    linear = OffsetLinear()
     if batch_size < 1 or isinstance(networks, str):
         raise ValueError("batch_size must be positive and networks must be a sequence of names")
     networks = tuple(networks)
@@ -178,7 +182,8 @@ def evaluate_volumes(model, dataset, records, device, networks=("teacher1",), ba
             context = dataset.slice_context != "none"
             if context:
                 slices = {network: _context_case_slices(model, dataset, indices, record, device,
-                                                        network, batch_size) for network in networks}
+                                                        network, batch_size, upsample, linear)
+                          for network in networks}
             for start in ([] if context else range(0, len(case_names), batch_size)):
                 samples = [dataset[indices[name]] for name in case_names[start:start + batch_size]]
                 images = torch.stack([sample["image"] for sample in samples]).to(device)
@@ -189,12 +194,10 @@ def evaluate_volumes(model, dataset, records, device, networks=("teacher1",), ba
                             or not 0 < probabilities.shape[1] <= 20
                             or not torch.isfinite(probabilities).all()):
                         raise ValueError(f"Invalid class probabilities from {network}")
-                    predictions = probabilities.argmax(1).float()[:, None]
-                    for prediction, sample in zip(predictions, samples):
-                        restored = F.interpolate(prediction[None], size=sample["label"].shape,
-                                                 mode="nearest")[0, 0]
-                        slices[network].append(restored.cpu().numpy().astype(np.uint8).T.copy())
-                    del probabilities, predictions
+                    for scores, sample in zip(probabilities, samples):
+                        slices[network].append(slice_labels(scores, sample["label"].shape, upsample,
+                                                            False, linear).T.copy())
+                    del probabilities
                 del images, samples, cached
             reference = sitk.ReadImage(record["reference"])
             target = sitk.GetArrayFromImage(reference)
@@ -211,5 +214,6 @@ def evaluate_volumes(model, dataset, records, device, networks=("teacher1",), ba
             del target, reference
     finally:
         model.train(was_training)
-    return {network: dict(aggregate_cases(rows), cases=rows, metric_policy=dict(METRIC_POLICY))
+    return {network: dict(aggregate_cases(rows), cases=rows, metric_policy=dict(METRIC_POLICY),
+                          upsample=upsample)
             for network, rows in cases.items()}

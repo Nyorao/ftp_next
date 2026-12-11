@@ -110,7 +110,7 @@ def test_study_reader_matches_score_outputs(spider_data, tmp_path):
         (evaluation / arm / "results.json").write_text(json.dumps(
             {**out, "cases": [{**cases[0], "confusion": confusion.tolist()}]}, default=float))
         sitk.WriteImage(sitk.GetImageFromArray(prediction), str(evaluation / arm / "predictions" / f"{case}.mha"))
-    ed.main(["--study", str(study), "--budget", "10", "--geometry-manifest", str(manifest)])
+    ed.main(["--study", str(study), "--budget", "10", "--upsample", "nearest", "--geometry-manifest", str(manifest)])
     report = (evaluation / "error_decomposition.md").read_text()
     data = json.loads((evaluation / "error_decomposition.json").read_text())
     assert set(data["sources"]) == {"ceiling", "MT", "JOINT-pos-TA"}

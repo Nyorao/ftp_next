@@ -363,7 +363,7 @@ def main(argv=None):
     parser.add_argument("--budget", type=int, choices=(10, 20), required=True)
     parser.add_argument("--arms", nargs="+", help="arms under evaluation/<ckpt>_valid/pctXX (default: all scored)")
     parser.add_argument("--checkpoint", choices=("last", "best"), default="last")
-    parser.add_argument("--upsample", choices=("nearest", "offset_linear"), default="nearest",
+    parser.add_argument("--upsample", choices=("nearest", "offset_linear"), default="offset_linear",
                         help="which score.py evaluation to read (same flag as score.py)")
     parser.add_argument("--band", type=int, choices=EDGES, default=3, help="boundary band in native pixels")
     parser.add_argument("--cache", help="frozen-A cache dir (default: an arm's reference_cache, else pctXX/cache)")

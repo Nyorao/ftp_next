@@ -1,4 +1,5 @@
-"""score.py --upsample offset_linear: same logits as the nearest scoring, V7 of tools/evaluate_upsampling.py."""
+"""Network grid -> native grid: offset_linear (V7 of tools/evaluate_upsampling.py) is the protocol of
+training validation, scripts/score.py and the predictor; nearest stays available for old runs."""
 from dataclasses import replace
 import json
 import sys
@@ -60,8 +61,8 @@ def test_score_offset_linear_equals_evaluate_upsampling_v7(tmp_path, monkeypatch
             "verified_geometry": {"size_xyz": list(image.GetSize()), "spacing_xyz_mm": list(image.GetSpacing()),
                                   "origin_xyz": list(image.GetOrigin()), "direction": list(image.GetDirection())}}]}))
         common = ["--output-dir", str(tmp_path / "study"), "--device", "cpu", "--geometry-manifest", str(manifest)]
-        score.main(common)
-        score.main(common + ["--upsample", "offset_linear"])
+        score.main(common + ["--upsample", "nearest"])
+        score.main(common)                                   # default: offset_linear
         v7 = eu.evaluate_run(budget / "JOINT-pos-TA/last.pt", None, None, torch.device("cpu"), False)
         ed.main(["--study", str(tmp_path / "study"), "--budget", "10", "--upsample", "offset_linear",
                  "--geometry-manifest", str(manifest)])
@@ -97,7 +98,18 @@ def test_score_offset_linear_equals_evaluate_upsampling_v7(tmp_path, monkeypatch
     nearest = json.loads((evaluation / "last_valid/pct10/JOINT-pos-TA/results.json").read_text())
     linear = json.loads((evaluation / "last_valid_offset_linear/pct10/JOINT-pos-TA/results.json").read_text())
     assert nearest["upsample"] == "nearest" and linear["upsample"] == "offset_linear"
-    assert linear["counts_match_training_validation"] is True
+    # Training validation now runs offset_linear; both scorings were checked against that log.
+    for result in (nearest, linear):
+        assert result["counts_match_training_validation"] is True
+        assert result["training_validation_upsample"] == "offset_linear"
+    log = json.loads((budget / "JOINT-pos-TA" / f"valid_step_{linear['step']}.json").read_text())["teacher1"]
+    assert log["upsample"] == "offset_linear"
+    counts = ("class_id", "gt_voxels", "pred_voxels", "intersection_voxels")
+    for case, logged in zip(linear["cases"], log["cases"], strict=True):
+        assert case["case"] == logged["case"]
+        assert [[row[k] for k in counts] for row in case["classes"]] == \
+               [[row[k] for k in counts] for row in logged["classes"]]
+    assert log["overall"]["dice"] == pytest.approx(linear["overall"]["dice"])
     assert 100 * nearest["overall"]["dice"] == pytest.approx(v7["variants"]["V1_floor_nearest"]["dice"])
     assert 100 * linear["overall"]["dice"] == pytest.approx(v7["variants"]["V7_offset_logit"]["dice"])
     for arm in ("MT", "JOINT-pos-TA"):
@@ -135,6 +147,85 @@ def test_score_offset_linear_equals_evaluate_upsampling_v7(tmp_path, monkeypatch
     assert [json.loads(line)["step"] for line in log] == [1, 2]
     overall = (evaluation / "last_valid_offset_linear/overall.csv").read_text()
     assert "JOINT-pos-TA+nb" in overall and "JOINT-pos-TA+zero" in overall
+
+    # Runs trained before 2026-12-11: no "upsample" key in the log, nearest counts. Both scorings
+    # still check against it; a log that claims nearest but holds other counts is refused.
+    import shutil
+    mt = {method: json.loads((evaluation / f"{folder}/pct10/MT/results.json").read_text())
+          for method, folder in (("nearest", "last_valid"), ("offset_linear", "last_valid_offset_linear"))}
+    network, log_path = mt["nearest"]["network"], budget / "MT" / f"valid_step_{mt['nearest']['step']}.json"
+    legacy = json.loads(log_path.read_text())
+    for block in legacy.values():
+        del block["upsample"]
+
+    def write_legacy(method):
+        for logged, case in zip(legacy[network]["cases"], mt[method]["cases"], strict=True):
+            logged["classes"] = [{k: row[k] for k in counts} for row in case["classes"]]
+        log_path.write_text(json.dumps(legacy))
+        for folder in ("last_valid", "last_valid_offset_linear"):
+            shutil.rmtree(evaluation / f"{folder}/pct10/MT", ignore_errors=True)
+
+    write_legacy("nearest")
+    with mock.patch("levelkey.data.case_context.verify_dataset_geometry", side_effect=ts.fake_geometry):
+        score.main(common + ["--runs", "pct10/MT"])
+        score.main(common + ["--runs", "pct10/MT", "--upsample", "nearest"])
+        for folder in ("last_valid", "last_valid_offset_linear"):
+            rescored = json.loads((evaluation / f"{folder}/pct10/MT/results.json").read_text())
+            assert rescored["counts_match_training_validation"] is True
+            assert rescored["training_validation_upsample"] == "nearest"
+        assert [c["classes"] for c in mt["nearest"]["cases"]] != [c["classes"] for c in mt["offset_linear"]["cases"]]
+        write_legacy("offset_linear")
+        with pytest.raises(ValueError, match="not the training prediction"):
+            score.main(common + ["--runs", "pct10/MT"])
+
+
+def test_slice_labels_methods():
+    from torch.nn import functional as F
+    from levelkey.evaluation.upsample import slice_labels
+    torch.manual_seed(0)
+    logits = torch.randn(20, 32, 24)
+    shape = (77, 61)
+    linear = OffsetLinear()
+    nearest = slice_labels(logits, shape, "nearest", True, linear)
+    expected = F.interpolate(logits.argmax(0).float()[None, None], size=shape, mode="nearest")[0, 0]
+    assert nearest.dtype == np.uint8 and np.array_equal(nearest, expected.numpy().astype(np.uint8))
+    # Logits are softmaxed first; probabilities are used as given. Same labels either way.
+    from_logits = slice_labels(logits, shape, "offset_linear", True, linear)
+    from_probabilities = slice_labels(logits.softmax(0), shape, "offset_linear", False, linear)
+    assert np.array_equal(from_logits, from_probabilities)
+    assert np.array_equal(from_logits, linear(logits.softmax(0), shape).numpy().astype(np.uint8))
+    with pytest.raises(ValueError):
+        slice_labels(logits, shape, "bilinear", True, linear)
+
+
+def test_predictor_uses_offset_linear_by_default():
+    from levelkey.data.geometry import canonicalize, restore_native, sagittal_plan
+    from levelkey.inference.predictor import predict_volume, prepare_slice
+
+    class Toy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            torch.manual_seed(1)
+            self.conv = torch.nn.Conv2d(1, 20, 5, padding=2)
+
+        def forward(self, images):
+            return self.conv(images).softmax(1)
+
+    model = Toy().eval()
+    rng = np.random.default_rng(0)
+    array = rng.normal(size=(3, 50, 41)).astype(np.float32)          # zyx
+    plan = sagittal_plan({"size_xyz": [41, 50, 3], "spacing_xyz_mm": [0.7, 0.7, 4.0],
+                          "direction": [0, 0, 1, 1, 0, 0, 0, 1, 0], "origin_xyz": [0, 0, 0]})
+    canonical = canonicalize(array, plan)
+    linear, expected = OffsetLinear(), []
+    with torch.inference_mode():
+        for value in canonical:
+            probabilities = model(prepare_slice(value, 32)[None])[0]
+            expected.append(linear(probabilities, canonical.shape[1:]).numpy().astype(np.uint8))
+    expected = restore_native(np.stack(expected), plan)
+    assert np.array_equal(predict_volume(model, array, plan, 32, "cpu", batch_size=2), expected)
+    nearest = predict_volume(model, array, plan, 32, "cpu", batch_size=2, upsample="nearest")
+    assert nearest.shape == expected.shape and not np.array_equal(nearest, expected)
 
 
 def test_leave_one_out_never_uses_the_scored_case():

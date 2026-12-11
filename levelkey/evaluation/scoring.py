@@ -35,84 +35,30 @@ POLICY = {
                  f"for overall; catastrophic case = conditional wrong-level > {CATASTROPHIC_PERCENT}%",
     "spacing": "verified_geometry of data/spider_image_geometry_manifest.json (corrects SPIDER_126)",
     "paired": "arm_b - arm_a per case; 95% percentile bootstrap over cases (10000 draws, seed 0)",
-    "resize": "network 224 grid -> PNG grid with torch 'nearest' (training protocol); see ceiling rows",
+    "resize": "network 224 grid -> PNG grid with torch 'nearest' (protocol of runs trained before "
+              "2026-12-11); see ceiling rows",
 }
 UPSAMPLE = {
     "nearest": POLICY["resize"],
     "offset_linear": "softmax on the network grid, separable linear interpolation to the PNG grid with one "
                      "constant offset (the mean shift of the training labels' floor-nearest sampling), "
-                     "argmax; inference only, same checkpoint (tools/evaluate_upsampling.py V7); "
+                     "argmax, as nnU-Net v2 resamples probabilities (order 1) before the argmax "
+                     "(levelkey/evaluation/upsample.py; tools/evaluate_upsampling.py V7). LevelKey protocol "
+                     "since 2026-12-11 for training validation, scoring and inference; "
                      "ceiling rows push the GT through the same path",
 }
 
 
-def policy(upsample="nearest"):
+def policy(upsample="offset_linear"):
     return {**POLICY, "resize": UPSAMPLE[upsample]}
 
 
 # ------------------------------------------------------------- upsampling ---
-
-def floor_index(n_in, n_out):
-    """torch.nn.functional.interpolate(mode='nearest') source indices (float32, as torch)."""
-    scale = np.float32(n_in) / np.float32(n_out)
-    return np.minimum(np.floor(np.arange(n_out, dtype=np.float32) * scale).astype(np.int64), n_in - 1)
-
-
-def offset_linear_matrix(n_native, n_small):
-    """(n_native, n_small) linear interpolation with one constant offset (tools/resolution_ceiling.py V7).
-
-    Small pixel j was sampled at floor(j * s), s = n_native / n_small, i.e. on average at
-    j * s - delta with delta = mean(j * s - floor(j * s)). Native pixel i therefore reads small
-    coordinate (i + delta) / s, clipped to [0, n_small - 1]."""
-    scale = n_native / n_small
-    j = np.arange(n_small)
-    delta = float(np.mean(j * scale - floor_index(n_native, n_small)))
-    c = np.clip((np.arange(n_native) + delta) / scale, 0.0, n_small - 1.0)
-    j0 = np.minimum(np.floor(c).astype(np.int64), n_small - 1)
-    j1 = np.minimum(j0 + 1, n_small - 1)
-    t = c - j0
-    w = np.zeros((n_native, n_small))
-    np.add.at(w, (np.arange(n_native), j0), 1.0 - t)
-    np.add.at(w, (np.arange(n_native), j1), t)
-    return w
-
-
-class OffsetLinear:
-    """Probabilities [C, h, w] on the network grid (transposed layout) -> labels at ``shape``."""
-    def __init__(self):
-        self.cache = {}
-
-    def matrix(self, n_native, n_small, device):
-        key = (n_native, n_small, str(device))
-        if key not in self.cache:
-            import torch
-            self.cache[key] = torch.as_tensor(offset_linear_matrix(n_native, n_small),
-                                              dtype=torch.float32, device=device)
-        return self.cache[key]
-
-    def interpolate(self, probabilities, shape):
-        """Class maps [C, *shape] before the argmax."""
-        import torch
-        rows = self.matrix(shape[0], probabilities.shape[-2], probabilities.device)
-        cols = self.matrix(shape[1], probabilities.shape[-1], probabilities.device)
-        return torch.einsum("ij,cjk,lk->cil", rows, probabilities.float(), cols)
-
-    def __call__(self, probabilities, shape):
-        return self.interpolate(probabilities, shape).argmax(0)
-
-    def labels(self, small, shape):
-        """Ceiling path: one-hot labels on the network grid, float64 argmax (ties -> lower class),
-        exactly as tools/resolution_ceiling.py V7."""
-        rows = offset_linear_matrix(shape[0], small.shape[0])
-        cols = offset_linear_matrix(shape[1], small.shape[1])
-        best = np.full(shape, -1.0)
-        out = np.zeros(shape, dtype=np.uint8)
-        for c in np.unique(small):
-            up = rows @ (small == c).astype(np.float64) @ cols.T
-            better = up > best
-            best[better] = up[better]
-            out[better] = c
-        return out
+# Defined in levelkey/evaluation/upsample.py (snapshotted with training runs); re-exported here
+# for the tools that import them from scoring.
+from levelkey.evaluation.upsample import (  # noqa: E402,F401
+    DEFAULT_UPSAMPLE, OffsetLinear, floor_index, offset_linear_matrix,
+)
 
 
 # ------------------------------------------------------------------ metrics ---

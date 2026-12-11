@@ -4,18 +4,21 @@
     python scripts/score.py --output-dir outputs/jointpos_mt_long_200e_seed42 --checkpoint best  # valid-selected
 
 Every ``<output-dir>/**/<arm>/result.json`` with status ``completed`` is one run
-(``--runs pct10/MT pct20/MT`` restricts). Each case's 2D argmax slices are
-resized to the PNG grid with torch ``nearest`` and stacked into the native label
-volume exactly as ``levelkey.evaluation.volumes.evaluate_volumes`` does during training;
-voxel counts must equal the training ``valid_step_<step>.json`` of the same
-step, so Dice/IoU are identical to the training log. Metric definitions live in
-``levelkey/evaluation/scoring.py`` (POLICY); neither file is in a run's source
-snapshot, so they can change while a training run is in progress.
+(``--runs pct10/MT pct20/MT`` restricts). Each slice's network-grid scores go to the
+PNG grid with ``--upsample`` (levelkey/evaluation/upsample.py) and are stacked into the
+native label volume exactly as ``levelkey.evaluation.volumes.evaluate_volumes`` does:
 
-``--upsample offset_linear`` scores the same logits after linear interpolation with a constant
-offset instead (tools/evaluate_upsampling.py V7; inference only). The training-count check
-still runs on the nearest prediction of the same logits; results go to
-``<checkpoint>_valid_offset_linear/`` and the ceiling uses the same path.
+- ``offset_linear`` (default; LevelKey protocol since 2026-12-11): softmax, linear interpolation
+  with a constant offset, argmax (nnU-Net v2 convention; tools/evaluate_upsampling.py V7).
+  Results go to ``<checkpoint>_valid_offset_linear/``.
+- ``nearest``: argmax, torch nearest (protocol of runs trained before 2026-12-11).
+  Results go to ``<checkpoint>_valid/``.
+
+Voxel counts must equal the training ``valid_step_<step>.json`` of the same step under the
+resize that log used (its ``upsample`` key; logs without one used ``nearest``), so the check
+holds for old and new runs whichever ``--upsample`` is scored. Metric definitions live in
+``levelkey/evaluation/scoring.py`` (POLICY); neither this file nor scoring.py is in a run's
+source snapshot, so they can change while a training run is in progress.
 
 Output in ``<output-dir>/evaluation/<checkpoint>_valid[_offset_linear]/``: ``<group>/<arm>/results.json``
 (+ ``predictions/*.mha``), ``ceiling_<size>/results.json`` (GT pushed through the
@@ -34,7 +37,10 @@ import SimpleITK as sitk
 
 from levelkey.data.volume import reconstruct, save_volume
 from levelkey.evaluation.scoring import (
-    OffsetLinear, aggregate, case_rows, paired_rows, policy, tissue_and_confusion,
+    aggregate, case_rows, paired_rows, policy, tissue_and_confusion,
+)
+from levelkey.evaluation.upsample import (
+    DEFAULT_UPSAMPLE, UPSAMPLE_METHODS, OffsetLinear, check_method, recorded_upsample, slice_labels,
 )
 from levelkey.utils import file_hash, resolve_device, write_json
 
@@ -86,24 +92,21 @@ def _network_outputs(model, dataset, indices, record, device, network, batch_siz
                 yield value, tuple(sample["label"].shape), False
 
 
-def predict_case(model, dataset, indices, record, device, network, batch_size, upsample="nearest"):
-    """evaluate_volumes' prediction for one case -> (nearest volume, volume under ``upsample``)."""
-    from torch.nn import functional as F
+def predict_case(model, dataset, indices, record, device, network, batch_size, methods=(DEFAULT_UPSAMPLE,)):
+    """evaluate_volumes' prediction for one case -> {method: native volume} for each upsample method."""
+    methods = tuple(dict.fromkeys(check_method(m) for m in methods))
     layout = (record["slice_axis"], record["undo_vertical_flip"], record["array_shape_zyx"])
-    nearest, scored, linear = [], [], OffsetLinear()
+    slices, linear = {m: [] for m in methods}, OffsetLinear()
     for scores, shape, logits in _network_outputs(model, dataset, indices, record, device, network, batch_size):
-        labels = scores.argmax(0).float()[None, None]
-        nearest.append(F.interpolate(labels, size=shape, mode="nearest")[0, 0].cpu().numpy().astype(np.uint8).T.copy())
-        if upsample == "offset_linear":
-            probabilities = scores.float().softmax(0) if logits else scores
-            scored.append(linear(probabilities, shape).cpu().numpy().astype(np.uint8).T.copy())
-    if len(nearest) != len(record["slice_names"]):
-        raise ValueError(f"{record['case']}: {len(nearest)} predictions for {len(record['slice_names'])} slices")
-    nearest = reconstruct(nearest, *layout)
-    return nearest, (reconstruct(scored, *layout) if upsample == "offset_linear" else nearest)
+        for method in methods:
+            slices[method].append(slice_labels(scores, shape, method, logits, linear).T.copy())
+    for method, values in slices.items():
+        if len(values) != len(record["slice_names"]):
+            raise ValueError(f"{record['case']}: {len(values)} predictions for {len(record['slice_names'])} slices")
+    return {method: reconstruct(values, *layout) for method, values in slices.items()}
 
 
-def ceiling_case(dataset, record, image_size, upsample="nearest"):
+def ceiling_case(dataset, record, image_size, upsample=DEFAULT_UPSAMPLE):
     """Reference labels through the training label resize and the evaluation upsampling."""
     import torch
     from torch.nn import functional as F
@@ -135,7 +138,7 @@ def verified_spacing(record, manifest, target_image):
 
 
 def score_run(run, checkpoint_name, network, device, manifest, target_dir, save_predictions, ceiling_dir,
-              upsample="nearest"):
+              upsample=DEFAULT_UPSAMPLE):
     import torch
     from levelkey.training.engine import load_model
     from levelkey.utils import seed_everything
@@ -158,9 +161,11 @@ def score_run(run, checkpoint_name, network, device, manifest, target_dir, save_
     seed_everything(cfg)
     dataset, records = prepare_validation(cfg, split="valid")
     training = run / f"valid_step_{step}.json"
-    recorded = None
+    recorded, logged = None, None
     if training.exists():
-        recorded = {c["case"]: c["classes"] for c in json.loads(training.read_text())[network]["cases"]}
+        log = json.loads(training.read_text())
+        recorded = {c["case"]: c["classes"] for c in log[network]["cases"]}
+        logged = check_method(recorded_upsample(log, network))
         if set(recorded) != {r["case"] for r in records}:
             raise ValueError(f"{run}: validation cases differ from training validation")
     else:
@@ -177,11 +182,12 @@ def score_run(run, checkpoint_name, network, device, manifest, target_dir, save_
             if list(target.shape) != list(record["array_shape_zyx"]):
                 raise ValueError(f"{record['case']}: reference changed since the audit")
             spacing, geometry = verified_spacing(record, manifest, image)
-            nearest, prediction = predict_case(model, dataset, indices, record, device, network,
-                                               cfg.eval_batch_size, upsample)
+            volumes = predict_case(model, dataset, indices, record, device, network, cfg.eval_batch_size,
+                                   (upsample,) + ((logged,) if logged else ()))
+            prediction = volumes[upsample]
             rows = case_rows(prediction, target, spacing)
             if recorded is not None:
-                for row, expected in zip(case_rows(nearest, target, spacing) if upsample != "nearest" else rows,
+                for row, expected in zip(rows if logged == upsample else case_rows(volumes[logged], target, spacing),
                                          recorded[record["case"]], strict=True):
                     for key in ("class_id", "gt_voxels", "pred_voxels", "intersection_voxels"):
                         if row[key] != expected[key]:
@@ -207,15 +213,16 @@ def score_run(run, checkpoint_name, network, device, manifest, target_dir, save_
     if ceiling is not None:
         write_json(ceiling_dir / "results.json", {
             "image_size": cfg.image_size, "split": "valid", "upsample": upsample, "policy": policy(upsample),
-            "meaning": "reference labels -> torch nearest to the network grid -> nearest back; "
-                       "the score of a perfect network-grid prediction under this protocol",
+            "meaning": "reference labels -> torch nearest to the network grid -> back with "
+                       f"{upsample}; the score of a perfect network-grid prediction under this protocol",
             **aggregate(ceiling), "cases": [{**c, "confusion": c["confusion"].tolist()} for c in ceiling]})
     result = {"run": str(run), "checkpoint": str(checkpoint), "checkpoint_sha256": digest,
               "checkpoint_kind": checkpoint_name, "step": step, "epoch": step / steps_per_epoch,
               "max_steps": cfg.max_steps, "network": network, "split": "valid",
               "valid_selected": checkpoint_name == "best", "image_size": cfg.image_size,
               "slice_context": cfg.slice_context, "reference_condition": cfg.reference_condition,
-              "counts_match_training_validation": recorded is not None, "upsample": upsample,
+              "counts_match_training_validation": recorded is not None,
+              "training_validation_upsample": logged, "upsample": upsample,
               "policy": policy(upsample),
               **aggregate(cases), "cases": [{**c, "confusion": c["confusion"].tolist()} for c in cases]}
     write_json(results_path, result)
@@ -250,7 +257,7 @@ def write_csv(path, rows):
     temporary.replace(path)
 
 
-def summarize(evaluation, scored, upsample="nearest"):
+def summarize(evaluation, scored, upsample=DEFAULT_UPSAMPLE):
     tables = {name: [] for name in ("overall", "per_group", "per_class", "per_case", "paired")}
     ceiling = sorted(evaluation.glob("ceiling_*/results.json"))
     entries = [("-", path.parent.name, json.loads(path.read_text()), {}) for path in ceiling]
@@ -309,8 +316,9 @@ def main(argv=None):
     parser.add_argument("--device", default="auto")
     parser.add_argument("--geometry-manifest", type=Path, default=ROOT / "data/spider_image_geometry_manifest.json")
     parser.add_argument("--no-predictions", action="store_true", help="do not save predicted .mha volumes")
-    parser.add_argument("--upsample", choices=("nearest", "offset_linear"), default="nearest",
-                        help="network grid -> native grid; offset_linear writes <checkpoint>_valid_offset_linear/")
+    parser.add_argument("--upsample", choices=UPSAMPLE_METHODS, default=DEFAULT_UPSAMPLE,
+                        help="network grid -> native grid (default offset_linear -> <checkpoint>_valid_offset_linear/; "
+                             "nearest -> <checkpoint>_valid/)")
     args = parser.parse_args(argv)
     device = resolve_device(args.device)
     output_dir = args.output_dir.resolve()

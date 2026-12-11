@@ -133,7 +133,9 @@ def train(directory, cfg, split):
     inventory = read(run / "split.json")
     if any(inventory[key] != split[key] for key in SPLIT_FIELDS):
         raise ValueError(f"Training inventory differs at {run}")
-    return read(run / f"valid_step_{cfg.max_steps}.json")["teacher1"]["overall"]
+    log = read(run / f"valid_step_{cfg.max_steps}.json")["teacher1"]
+    # Logs written before 2026-12-11 carry no "upsample" key: nearest.
+    return dict(log["overall"], upsample=log.get("upsample", "nearest"))
 
 
 def run_budget(directory, split, mt, teacher, levelkey, ablation=None, a200=None):
@@ -155,6 +157,13 @@ def run_budget(directory, split, mt, teacher, levelkey, ablation=None, a200=None
                epochs=200, steps=mt.max_steps, teacher_sha256=source["teacher_sha256"],
                extra_seconds={stage: sum(t["seconds"] for t in timings if t["stage"] == stage)
                               for stage in ("A", "cache")})
+    used = {name: scores["upsample"] for name, scores in
+            (("MT", mt_scores), ("JOINT_pos_TA", main_scores), ("JOINT_pos", ablation_scores),
+             ("A_200e", a200_scores)) if scores is not None}
+    row["validation_upsample"] = used
+    if len(set(used.values())) > 1:
+        row["warning"] = "validation upsample differs between the compared runs (training before/after 2026-12-11); compare them with scripts/score.py, not these log numbers"
+        print("WARNING " + row["warning"], flush=True)
     for metric in ("dice", "dice_union_present"):
         row[metric] = dict(MT=mt_scores[metric], JOINT_pos_TA=main_scores[metric],
                            difference_pp=100 * (main_scores[metric] - mt_scores[metric]))

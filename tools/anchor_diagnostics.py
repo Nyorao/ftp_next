@@ -1176,8 +1176,9 @@ def verify_baseline(run, tolerance_pp=0.01):
     kernel flip a few argmax ties, per-case Dice may differ by at most
     tolerance_pp; anything larger stops the run.
     """
+    # This script's probes resize with nearest (to_native), the pre-2026-12-11 protocol.
     official = evaluate_volumes(run.model, run.dataset, run.records, run.device, networks=[run.network],
-                                batch_size=run.cfg.eval_batch_size)[run.network]
+                                batch_size=run.cfg.eval_batch_size, upsample="nearest")[run.network]
     mine = aggregate_cases([score(run.baseline(c)[1], run.cases[c], keep_row=True)["_row"]
                             for c in [r["case"] for r in run.records]])
     if official["per_case"] == mine["per_case"]:

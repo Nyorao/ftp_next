@@ -83,15 +83,17 @@ def summary(run_cfg):
     result = read(run / "result.json")
     if result["status"] != "completed" or result["step"] != run_cfg.max_steps:
         raise ValueError(f"Incomplete run at {run}")
-    rows = {}
+    rows, used = {}, set()
     for path in run.glob("valid_step_*.json"):
         block = read(path)["teacher1"]
+        used.add(block.get("upsample", "nearest"))
         per_class = {row["class_id"]: row["dice"] for row in block["per_class"]}
         rows[int(path.stem.rsplit("_", 1)[1])] = dict(dice=block["overall"]["dice"],
                                                        **{name: per_class.get(c) for c, name in WATCH.items()})
     best = max(rows, key=lambda step: rows[step]["dice"])
     last = rows[run_cfg.max_steps]
-    return dict(run=run.name, best_step=best, best_dice=rows[best]["dice"], last_dice=last["dice"],
+    return dict(run=run.name, upsample="/".join(sorted(used)),
+                best_step=best, best_dice=rows[best]["dice"], last_dice=last["dice"],
                 best_minus_last_pp=100 * (rows[best]["dice"] - last["dice"]),
                 last_per_class={name: last[name] for name in WATCH.values()})
 
@@ -100,6 +102,8 @@ def compare(directory, base, cfg):
     rows = dict(base=summary(base), TA=summary(cfg))
     rows["last_difference_pp"] = 100 * (rows["TA"]["last_dice"] - rows["base"]["last_dice"])
     rows["note"] = "valid, teacher1, single seed; best is valid-selected (optimistic), judge by last and the drop"
+    if rows["base"]["upsample"] != rows["TA"]["upsample"]:
+        rows["warning"] = "validation upsample differs between the compared runs (training before/after 2026-12-11); compare them with scripts/score.py, not these log numbers"
     write_json(Path(cfg.output_dir) / "comparison.json", rows)
     print(json.dumps(rows, indent=2), flush=True)
     print("Full metrics and the paired CI:\n"

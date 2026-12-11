@@ -90,6 +90,9 @@ def assert_started_and_resumed(output):
     final = json.loads((output / "result.json").read_text())
     assert final["status"] == "completed" and final["step"] == 2
     assert (output / "valid_step_2.json").is_file()
+    validation = json.loads((output / "valid_step_2.json").read_text())
+    # Training validation records its resize; the LevelKey protocol is offset_linear (V7).
+    assert {block["upsample"] for block in validation.values()} == {"offset_linear"}
     lines = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
     train_steps = [row["step"] for row in lines if row["kind"] == "train"]
     assert train_steps == [1, 2]

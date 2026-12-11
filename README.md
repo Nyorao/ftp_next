@@ -70,6 +70,8 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 4. 损失（[`losses.py`](levelkey/training/losses.py)）：有标注片 `0.5 × CE + 0.5 × soft Dice`；无标注片用教师 argmax 硬伪标签，前景置信阈值 0.80、背景 0.95，背景像素权重 0.25；无监督权重在 600 步预热后经 1200 步线性升到 1。
 5. 只对学生反传，梯度裁剪 12，AdamW（lr 3e-4）；EMA 衰减 0.99。默认训练 6000 步，每 500 步做一次整卷验证，按验证集 Dice 保存 `best.pt`。
 
+**224 → 原尺寸**（[`levelkey/evaluation/upsample.py`](levelkey/evaluation/upsample.py)，2026-12-11 起）。每片在 224 网格上取 softmax，按轴做线性插值回 PNG 网格，再取 argmax（与 nnU-Net v2 一致：概率一阶插值后 argmax）。另加一个常数偏移，抵消训练标签用 torch `nearest`（向下取整）缩小时的平均位移。训练期验证（`best.pt` 选择）、`scripts/evaluate.py`、`scripts/score.py` 和 `scripts/predict.py` 都走同一个函数。`valid_step_*.json` 记录所用方式（`upsample`）；之前训练的 run 的日志没有这个键，用的是 argmax 后最近邻放大（`nearest`），各入口仍可用 `--upsample nearest` 复现。
+
 **组织锚定**（[`tissue_anchor.py`](levelkey/data/tissue_anchor.py)，`pseudo_anchor: tissue`，只在 JOINT-pos-TA 中开启）。它只改第 4 步的无标注损失：
 
 - 把 20 类合成 4 种组织：背景 0、椎体 1–9、椎管 10、椎间盘 11–19。
@@ -90,7 +92,7 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 **效果**
 
 - [ ] **编号。** B1 标尺校正伪标签已实现（`run_pseudo_ruler.py`）。在 `for_next` 10% 标注上 +0.87pp 不显著，修好 SPIDER_160/170，却在三次运行里都让 155/187 变差，没过预设门槛，暂不叠加到 JOINT-pos-TA。`tools/ruler_audit.py` 用来检查标尺本身对不对。零训练的体积级编号解码（“最靠尾侧的腰椎为 1”）还没做。
-- [ ] **边界细节。** V7（`scripts/score.py --upsample offset_linear`）已是正式评估口径。`for_next` 10% 标注上 JOINT-pos-TA 为 85.77，224 往返上限 94.91；自身边界丢 5.76 点，其中背景→椎间盘外扩 2.63（18/21 例偏大，约 +0.18 mm），低对比度边缘占 52%，训练中没有越训越胖；背景系数留一法只有 +0.06，不确定点上限 +7.46。下一步是 `tools/edge_refiner.py`：冻结 JOINT-pos-TA，在它的组织边缘 ±2 mm 带内用原生分辨率图像重判组织，层号沿用原预测，只用本预算的有标注病例（扰动 GT）训练；`--neighbours` 加读 i±1 原生切片。预设判读：配对 Δ ≥ +0.5 且区间 > 0、背景→椎间盘下降则保留；否则考虑 384 重训（上限 98.81）。
+- [ ] **边界细节。** V7（`offset_linear`）已固定为训练期验证、评分和推理的口径。`for_next` 10% 标注上 JOINT-pos-TA 为 85.77，224 往返上限 94.91；自身边界丢 5.76 点，其中背景→椎间盘外扩 2.63（18/21 例偏大，约 +0.18 mm），低对比度边缘占 52%，训练中没有越训越胖；背景系数留一法只有 +0.06，不确定点上限 +7.46。下一步是 `tools/edge_refiner.py`：冻结 JOINT-pos-TA，在它的组织边缘 ±2 mm 带内用原生分辨率图像重判组织，层号沿用原预测，只用本预算的有标注病例（扰动 GT）训练；`--neighbours` 加读 i±1 原生切片。预设判读：配对 Δ ≥ +0.5 且区间 > 0、背景→椎间盘下降则保留；否则考虑 384 重训（上限 98.81）。
 - [ ] **缺失的对照。** 把冻结 A 的概率直接拼到输入的级联模型（最关键），以及同计算量的两个 A 集成。如果它们与 JOINT-pos-TA 持平，参考分支只能算消融。
 - [ ] **错号的证据面太窄。** 旧划分上 A 的 5 次严重错号全部来自 SPIDER_126 和 SPIDER_170 两个病人，需要更多种子或更多病例确认。
 - [x] **教师生成文本模块（已停）。** 冻结 A 写整卷层级摘要，注入 CRF 之后的 stride 16/8。`tools/teacher_summary_gates.py` 在 `for_next` seed 42 10% 标注上全部门槛未过：真值层级集合对 JOINT-pos-TA 主 Dice 的上限 −0.00，真值逐片类别 +0.19，A 的摘要当约束 −0.90（删掉 TA 已检出的顶层），整列错开一节的病例为 0。不做摘要文本，也不做编号参照模块。
@@ -138,6 +140,7 @@ levelkey/                    可导入的包（全部实现）
     reference.py                 参考模型整卷推理
     profiling.py                 前向计算量统计
   evaluation/
+    upsample.py                  224 网格 → 原尺寸（V7 offset_linear；验证、评分、推理共用）
     volumes.py                   训练期整卷验证（选模用的 Dice/IoU）
     numbering.py                 错号指标
     scoring.py                   训练后评分：HD95/ASSD、检出、分组、配对比较
@@ -254,4 +257,4 @@ python scripts/predict.py --checkpoint <JOINT-pos-TA last.pt> --input /path/to/s
 ```
 
 - **主 Dice**：先在病例内对 GT 中出现的前景类取平均，再对病例等权平均。`union-present` 还计入预测出但 GT 中没有的前景类。背景不计分。
-- **`scripts/score.py`** 的指标定义在 [`levelkey/evaluation/scoring.py`](levelkey/evaluation/scoring.py) 的 `POLICY`：Dice、IoU（体素计数必须与训练日志一致）、HD95（MedPy 合并写法，另附 MONAI 写法）、双向 ASSD、漏检惩罚版距离、检出率、椎体/椎管/椎间盘分组、错号、224 往返上限，以及组间配对差（bootstrap 95% CI）。结果写在 `<研究目录>/evaluation/<检查点>_valid/`。加 `--upsample offset_linear` 时，同一 logits 改用带常数偏移的线性放大（`tools/evaluate_upsampling.py` 的 V7，只改推理），结果写在 `<检查点>_valid_offset_linear/`；训练日志计数仍用最近邻预测核对。
+- **`scripts/score.py`** 的指标定义在 [`levelkey/evaluation/scoring.py`](levelkey/evaluation/scoring.py) 的 `POLICY`：Dice、IoU（体素计数必须与训练日志一致）、HD95（MedPy 合并写法，另附 MONAI 写法）、双向 ASSD、漏检惩罚版距离、检出率、椎体/椎管/椎间盘分组、错号、224 往返上限，以及组间配对差（bootstrap 95% CI）。默认 `--upsample offset_linear`（上面的 V7 口径），结果写在 `<研究目录>/evaluation/<检查点>_valid_offset_linear/`；`--upsample nearest` 写在 `<检查点>_valid/`。体素计数按训练日志自己记录的方式核对（旧日志按最近邻），所以新旧 run 都能用任一方式评分。训练日志里的 Dice 只在同一口径的 run 之间可比；跨 12-11 前后的 run 比较一律用 `score.py`。

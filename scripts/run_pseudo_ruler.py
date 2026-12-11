@@ -89,9 +89,11 @@ def compare(directory, base, cfg):
         result = read(run / "result.json")
         if result["status"] != "completed" or result["step"] != run_cfg.max_steps:
             raise ValueError(f"Incomplete run at {run}")
-        overall = read(run / f"valid_step_{run_cfg.max_steps}.json")["teacher1"]["overall"]
+        log = read(run / f"valid_step_{run_cfg.max_steps}.json")["teacher1"]
+        overall = log["overall"]
         rows[label] = dict(run=str(run.relative_to(directory.parent)), step=result["step"],
-                           dice=overall["dice"], dice_union_present=overall.get("dice_union_present"))
+                           dice=overall["dice"], dice_union_present=overall.get("dice_union_present"),
+                           upsample=log.get("upsample", "nearest"))
     split = read(Path(cfg.output_dir) / "split.json")["pseudo_ruler"]
     used = [case for case, row in split["cases"].items() if row["used"]]
     rows["rulers"] = dict(cases_with_unlabeled_slices=split["cases_with_unlabeled_slices"],
@@ -99,6 +101,8 @@ def compare(directory, base, cfg):
     rows["difference_pp"] = {key: None if rows["B1"][key] is None or rows["base"][key] is None
                              else 100 * (rows["B1"][key] - rows["base"][key])
                              for key in ("dice", "dice_union_present")}
+    if rows["base"]["upsample"] != rows["B1"]["upsample"]:
+        rows["warning"] = "validation upsample differs between the compared runs (training before/after 2026-12-11); compare them with scripts/score.py, not these log numbers"
     write_json(Path(cfg.output_dir) / "comparison.json", rows)
     print(json.dumps(rows, indent=2), flush=True)
     print("last.pt on valid, single seed. Full metrics and the paired CI:\n"

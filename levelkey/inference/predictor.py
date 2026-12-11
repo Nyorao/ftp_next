@@ -19,6 +19,7 @@ from torch.nn import functional as F
 from levelkey.config import ExperimentConfig
 from levelkey.data.dataset import _image_shape
 from levelkey.data.geometry import canonicalize, restore_native, sagittal_plan
+from levelkey.evaluation.upsample import DEFAULT_UPSAMPLE, OffsetLinear, check_method, slice_labels
 from levelkey.models.unet import build_backbone
 
 
@@ -119,10 +120,15 @@ def load_single_network(path, device, network=None):
 
 
 @torch.inference_mode()
-def predict_volume(model, array_zyx, plan, image_size, device, batch_size=8, reference_teacher=None):
-    """Argmax, nearest resize and inverse layout; no structural postprocessing."""
+def predict_volume(model, array_zyx, plan, image_size, device, batch_size=8, reference_teacher=None,
+                   upsample=DEFAULT_UPSAMPLE):
+    """Per slice network grid -> canonical (AP, SI) grid with ``upsample`` (default offset_linear:
+    linear on probabilities, then argmax; levelkey/evaluation/upsample.py, the same arithmetic as
+    training validation and scripts/score.py), then the inverse layout; no structural postprocessing."""
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("batch_size must be positive")
+    check_method(upsample)
+    linear = OffsetLinear()
     canonical = canonicalize(array_zyx, plan)
     labels = np.empty(canonical.shape, dtype=np.uint8)
     was_training = model.training
@@ -160,9 +166,8 @@ def predict_volume(model, array_zyx, plan, image_size, device, batch_size=8, ref
             for start, logits in iterator:
                 if logits.shape[1] != 20 or not torch.isfinite(logits).all():
                     raise ValueError("Invalid context segmentation logits")
-                prediction = F.interpolate(logits.argmax(1).float()[:, None],
-                                           size=canonical.shape[1:], mode="nearest")
-                values = prediction[:, 0].cpu().numpy().astype(np.uint8)
+                values = np.stack([slice_labels(scores, canonical.shape[1:], upsample, True, linear)
+                                   for scores in logits])
                 if reverse_slices:
                     labels[len(labels)-start-len(logits):len(labels)-start] = values[::-1]
                 else:
@@ -179,9 +184,8 @@ def predict_volume(model, array_zyx, plan, image_size, device, batch_size=8, ref
             if (probabilities.shape != (len(samples), 20, *_image_shape(image_size))
                     or not torch.isfinite(probabilities).all()):
                 raise ValueError("Invalid segmentation probabilities")
-            prediction = probabilities.argmax(1).float()[:, None]
-            prediction = F.interpolate(prediction, size=canonical.shape[1:], mode="nearest")
-            labels[start:start + len(samples)] = prediction[:, 0].cpu().numpy().astype(np.uint8)
+            labels[start:start + len(samples)] = np.stack([
+                slice_labels(scores, canonical.shape[1:], upsample, False, linear) for scores in probabilities])
     finally:
         if reference_counter is not None:
             reference_counter.finish()
