@@ -1,5 +1,11 @@
 """Synthetic SPIDER data shared by the CPU regression suites."""
 
+from pathlib import Path
+import sys
+
+# Make the repository importable for a bare `pytest` as well as `python -m pytest`.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import numpy as np
 import pytest
 import SimpleITK as sitk

@@ -4,3 +4,5 @@ outputs/
 *.pt
 *.pth
 *.zip
+*.egg-info/
+build/

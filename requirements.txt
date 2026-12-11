@@ -5,7 +5,7 @@ Pillow
 PyYAML
 scipy
 SimpleITK
-# matplotlib: imported by freqssl/inference.py (gray colormap of the original
-# PNG conversion, used by the reference cache and by predict_spine.py).
+# matplotlib: imported by levelkey/inference/predictor.py (gray colormap of the original
+# PNG conversion, used by the reference cache and by scripts/predict.py).
 matplotlib
 pytest

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "levelkey"
+version = "3.1.0"
+description = "LevelKey: position-keyed cross-slice attention for semi-supervised, level-aware spine segmentation in sagittal MRI (SPIDER)"
+readme = "README.md"
+requires-python = ">=3.10"
+# Recorded training environment: Python 3.10, PyTorch 2.0.1 (conda env "mamba").
+dependencies = ["torch>=2.0", "numpy", "Pillow", "PyYAML", "scipy", "SimpleITK", "matplotlib"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+# Installing is optional: scripts/*.py run from a plain checkout. After
+# `pip install -e .` the same entry points are also available as commands.
+[project.scripts]
+levelkey-train = "levelkey.cli.train:main"
+levelkey-build-cache = "levelkey.cli.build_cache:main"
+levelkey-evaluate = "levelkey.cli.evaluate:main"
+levelkey-score = "levelkey.cli.score:main"
+levelkey-predict = "levelkey.cli.predict:main"
+
+[tool.setuptools.packages.find]
+include = ["levelkey*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
