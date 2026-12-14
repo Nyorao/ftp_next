@@ -88,7 +88,8 @@ def test_score_offset_linear_equals_evaluate_upsampling_v7(tmp_path, monkeypatch
         edge_refiner.main(["train", *refine, "--name", "zero", "--steps", "0"])
         edge_refiner.main(["train", *refine, "--name", "nb", "--neighbours", "--steps", "2", "--batch", "2",
                            "--patch", "32", "--margin", "8", "--workers", "0", "--log-every", "1"])
-        edge_refiner.main(["evaluate", *refine, "--refiners", "zero", "nb", "--level-rules", "nearest", "component"])
+        edge_refiner.main(["evaluate", *refine, "--refiners", "zero", "nb", "--level-rules", "nearest", "component",
+                           "--ceiling"])
         boundary_sources.main(["--study", str(tmp_path / "study"), "--budget", "10", "--arms", "MT", "JOINT-pos-TA",
                                "JOINT-pos-TA+nb", "--geometry-manifest", str(manifest)])
         ed.main(["--study", str(tmp_path / "study"), "--budget", "10", "--upsample", "offset_linear",
@@ -140,6 +141,13 @@ def test_score_offset_linear_equals_evaluate_upsampling_v7(tmp_path, monkeypatch
     assert refined["refiners"]["zero"]["changed_voxels"] == 0          # zero head = the arm, exactly
     assert refined["refiners"]["zero"]["delta"] == 0.0
     assert refined["refiners"]["zero-cc"]["changed_voxels"] == 0
+    assert refined["refiners"]["zero"]["removed_components"]["count"] == 0
+    assert refined["ceiling"]["checked_against_score"] is True
+    upper = json.loads((evaluation / "last_valid_offset_linear/ceiling_32/results.json").read_text())
+    assert refined["ceiling"]["case_dice"]["SPIDER_003"] == pytest.approx(100 * upper["per_case"][0]["dice"])
+    assert refined["refiners"]["zero-cc"]["ceiling"]["delta"] == 0.0     # zero head on the ceiling = ceiling
+    assert "ceiling" in refined["refiners"]["nb-cc"]
+    assert not (evaluation / "last_valid_offset_linear/pct10/ceiling_32+zero").exists()
     assert refined["refiners"]["zero"]["new_components"]["count"] == 0
     assert refined["refiners"]["nb-cc"]["level_rule"] == "component"
     assert sum(refined["refiners"]["nb"]["moves"].values()) == refined["refiners"]["nb"]["changed_voxels"]
