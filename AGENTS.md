@@ -113,6 +113,12 @@ CONFIGS=configs/reference_joint/seed42
 - 用 `overall.csv` 看汇总指标，`per_case.csv` 看逐病例变化，`paired.csv` 看同预算下的配对差值及病例 bootstrap 95% CI。配对须使用相同网络、种子、数据和划分，验证病例集合须完全一致。以 `arm_a` 和 `arm_b` 确认差值方向，用 `excluded_cases` 和 `excluded_case_ids` 检查因指标无定义而排除的病例。
 - 主 Dice 对每例中 GT 出现的前景类取均值，再对病例等权平均。`dice_union_present` 也计入只在预测中出现的类别。评估编号改进时一起报告条件错号率和严重错号病例数。严重错号指病例的条件错号率超过 5%。
 
+### 椎间盘边界提示实验
+
+- [实验说明与复现命令](docs/disc_boundary_prompts_20261214.md)使用同一研究已保存的 `JOINT-pos-TA+edge-cc` 验证预测和评分，固定 `last.pt`、`teacher1`、`offset_linear`、`component`。独立输出到新目录，保留主模型、缓存和原评分。
+- `tools/train_disc_prompts.py` 仅用当前预算的完整标注病例训练局部分类器。完整实验需要本地 BiomedCLIP、BiomedBERT 和 `radiological_gradings.csv`。提示由模型预测的节段号索引，不能根据分级表中的节段集合增删结构。
+- `tools/evaluate_disc_prompts.py` 只评估 valid。加 `--visual-only` 可在已有 `heads.pt` 上跳过读取分级。判断文本增益时同时比较纯视觉、直接分级、随机编码和打乱病例提示，区分片内 1 mm 轮廓匹配率与整卷 HD95。该实验未接入默认推理。
+
 ### 单卷推理
 
 - `scripts/predict.py` 优先使用显式传入的 `--geometry-manifest`，否则自动查找输入所在目录及上级数据目录的几何清单，再查仓库清单。匹配后核对体素哈希与尺寸。推理回执记录实际使用的清单和输出几何。已知头信息异常的病例（如 `SPIDER_126`）须能核实修正信息。
