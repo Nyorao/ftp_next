@@ -19,7 +19,8 @@ from levelkey.config import load_config
 from levelkey.data.dataset import build_training_data
 from levelkey.data.reference_cache import ReferencePredictionCache, build_prediction_cache
 from levelkey.evaluation.volumes import prepare_validation
-from levelkey.utils import file_hash, seed_everything, write_json
+from levelkey.data.provenance import check_teacher
+from levelkey.utils import seed_everything, write_json
 
 
 def source_base(cfg):
@@ -28,32 +29,6 @@ def source_base(cfg):
                    reference_teacher_sha256='', reference_cache='', pseudo_ruler='none',
                    pseudo_ruler_teacher='', pseudo_ruler_teacher_sha256='', pseudo_ruler_cache='',
                    pseudo_anchor='none').validate()
-
-
-def check_teacher(cfg, training_split):
-    teacher = Path(cfg.reference_teacher)
-    if not teacher.is_file():
-        raise FileNotFoundError(f'Frozen A teacher not found: {teacher} (sync it from the original machine)')
-    digest = file_hash(teacher)
-    if cfg.reference_teacher_sha256 and digest != cfg.reference_teacher_sha256:
-        raise ValueError(f'Teacher hash {digest} differs from the config ({cfg.reference_teacher_sha256})')
-    payload = torch.load(teacher, map_location='cpu', weights_only=True)
-    saved = payload['config']
-    if (saved.get('reference_condition', 'none') != 'none' or saved.get('slice_context') != 'adaptive'
-            or saved.get('seed') != cfg.seed):
-        raise ValueError(f'Teacher must be the unconditioned adaptive A of seed {cfg.seed}; got seed {saved.get("seed")}')
-    receipt = dict(teacher=str(teacher.resolve()), teacher_sha256=digest, teacher_step=payload.get('step'),
-                   teacher_seed=saved.get('seed'), split_checked=False)
-    split = teacher.parent / 'split.json'
-    if split.exists():
-        saved_split = json.loads(split.read_text())
-        for key in ('labeled_files', 'unlabeled_files', 'validation_cases'):
-            if saved_split[key] != training_split[key]:
-                raise ValueError(f'{key} differ from the teacher run; check SPIDER_PNG_ROOT and the data copy')
-        receipt['split_checked'] = True
-    else:
-        print(f'WARNING: {split} is missing; the data inventory was not compared with the teacher run', flush=True)
-    return receipt
 
 
 def main(argv=None):

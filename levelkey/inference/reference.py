@@ -110,26 +110,38 @@ def iter_reference_logits(backbone, count, read_image, read_probability, device,
 
 
 @torch.inference_mode()
-def frozen_source_predictions(checkpoint, count, read_image, device, expected_hash='', batch_size=8):
+def load_frozen_source(checkpoint, device, expected_hash):
     from levelkey.inference.predictor import load_single_network
-    from levelkey.inference.context_cache import iter_cached_logits
-    if expected_hash and file_hash(checkpoint) != expected_hash:
+    if not expected_hash or file_hash(checkpoint) != expected_hash:
         raise ValueError('Frozen reference source changed')
-    started = time.monotonic()
     source, cfg, receipt = load_single_network(checkpoint, device, 'teacher1')
     if cfg.reference_condition != 'none' or cfg.slice_context != 'adaptive':
         raise ValueError('Reference source must be the unconditioned A network')
-    counter = ConvCounter(source.backbone)
+    receipt.update(checkpoint_sha256=expected_hash, annotation_files_read=0)
+    return source, receipt
+
+
+@torch.inference_mode()
+def source_probabilities(source, count, read_image, device, batch_size):
+    """One case, with the same FP16 roundtrip and CPU normalization as the disk cache."""
+    from levelkey.inference.context_cache import iter_cached_logits
     probabilities = []
+    for _, logits in iter_cached_logits(source.backbone, count, read_image, device, batch_size):
+        stored = logits.float().softmax(1).half().cpu()
+        probabilities.extend(canonical_probabilities(value) for value in stored)
+    return probabilities
+
+
+@torch.inference_mode()
+def frozen_source_predictions(checkpoint, count, read_image, device, expected_hash='', batch_size=8):
+    started = time.monotonic()
+    source, receipt = load_frozen_source(checkpoint, device, expected_hash)
+    counter = ConvCounter(source.backbone)
     try:
-        for _, logits in iter_cached_logits(source.backbone, count, read_image, device, batch_size):
-            # Match the cached FP16 roundtrip and per-slice CPU reduction exactly.
-            stored = logits.float().softmax(1).half().cpu()
-            probabilities.extend(canonical_probabilities(value) for value in stored)
+        probabilities = source_probabilities(source, count, read_image, device, batch_size)
     finally:
         counter.close()
     if str(device).startswith('cuda'):
         torch.cuda.synchronize(device)
-    receipt.update(seconds=time.monotonic()-started, conv_macs=sum(counter.macs.values()),
-                   checkpoint_sha256=file_hash(checkpoint), annotation_files_read=0)
+    receipt.update(seconds=time.monotonic()-started, conv_macs=sum(counter.macs.values()))
     return probabilities, receipt

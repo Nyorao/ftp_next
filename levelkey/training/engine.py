@@ -14,10 +14,11 @@ from levelkey.training.augment import aligned_cutmix, strong_view
 from levelkey.config import ExperimentConfig
 from levelkey.data.dataset import build_training_data
 from levelkey.data.level_ruler import rectify_batch
+from levelkey.data.provenance import reference_digest
 from levelkey.evaluation.volumes import evaluate_volumes, prepare_validation
 from levelkey.models.unet import StudentTeacherSystem
 from levelkey.training.losses import linear_ramp, masked_pseudo_loss, segmentation_loss
-from levelkey.utils import seed_everything, write_json
+from levelkey.utils import file_hash, seed_everything, write_json
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -116,10 +117,13 @@ def train_step(model, optimizer, batch, cfg, device, step):
     return metrics
 
 
-def save_checkpoint(path, model, optimizer, cfg, step, best_score):
+def save_checkpoint(path, model, optimizer, cfg, step, best_score, *, teacher_sha256=""):
     path = Path(path)
+    if cfg.reference_condition != "none" and not teacher_sha256:
+        teacher_sha256 = file_hash(cfg.reference_teacher)
     temporary = path.with_suffix(".pt.tmp")
     torch.save({"format_version": 3, "config": cfg.to_dict(), "model": model.state_dict(),
+                "reference_teacher_sha256": teacher_sha256,
                 "optimizer": optimizer.state_dict(), "step": step, "best_score": best_score,
                 "torch_rng": torch.get_rng_state()}, temporary)
     temporary.replace(path)
@@ -130,6 +134,8 @@ def load_model(path, device):
     if payload.get("format_version") != 3:
         raise ValueError("Expected a format-3 checkpoint")
     cfg = ExperimentConfig.from_dict(payload["config"]).validate()
+    if cfg.reference_condition != "none":
+        cfg.reference_teacher_sha256 = reference_digest(path, payload)
     model = StudentTeacherSystem(cfg)
     model.load_state_dict(payload["model"], strict=True)
     return model.to(device), cfg, payload
@@ -169,15 +175,61 @@ def recover_log(output, step):
                "reason": "Replay uncheckpointed updates after interruption; old evidence retained"})
 
 
+def _completed_result(output, cfg, checkpoint):
+    """A completed checkpoint needs no update, even after a crash before result.json."""
+    step = checkpoint["step"]
+    path = output / "result.json"
+    result = json.loads(path.read_text()) if path.exists() else {}
+    complete = result.get("status") == "completed" and result.get("step") == step
+    if complete and result.get("final_validation") is not None:
+        return result
+    validation = json.loads((output / f"valid_step_{step}.json").read_text())
+    if not complete:
+        model = StudentTeacherSystem(cfg)
+        model.load_state_dict(checkpoint["model"], strict=True)
+        best = checkpoint["best_score"]
+        result = dict(status="completed", step=step, primary_network=cfg.primary_network,
+                      peak_allocated_bytes=None, peak_reserved_bytes=None, seconds_this_invocation=None,
+                      best_valid_dice=None if best < 0 else best,
+                      final_student1_hash=state_hash(model.students[0]),
+                      final_teacher1_hash=state_hash(model.teachers[0]),
+                      test_evaluated=False, efficacy_verified=False)
+    result["final_validation"] = validation
+    write_json(path, result)
+    write_json(output / "status.json", result)
+    return result
+
+
 def run_experiment(cfg, device, resume=None, stop_after=None):
     """stop_after pauses without altering the planned LR or pseudo-label schedule."""
     cfg.validate()
     device = torch.device(device)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA unavailable in this execution environment")
     if stop_after is not None and stop_after < 1:
         raise ValueError("stop_after must be positive")
     output = Path(cfg.output_dir).resolve()
+    if resume is not None:
+        if Path(resume).resolve().parent != output:
+            raise ValueError("Resume in the original run directory")
+        checkpoint = torch.load(resume, map_location="cpu", weights_only=True)
+        if checkpoint.get("format_version") != 3:
+            raise ValueError("Expected a format-3 checkpoint")
+        saved = ExperimentConfig.from_dict(checkpoint["config"]).validate()
+        requested = cfg.to_dict()
+        # load_model exposes the effective digest for evaluation. Preserve the original
+        # config (possibly an empty hash) for resume and subsequent checkpoints.
+        if (saved.reference_condition != "none" and not saved.reference_teacher_sha256
+                and cfg.reference_teacher_sha256 == reference_digest(resume, checkpoint)):
+            requested["reference_teacher_sha256"] = ""
+        if saved.to_dict() != requested or not 0 <= checkpoint["step"] <= cfg.max_steps:
+            raise ValueError("Resume requires exactly the saved protocol, including total step budget")
+        cfg = saved
+        if checkpoint["step"] == cfg.max_steps:
+            return _completed_result(output, cfg, checkpoint)
+        result_path = output / "result.json"
+        if result_path.exists() and json.loads(result_path.read_text()).get("status") == "completed":
+            raise ValueError("Cannot rewind a completed run to an earlier checkpoint")
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA unavailable in this execution environment")
     output.mkdir(parents=True, exist_ok=True)
     if resume is None and any(output.iterdir()):
         raise FileExistsError(f"Refusing to overwrite a run: {output}")
@@ -188,18 +240,17 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
         torch.cuda.reset_peak_memory_stats(device)
     started = time.monotonic()
     training, sampler, split_manifest = build_training_data(cfg)
+    teacher_sha256 = split_manifest.get("reference_conditioning", {}).get("teacher_sha256", "")
     validation, records = prepare_validation(cfg)
+    if teacher_sha256 and validation.reference_cache.manifest["teacher_sha256"] != teacher_sha256:
+        raise ValueError("Training and validation caches use different frozen teachers")
     model = StudentTeacherSystem(cfg).to(device)
     optimizer = make_optimizer(model, cfg)
     step, best, last_validation = 0, -1.0, None
     initial_hash = state_hash(model.students[0])
     if resume is not None:
-        checkpoint = torch.load(resume, map_location=device, weights_only=True)
-        if (checkpoint.get("format_version") != 3
-                or ExperimentConfig.from_dict(checkpoint["config"]).to_dict() != cfg.to_dict()):
-            raise ValueError("Resume requires exactly the saved protocol, including total step budget")
-        if Path(resume).resolve().parent != output:
-            raise ValueError("Resume in the original run directory")
+        if teacher_sha256 and reference_digest(resume, checkpoint) != teacher_sha256:
+            raise ValueError("Frozen reference teacher changed since the checkpoint")
         saved_split = json.loads((output / "split.json").read_text())
         if saved_split != split_manifest:
             raise ValueError("Dataset split changed since the checkpoint")
@@ -211,6 +262,7 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
         optimizer.load_state_dict(checkpoint["optimizer"])
         torch.set_rng_state(checkpoint["torch_rng"].cpu())
         step, best = checkpoint["step"], checkpoint["best_score"]
+        del checkpoint
         recover_log(output, step)
     else:
         write_json(output / "config.json", cfg.to_dict())
@@ -236,9 +288,12 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
             "test_content_accessed": False,
             "supervision": "confidence-masked hard pseudo labels",
             "not_official_reproduction": True, "efficacy_verified": False})
+    def save(name):
+        save_checkpoint(output / name, model, optimizer, cfg, step, best, teacher_sha256=teacher_sha256)
+
     end_step = min(cfg.max_steps, step + stop_after) if stop_after else cfg.max_steps
     if cfg.checkpoint_every and step and step % cfg.checkpoint_every == 0 and not (output / f"step_{step}.pt").exists():
-        save_checkpoint(output / f"step_{step}.pt", model, optimizer, cfg, step, best)
+        save(f"step_{step}.pt")
     write_json(output / "status.json", {"status": "running", "step": step, "pid": os.getpid()})
     try:
         with (output / "metrics.jsonl").open("a", buffering=1) as log:
@@ -253,7 +308,7 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
                     if batch_index < offset:
                         continue
                     if time.monotonic() - started > cfg.max_seconds:
-                        save_checkpoint(output / "last.pt", model, optimizer, cfg, step, best)
+                        save("last.pt")
                         raise TimeoutError(f"Run exceeded {cfg.max_seconds} seconds; last checkpoint is resumable")
                     lr = cfg.base_lr * (1 - step / cfg.max_steps) ** 0.9
                     for group in optimizer.param_groups:
@@ -278,15 +333,16 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
                                               "primary_network": cfg.primary_network, "dice": score}, allow_nan=False) + "\n")
                         if score is not None and score > best:
                             best = score
-                            save_checkpoint(output / "best.pt", model, optimizer, cfg, step, best)
-                        save_checkpoint(output / "last.pt", model, optimizer, cfg, step, best)
+                            save("best.pt")
+                        save("last.pt")
                         print(f"VALID {cfg.method} step={step} {cfg.primary_network} dice={score} best={best}", flush=True)
                         write_json(output / "status.json", {"status": "running", "step": step, "pid": os.getpid(), "best_dice": best})
                     if cfg.checkpoint_every and step % cfg.checkpoint_every == 0:
-                        save_checkpoint(output / f"step_{step}.pt", model, optimizer, cfg, step, best)
+                        save(f"step_{step}.pt")
                     if step >= end_step:
                         break
-        save_checkpoint(output / "last.pt", model, optimizer, cfg, step, best)
+        if step % cfg.eval_every and step != cfg.max_steps:
+            save("last.pt")
         result = {"status": "completed" if step == cfg.max_steps else "paused", "step": step,
                   "peak_allocated_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
                   "peak_reserved_bytes": torch.cuda.max_memory_reserved(device) if device.type == "cuda" else None,

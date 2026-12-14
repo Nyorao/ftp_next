@@ -19,6 +19,7 @@ SPIDER_DIR=/data/zhp/dataset_spine_for_next/spider
 
 - `configs/reference_joint/seed{42,43,44}/` 已配置本机默认路径。仅在同一套 `for_next` 数据挂载到其他位置时设置 `SPIDER_PNG_ROOT`，指向该挂载下的 `slice_png_order`，并保留同级的 MHA、几何清单和划分文件。
 - 10% 长程配置使用 17 个标注病例（344 片），20% 使用 34 个标注病例（713 片）。参考臂及 B1、F1 使用同一数据集、种子和标注划分的冻结 A 与概率缓存。
+- 构建缓存和训练参考臂、B1 时会核对冻结 A 的种子、分辨率、数据根目录、标注与无标注文件、验证病例。迁移冻结 A 时保留同一 run 的 `split.json`。B1 与参考分支一起启用时，两者须使用同一份冻结 A 和训练缓存。
 
 ## 正式训练
 
@@ -75,7 +76,8 @@ CONFIGS=configs/reference_joint/seed42
 
 - 将 stdout 和 stderr 写到单个 run 的输出目录之外。新 run 的输出目录须为空。用 `status.json` 和训练日志查看进度，用 `result.json` 的 `status=completed` 和最终步数确认完成。
 - 长程与 B1、F1 入口使用原研究目录和相同参数重跑。已有 `last.pt` 的未完成阶段会从检查点续训，完成的阶段会跳过。单臂训练用 `"$PYTHON" scripts/train.py --resume <run>/last.pt --device cuda:0`，其中 `<run>` 替换为实际 run 目录。
-- 续训使用检查点保存的原配置、数据、划分和输出目录。续训校验源码哈希，训练期间避免更新当前作业使用的代码。历史实验按原数据与检查点复现。
+- 未完成的训练使用检查点保存的原配置、数据、划分和输出目录。续训校验源码哈希，训练期间避免更新当前作业使用的代码。旧实验源码不一致时，从仓库根目录使用 `"$PYTHON" <run>/sources/scripts/train.py --resume <run>/last.pt --device cuda:0`，保留原来的 `source_hashes.json`。
+- 对已达最终步数的 `last.pt` 执行新版 `--resume` 会直接返回完整结果。若缺少结果或最终验证记录，会从 `valid_step_<最终步数>.json` 恢复，不重写检查点。已完成的 run 不支持回退到早期步数续训。
 
 ## 评估
 
@@ -91,6 +93,8 @@ CONFIGS=configs/reference_joint/seed42
 
 该入口输出原始体素网格的 Dice 和 IoU，与训练时的整卷验证口径一致。需要逐病例 JSON 时加 `--output-dir`，指定一个尚无 `results.json` 的目录。
 
+参考臂显式评估 `--split test` 时，已有的测试缓存会先通过校验。若没有 `cache/test/` 目录，程序使用冻结 A 逐病例在内存中计算参考概率，不写入训练缓存。常规缓存构建仍只处理 `train` 和 `valid`。
+
 ### 已完成训练的完整评分与配对比较
 
 比较同一数据集、种子、标注预算和验证病例的实验臂。主比较用 `last.pt`。如需单列验证集最优检查点，加 `--checkpoint best` 并注明它由同一验证集选出。对 `for_next` 评分时显式传入该数据的几何清单。
@@ -104,5 +108,12 @@ CONFIGS=configs/reference_joint/seed42
 
 - `--runs` 接受相对研究目录的实际 run 名称。B1 与同预算的基础臂配对，例如 `pct10/A` 与 `pct10/A-B1`。主方法 `JOINT-pos-TA` 与同预算的 `MT` 比较，与无锚消融 `JOINT-pos` 配对。只需要指标时可加 `--no-predictions`。
 - 224 网格放大回原尺寸统一用 V7（`offset_linear`：概率线性插值后 argmax，带常数偏移），这是训练期验证、`evaluate.py`、`score.py` 和 `predict.py` 的默认口径。2026-12-11 之前训练的 run 在训练日志里用的是最近邻；`score.py` 会按日志记录的方式核对体素计数，不需要额外参数。
-- 结果位于 `$STUDY/evaluation/last_valid_offset_linear/` 或 `best_valid_offset_linear/`；加 `--upsample nearest` 时位于 `last_valid/` 或 `best_valid/`。用 `overall.csv` 看汇总指标，`per_case.csv` 看逐病例变化，`paired.csv` 看同预算下的配对差值及病例 bootstrap 95% CI。以 `arm_a` 和 `arm_b` 列确认差值方向。
+- `teacher1` 的结果位于 `$STUDY/evaluation/last_valid_offset_linear/` 或 `best_valid_offset_linear/`，加 `--upsample nearest` 时位于 `last_valid/` 或 `best_valid/`。`student1` 的目录追加 `_student1`。若旧目录中已有学生评分，新的教师评分改用 `_teacher1` 后缀。以命令输出的目录为准。
+- 复用评分前会检查检查点哈希、网络、放大方法、验证几何与评分口径。旧结果无几何摘要时核对已有病例和体素间距。先用 `--no-predictions` 评分后，可去掉该参数重跑以补齐预测 MHA。新版 `score.py` 还会记录每例预测文件的 SHA256，重跑时若文件缺失或哈希变化会重新评分。
+- 用 `overall.csv` 看汇总指标，`per_case.csv` 看逐病例变化，`paired.csv` 看同预算下的配对差值及病例 bootstrap 95% CI。配对须使用相同网络、种子、数据和划分，验证病例集合须完全一致。以 `arm_a` 和 `arm_b` 确认差值方向，用 `excluded_cases` 和 `excluded_case_ids` 检查因指标无定义而排除的病例。
 - 主 Dice 对每例中 GT 出现的前景类取均值，再对病例等权平均。`dice_union_present` 也计入只在预测中出现的类别。评估编号改进时一起报告条件错号率和严重错号病例数。严重错号指病例的条件错号率超过 5%。
+
+### 单卷推理
+
+- `scripts/predict.py` 优先使用显式传入的 `--geometry-manifest`，否则自动查找输入所在目录及上级数据目录的几何清单，再查仓库清单。匹配后核对体素哈希与尺寸。推理回执记录实际使用的清单和输出几何。已知头信息异常的病例（如 `SPIDER_126`）须能核实修正信息。
+- 参考臂检查点沿用格式 3，新增训练时冻结 A 的实际 SHA256。旧检查点从原配置或参考臂的 `split.json` 恢复哈希。冻结 A 移动后用 `--reference-teacher` 指定新路径。仅当旧检查点和划分文件均无法提供哈希时，用 `--reference-teacher-sha256` 提供原实验缓存回执中的 `teacher_sha256`。

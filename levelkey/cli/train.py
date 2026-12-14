@@ -7,8 +7,8 @@ from pathlib import Path
 
 import torch
 
-from levelkey.config import METHODS, load_config
-from levelkey.training.engine import load_model, run_experiment
+from levelkey.config import METHODS, ExperimentConfig, load_config
+from levelkey.training.engine import run_experiment
 from levelkey.utils import resolve_device
 
 
@@ -29,7 +29,7 @@ def train_main(argv=None):
         parser.add_argument("--" + name, type=int)
     args = parser.parse_args(argv)
     if args.resume:
-        _, cfg, _ = load_model(args.resume, torch.device("cpu"))
+        cfg = ExperimentConfig.from_dict(torch.load(args.resume, map_location="cpu", weights_only=True)["config"])
     else:
         cfg = load_config(args.config)
     updates = {key: value for key, value in vars(args).items()

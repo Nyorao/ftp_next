@@ -6,6 +6,7 @@ an untested intensity-preprocessing change at inference time.
 """
 
 import hashlib
+import json
 from pathlib import Path
 
 from matplotlib import colormaps, colors
@@ -19,6 +20,7 @@ from torch.nn import functional as F
 from levelkey.config import ExperimentConfig
 from levelkey.data.dataset import _image_shape
 from levelkey.data.geometry import canonicalize, restore_native, sagittal_plan
+from levelkey.data.provenance import reference_digest
 from levelkey.evaluation.upsample import DEFAULT_UPSAMPLE, OffsetLinear, check_method, slice_labels
 from levelkey.models.unet import build_backbone
 
@@ -32,11 +34,36 @@ def image_geometry(image):
             "direction": list(image.GetDirection())}
 
 
-def read_volume(path, geometry_record=None):
+def _find_geometry(path, digest, manifest_path):
+    """Match relocated SPIDER images by voxel digest, never by case name alone."""
+    name = "spider_image_geometry_manifest.json"
+    # The standard layout is <spider>/mha/<split>/image/<case>.mha.
+    candidates = [Path(manifest_path)] if manifest_path else [
+        *(parent / name for parent in path.parents[:4]), Path(__file__).resolve().parents[2] / "data" / name]
+    for candidate in dict.fromkeys(candidates):
+        if not manifest_path and not candidate.is_file():
+            continue
+        records = json.loads(candidate.read_text())["records"]
+        exact = [r for r in records if Path(r["converted_image"]).resolve() == path]
+        matches = exact or [r for r in records if r["converted_image_array_sha256"] == digest]
+        if not matches:
+            if any(r["metadata_fields_requiring_correction"] and Path(r["converted_image"]).name == path.name
+                   for r in records):
+                raise ValueError(f"Known geometry correction for {path.name} cannot be verified against {candidate}")
+            continue
+        if len(matches) != 1 or matches[0]["converted_image_array_sha256"] != digest:
+            raise ValueError(f"Ambiguous geometry or voxel hash mismatch for {path} in {candidate}")
+        return matches[0], candidate.resolve()
+    if manifest_path:
+        raise ValueError(f"No matching image in {manifest_path}")
+    return None, None
+
+
+def read_volume(path, geometry_record=None, *, manifest_path=None):
     """Read only an image; optionally repair known converted-image metadata.
 
-    A repair is accepted only for the exact manifest path, shape and complete
-    voxel hash. Raw source images normally use their own trustworthy header.
+    Explicit records from dataset audits require the exact manifest path.
+    Deployment also accepts relocated volumes with matching shape and complete voxel hash.
     No reference mask or class centroid is used to determine orientation.
     """
     path = Path(path).resolve()
@@ -47,8 +74,11 @@ def read_volume(path, geometry_record=None):
         raise ValueError("Input image contains non-finite intensities")
     digest = hashlib.sha256(array.tobytes()).hexdigest()
     verified = provided
+    selected_manifest = None
+    if geometry_record is None:
+        geometry_record, selected_manifest = _find_geometry(path, digest, manifest_path)
     if geometry_record is not None:
-        if Path(geometry_record["converted_image"]).resolve() != path:
+        if selected_manifest is None and Path(geometry_record["converted_image"]).resolve() != path:
             raise ValueError("Geometry record refers to a different image")
         if digest != geometry_record["converted_image_array_sha256"]:
             raise ValueError("Image voxel hash does not match the geometry manifest")
@@ -57,6 +87,7 @@ def read_volume(path, geometry_record=None):
             raise ValueError("Image shape does not match verified geometry")
     plan = sagittal_plan(verified)
     return array, plan, {"input": str(path), "input_array_sha256": digest,
+                         "geometry_manifest": str(selected_manifest) if selected_manifest else None,
                          "provided_geometry": provided, "output_geometry": verified,
                          "geometry_source": "verified_image_manifest" if geometry_record else "input_header",
                          "sagittal_plan": plan, "annotation_files_read": 0}
@@ -109,7 +140,7 @@ def load_single_network(path, device, network=None):
     backbone.load_state_dict(state, strict=True)
     if cfg.reference_condition != 'none':
         backbone.reference_teacher_path = cfg.reference_teacher
-        backbone.reference_teacher_sha256 = cfg.reference_teacher_sha256
+        backbone.reference_teacher_sha256 = reference_digest(path, payload)
     model = SingleNetwork(backbone).requires_grad_(False).eval().to(device)
     return model, cfg, {"network": network, "checkpoint_step": payload["step"],
                         "parameters_loaded": sum(p.numel() for p in model.parameters()),
@@ -121,7 +152,7 @@ def load_single_network(path, device, network=None):
 
 @torch.inference_mode()
 def predict_volume(model, array_zyx, plan, image_size, device, batch_size=8, reference_teacher=None,
-                   upsample=DEFAULT_UPSAMPLE):
+                   upsample=DEFAULT_UPSAMPLE, *, reference_teacher_sha256=None):
     """Per slice network grid -> canonical (AP, SI) grid with ``upsample`` (default offset_linear:
     linear on probabilities, then argmax; levelkey/evaluation/upsample.py, the same arithmetic as
     training validation and scripts/score.py), then the inverse layout; no structural postprocessing."""
@@ -147,8 +178,15 @@ def predict_volume(model, array_zyx, plan, image_size, device, batch_size=8, ref
             if getattr(model.backbone, 'reference_condition', 'none') != 'none':
                 from levelkey.inference.reference import frozen_source_predictions, iter_reference_logits
                 source = reference_teacher or model.backbone.reference_teacher_path
+                expected = model.backbone.reference_teacher_sha256
+                if expected and reference_teacher_sha256 and expected != reference_teacher_sha256:
+                    raise ValueError("Provided teacher hash conflicts with training")
+                expected = expected or reference_teacher_sha256
+                if not expected:
+                    raise ValueError("Missing frozen A hash. Restore the run's split.json beside the checkpoint "
+                                     "or supply its original --reference-teacher-sha256")
                 probabilities, source_receipt = frozen_source_predictions(source, len(ordered), read_image,
-                    device, model.backbone.reference_teacher_sha256, batch_size)
+                    device, expected, batch_size)
                 reference_stats = {}
                 iterator = iter_reference_logits(model.backbone, len(ordered), read_image,
                     lambda index: probabilities[index], device, batch_size, stats=reference_stats)

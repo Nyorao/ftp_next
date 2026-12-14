@@ -186,21 +186,32 @@ PAIRED = ("dice", "iou", "hd95_mm", "assd_mm", "hd95_mm_penalized", "assd_mm_pen
 def paired_rows(group, first, second):
     a = {row["case"]: row for row in first["per_case"]}
     b = {row["case"]: row for row in second["per_case"]}
+    pair = f"{group}/{first['arm']} vs {second['arm']}"
+    if len(a) != len(first["per_case"]) or len(b) != len(second["per_case"]):
+        raise ValueError(f"{pair}: duplicate validation cases")
+    if not a or a.keys() != b.keys():
+        raise ValueError(f"{pair}: validation cases differ (only A: {sorted(a.keys() - b.keys())}, "
+                         f"only B: {sorted(b.keys() - a.keys())})")
+    for key in ("comparison_protocol", "network", "checkpoint_kind", "split", "upsample"):
+        if first.get(key) != second.get(key):
+            raise ValueError(f"{pair}: incompatible {key}")
     rows = []
     for metric in PAIRED:
-        pairs = [(a[c][metric], b[c][metric]) for c in sorted(a)
-                 if a[c][metric] is not None and b[c][metric] is not None]
+        excluded = sorted(c for c in a if a[c][metric] is None or b[c][metric] is None)
+        pairs = [(a[c][metric], b[c][metric]) for c in sorted(a.keys() - set(excluded))]
+        scale = 100 if metric in ("dice", "iou", "dice_union_present", "disc_dice") else 1
+        row = {"group": group, "arm_a": first["arm"], "arm_b": second["arm"], "metric": metric,
+               "excluded_cases": len(excluded), "excluded_case_ids": ",".join(map(str, excluded)),
+               "unit": "pp" if scale == 100 else ("mm" if "mm" in metric else "%"), "cases": len(pairs)}
+        rows.append(row)
         if not pairs:
             continue
         diff = [y - x for x, y in pairs]
         low, high = bootstrap(diff)
         better = -1 if any(word in metric for word in LOWER_IS_BETTER) else 1
-        scale = 100 if metric in ("dice", "iou", "dice_union_present", "disc_dice") else 1
-        rows.append({"group": group, "arm_a": first["arm"], "arm_b": second["arm"], "metric": metric,
-                     "unit": "pp" if scale == 100 else ("mm" if "mm" in metric else "%"), "cases": len(diff),
-                     "mean_a": scale * float(np.mean([x for x, _ in pairs])),
-                     "mean_b": scale * float(np.mean([y for _, y in pairs])),
-                     "b_minus_a": scale * float(np.mean(diff)), "ci95_low": scale * low, "ci95_high": scale * high,
-                     "cases_b_better": int(sum(better * d > 0 for d in diff)),
-                     "cases_b_worse": int(sum(better * d < 0 for d in diff))})
+        row.update(mean_a=scale * float(np.mean([x for x, _ in pairs])),
+                   mean_b=scale * float(np.mean([y for _, y in pairs])),
+                   b_minus_a=scale * float(np.mean(diff)), ci95_low=scale * low, ci95_high=scale * high,
+                   cases_b_better=int(sum(better * d > 0 for d in diff)),
+                   cases_b_worse=int(sum(better * d < 0 for d in diff)))
     return rows

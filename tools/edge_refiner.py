@@ -518,7 +518,8 @@ def case_dice(confusion):
 
 def evaluate(args):
     import SimpleITK as sitk
-    from levelkey.cli.score import _network_outputs, verified_spacing
+    from levelkey.cli.score import (_network_outputs, check_scoring_metadata, comparison_protocol,
+                                    evaluation_directory, scoring_metadata, verified_spacing)
     from levelkey.data.volume import save_volume
     from levelkey.evaluation.scoring import (OffsetLinear, aggregate, bootstrap, case_rows, policy,
                                              tissue_and_confusion)
@@ -544,9 +545,15 @@ def evaluate(args):
     indices = {name: index for index, name in enumerate(dataset.names)}
     volume_root = Path(getattr(cfg, "volume_root", None) or Path(cfg.root_path).parent / "mha")
     manifest = json.loads(args.geometry_manifest.read_text())
-    evaluation = study / "evaluation" / f"{args.checkpoint}_valid_offset_linear" / f"pct{args.budget}"
+    evaluation = evaluation_directory(study, args.checkpoint, "offset_linear", network) / f"pct{args.budget}"
     scored = evaluation / args.arm / "results.json"
-    expected = ({c["case"]: c for c in json.loads(scored.read_text())["cases"]} if scored.exists() else None)
+    expected = None
+    if scored.exists():
+        base_result = json.loads(scored.read_text())
+        check_scoring_metadata(scored, base_result, manifest, "offset_linear")
+        if base_result["network"] != network or base_result["checkpoint_sha256"] != file_hash(checkpoint):
+            raise ValueError(f"{scored}: incompatible network or checkpoint")
+        expected = {c["case"]: c for c in base_result["cases"]}
     if expected is None:
         print(f"WARNING {scored} missing: unrefined labels not cross-checked against score.py", flush=True)
     linear = OffsetLinear()
@@ -627,7 +634,8 @@ def evaluate(args):
     total = int(sum(c["confusion"].sum() for c in base_cases))
     for name, (source, rule) in outputs.items():
         model, payload = refiners[source]
-        result = {"run": str(run), "checkpoint": str(checkpoint), "checkpoint_sha256": file_hash(checkpoint),
+        result = {**scoring_metadata(manifest), "comparison_protocol": comparison_protocol(run),
+                  "run": str(run), "checkpoint": str(checkpoint), "checkpoint_sha256": file_hash(checkpoint),
                   "checkpoint_kind": args.checkpoint, "step": state["step"],
                   "epoch": state["step"] / steps_per_epoch, "max_steps": cfg.max_steps, "network": network,
                   "split": "valid", "valid_selected": args.checkpoint == "best", "image_size": cfg.image_size,

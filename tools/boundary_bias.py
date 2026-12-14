@@ -207,12 +207,13 @@ def main(argv=None):
     parser.add_argument("--device", default="auto")
     parser.add_argument("--geometry-manifest", type=Path, default=ROOT / "data/spider_image_geometry_manifest.json")
     args = parser.parse_args(argv)
+    from levelkey.cli.score import evaluation_directory
     from levelkey.utils import resolve_device
     scales = sorted(set(args.scales) | {1.0})
     device = resolve_device(args.device)
     manifest = json.loads(args.geometry_manifest.read_text())
     study = args.study.resolve()
-    evaluation = study / "evaluation" / f"{args.checkpoint}_valid_offset_linear" / f"pct{args.budget}"
+    evaluation = evaluation_directory(study, args.checkpoint, "offset_linear", args.network) / f"pct{args.budget}"
     results = {}
     for arm in args.arms:
         run = study / f"pct{args.budget}" / arm

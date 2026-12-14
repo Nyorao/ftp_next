@@ -94,7 +94,12 @@ def prepare_validation(cfg, split="valid"):
         if cfg.reference_teacher_sha256 and teacher_hash != cfg.reference_teacher_sha256:
             raise ValueError('Frozen reference teacher changed')
         _, dataset.reference_geometry = verify_dataset_geometry(dataset, cfg.context_geometry_manifest)
-        dataset.reference_cache = ReferencePredictionCache(Path(cfg.reference_cache) / split, dataset, teacher_hash)
+        cache_dir = Path(cfg.reference_cache) / split
+        if split == "test" and not cache_dir.exists():
+            # Explicit test evaluation only. Keep test probabilities out of the training cache.
+            dataset.test_source = (cfg.reference_teacher, teacher_hash)
+        else:
+            dataset.reference_cache = ReferencePredictionCache(cache_dir, dataset, teacher_hash)
     return dataset, records
 
 
@@ -115,7 +120,8 @@ def anatomical_diagnostics(prediction, target):
             "numbered_gt_pixels": int(numbered.sum()), "same_tissue_wrong_level_pixels": int(wrong_level.sum())}
 
 
-def _context_case_slices(model, dataset, indices, record, device, network, batch_size, upsample, linear):
+def _context_case_slices(model, dataset, indices, record, device, network, batch_size, upsample, linear,
+                         probabilities=None):
     backbones = {"teacher1": model.teachers[0], "student1": model.students[0]}
     if network not in backbones:
         raise ValueError(f"Unknown network: {network}")
@@ -126,10 +132,15 @@ def _context_case_slices(model, dataset, indices, record, device, network, batch
     slices = []
     if getattr(backbone, 'reference_condition', 'none') != 'none':
         from levelkey.inference.reference import iter_reference_logits
-        cache = dataset.reference_cache
-        iterator = iter_reference_logits(backbone, len(names), read,
-            lambda i: cache.read(names[i]), device, batch_size,
-            reference_index=cache.selected[record['case']])
+        if probabilities is None:
+            cache = dataset.reference_cache
+            read_probability = lambda i: cache.read(names[i])
+            reference_index = cache.selected[record['case']]
+        else:
+            read_probability = probabilities.__getitem__
+            reference_index = None
+        iterator = iter_reference_logits(backbone, len(names), read, read_probability, device, batch_size,
+                                         reference_index=reference_index)
     else:
         iterator = iter_cached_logits(backbone, len(names), read, device, batch_size)
     for start, logits in iterator:
@@ -173,6 +184,11 @@ def evaluate_volumes(model, dataset, records, device, networks=("teacher1",), ba
         raise ValueError("Evaluation records must cover every complete dataset case in numeric slice order")
     indices = {name: index for index, name in enumerate(dataset.names)}
     cases = {name: [] for name in networks}
+    source = None
+    if dataset.split == "test" and hasattr(dataset, "test_source"):
+        from levelkey.inference.reference import load_frozen_source, source_probabilities
+        checkpoint, digest = dataset.test_source
+        source, _ = load_frozen_source(checkpoint, device, digest)
     was_training = model.training
     model.eval()
     try:
@@ -181,9 +197,14 @@ def evaluate_volumes(model, dataset, records, device, networks=("teacher1",), ba
             case_names = record["slice_names"]
             context = dataset.slice_context != "none"
             if context:
+                probabilities = None
+                if source is not None:
+                    probabilities = source_probabilities(source, len(case_names),
+                        lambda i: dataset.read_image(indices[case_names[i]]), device, batch_size)
                 slices = {network: _context_case_slices(model, dataset, indices, record, device,
-                                                        network, batch_size, upsample, linear)
+                                                        network, batch_size, upsample, linear, probabilities)
                           for network in networks}
+                del probabilities
             for start in ([] if context else range(0, len(case_names), batch_size)):
                 samples = [dataset[indices[name]] for name in case_names[start:start + batch_size]]
                 images = torch.stack([sample["image"] for sample in samples]).to(device)

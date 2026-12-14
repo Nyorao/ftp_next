@@ -28,11 +28,12 @@ def main(argv=None):
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="New .mha prediction; never overwrites an existing file")
-    parser.add_argument("--geometry-manifest", type=Path, help="Required for legacy converted volumes with incorrect headers")
-    parser.add_argument("--network", choices=("teacher1", "teacher2", "student1", "student2"))
+    parser.add_argument("--geometry-manifest", type=Path, help="Override automatic SPIDER geometry discovery")
+    parser.add_argument("--network", choices=("teacher1", "student1"))
     parser.add_argument("--device", default="auto")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--reference-teacher", type=Path, help="Relocated frozen A checkpoint for reference-conditioned models")
+    parser.add_argument("--reference-teacher-sha256", help="Original frozen A hash for a legacy checkpoint without split.json")
     parser.add_argument("--upsample", choices=UPSAMPLE_METHODS, default=DEFAULT_UPSAMPLE,
                         help="network grid -> native grid (default offset_linear; nearest = before 2026-12-11)")
     args = parser.parse_args(argv)
@@ -42,23 +43,7 @@ def main(argv=None):
     if args.output.exists() or receipt_path.exists():
         raise FileExistsError("Prediction or its JSON receipt already exists")
     start = time.monotonic()
-    record = None
-    if args.geometry_manifest:
-        manifest = json.loads(args.geometry_manifest.read_text())
-        matches = [r for r in manifest["records"]
-                   if Path(r["converted_image"]).resolve() == args.input.resolve()]
-        if len(matches) != 1:
-            raise ValueError("Need one manifest record for this exact converted image path")
-        record = matches[0]
-    else:
-        known_manifest = ROOT / "data/spider_image_geometry_manifest.json"
-        if known_manifest.exists():
-            known = json.loads(known_manifest.read_text())
-            needs_repair = any(Path(r["converted_image"]).resolve() == args.input.resolve()
-                               and r["metadata_fields_requiring_correction"] for r in known["records"])
-            if needs_repair:
-                raise ValueError(f"Known converted image has incorrect geometry; use --geometry-manifest {known_manifest}")
-    array, plan, receipt = read_volume(args.input, record)
+    array, plan, receipt = read_volume(args.input, manifest_path=args.geometry_manifest)
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu") if args.device == "auto" else torch.device(args.device)
     model, cfg, checkpoint_info = load_single_network(args.checkpoint, device, args.network)
     seed_everything(cfg)
@@ -69,7 +54,8 @@ def main(argv=None):
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cuda.matmul.allow_tf32 = False
     labels = predict_volume(model, array, plan, cfg.image_size, device, args.batch_size,
-                            str(args.reference_teacher) if args.reference_teacher else None, args.upsample)
+                            str(args.reference_teacher) if args.reference_teacher else None, args.upsample,
+                            reference_teacher_sha256=args.reference_teacher_sha256)
     result = prediction_image(labels, receipt["output_geometry"])
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -91,8 +77,7 @@ def main(argv=None):
                     "checkpoint": str(args.checkpoint.resolve()),
                     "checkpoint_sha256": file_hash(args.checkpoint),
                     "output": str(args.output.resolve()), "output_sha256": file_hash(args.output),
-                    "geometry_manifest": str(args.geometry_manifest.resolve()) if args.geometry_manifest else None,
-                    "geometry_manifest_sha256": file_hash(args.geometry_manifest) if args.geometry_manifest else None,
+                    "geometry_manifest_sha256": file_hash(receipt["geometry_manifest"]) if receipt["geometry_manifest"] else None,
                     "preprocessing": "PIL/Matplotlib gray8 per slice; bilinear resize; mean/std normalization",
                     "image_size": cfg.image_size, "device": str(device),
                     "batch_size": args.batch_size, "postprocessing": "none", "upsample": args.upsample,

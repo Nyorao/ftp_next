@@ -368,16 +368,19 @@ class RulerTrainingDataset(Dataset):
         return sample
 
 
-def attach_rulers(dataset, cfg, labeled_names):
+def attach_rulers(dataset, cfg, split):
     """Wrap a training dataset with B1 rulers; returns (dataset, manifest entry)."""
     from levelkey.data.reference_cache import ReferencePredictionCache
-    from levelkey.utils import file_hash
+    from levelkey.data.provenance import check_teacher
     slices = getattr(dataset, "base", dataset)
-    teacher_hash = file_hash(cfg.pseudo_ruler_teacher)
-    if cfg.pseudo_ruler_teacher_sha256 and teacher_hash != cfg.pseudo_ruler_teacher_sha256:
-        raise ValueError("Pseudo-label ruler teacher changed")
+    teacher_hash = check_teacher(cfg, split, ruler=True)["teacher_sha256"]
+    reference = split.get("reference_conditioning")
+    if reference and teacher_hash != reference["teacher_sha256"]:
+        raise ValueError("B1 and the reference arm must use the same frozen A")
     cache = ReferencePredictionCache(Path(cfg.pseudo_ruler_cache) / "train", slices, teacher_hash)
-    labeled = set(labeled_names)
+    if reference and cache.manifest_hash != reference["cache_manifest_sha256"]:
+        raise ValueError("B1 and the reference arm must use the same training cache")
+    labeled = set(split["labeled_files"])
     cases = {_case_id(name) for name in slices.names if name not in labeled}
     rulers, audit = build_rulers(cache, cases, cfg.pseudo_ruler, cfg.image_size, cfg.pseudo_ruler_sigma)
     manifest = dict(ruler=cfg.pseudo_ruler, teacher_sha256=teacher_hash, cache_manifest_sha256=cache.manifest_hash,

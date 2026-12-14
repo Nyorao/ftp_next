@@ -310,13 +310,11 @@ def build_training_data(cfg):
     }
     if cfg.reference_condition != 'none':
         from levelkey.data.reference_cache import ReferencePredictionCache, ReferenceTrainingDataset
-        from levelkey.utils import file_hash
+        from levelkey.data.provenance import check_teacher
         from levelkey.data.case_context import verify_dataset_geometry
         if not cfg.reference_cache:
             raise ValueError('Generate the frozen reference cache before training')
-        teacher_hash = file_hash(cfg.reference_teacher)
-        if cfg.reference_teacher_sha256 and teacher_hash != cfg.reference_teacher_sha256:
-            raise ValueError('Frozen reference teacher changed')
+        teacher_hash = check_teacher(cfg, manifest)["teacher_sha256"]
         _, receipt = verify_dataset_geometry(dataset, cfg.context_geometry_manifest)
         cache = ReferencePredictionCache(Path(cfg.reference_cache) / 'train', dataset, teacher_hash)
         manifest['reference_conditioning'] = dict(condition=cfg.reference_condition,
@@ -334,5 +332,5 @@ def build_training_data(cfg):
                 min_support=MIN_SUPPORT, compares_levels=False)
     if cfg.pseudo_ruler != 'none':
         from levelkey.data.level_ruler import attach_rulers
-        dataset, manifest['pseudo_ruler'] = attach_rulers(dataset, cfg, labeled)
+        dataset, manifest['pseudo_ruler'] = attach_rulers(dataset, cfg, manifest)
     return dataset, sampler, manifest
