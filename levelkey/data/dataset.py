@@ -324,7 +324,7 @@ def build_training_data(cfg):
         dataset = ReferenceTrainingDataset(dataset, cfg, cache)
         if cfg.pseudo_anchor != 'none':
             from levelkey.data.tissue_anchor import MIN_SUPPORT, TISSUES, TissueAnchorDataset
-            dataset = TissueAnchorDataset(dataset, cache)
+            dataset = TissueAnchorDataset(dataset, cache, disc_alignment=cfg.disc_alignment != "none")
             manifest['pseudo_anchor'] = dict(anchor=cfg.pseudo_anchor, tissues=list(TISSUES),
                 source='frozen A probabilities of the target slice (reference cache), target affine',
                 teacher_sha256=teacher_hash, cache_manifest_sha256=cache.manifest_hash,

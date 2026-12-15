@@ -6,18 +6,21 @@ strong view, independently perturbed reference images, and CutMix-routed
 references: a mixed-in region uses the donor sample's reference residual, so
 each pixel is conditioned on references from the patient it came from.
 """
+from itertools import chain
+
 import torch
 
 from levelkey.data.level_ruler import rectify_batch
 from levelkey.data.tissue_anchor import anchor_keep, route_keep
 from levelkey.training.augment import aligned_cutmix, strong_view
+from levelkey.training.disc_alignment import alignment_weight
 from levelkey.training.losses import segmentation_loss, masked_pseudo_loss, linear_ramp
 
 
 NEIGHBOR_INTENSITY_OFFSETS = (800000011, 1000000007)
 
 
-def train_reference_step(model, optimizer, batch, cfg, device, step):
+def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=None):
     model.train()
     image = batch['image'].to(device)
     label = batch['label'].to(device)
@@ -60,17 +63,29 @@ def train_reference_step(model, optimizer, batch, cfg, device, step):
     condition['mix'][~labeled] = mask
     optimizer.zero_grad(set_to_none=True)
     student = model.students[0]
-    logits = student(strong, reference=condition)
+    aux_weight = alignment_weight(step) if alignment is not None else 0.
+    if aux_weight:
+        features, e1 = student.forward_features(strong, reference=condition, return_e1=True)
+        logits = student.project(features)
+    else:
+        logits = student(strong, reference=condition)
     supervised = segmentation_loss(logits[labeled], label[labeled])
     unsupervised, coverage = masked_pseudo_loss(logits[~labeled], target,
         cfg.confidence, cfg.background_confidence, cfg.background_weight, keep=keep)
     ramp = linear_ramp(step, cfg.warmup_steps, cfg.ramp_steps)
     weight = cfg.unsupervised_weight * ramp
     loss = supervised + weight * unsupervised
+    parameters = student.parameters()
+    if aux_weight:
+        aux, stats = alignment.loss(e1, batch, target, bool(mask.any()), step)
+        loss = loss + aux_weight * aux
+        parameters = chain(parameters, alignment.head.parameters())
+        # This view only feeds the auxiliary loss. Measure its weighted E1 gradient.
+        e1.retain_grad()
     if not torch.isfinite(loss):
         raise FloatingPointError(f'Nonfinite reference loss at step {step}')
     loss.backward()
-    norm = torch.nn.utils.clip_grad_norm_(student.parameters(), cfg.grad_clip, error_if_nonfinite=True)
+    norm = torch.nn.utils.clip_grad_norm_(parameters, cfg.grad_clip, error_if_nonfinite=True)
     optimizer.step()
     metrics = dict(loss=float(loss.detach()), supervised_s1=float(supervised.detach()),
         unsupervised_s1=float(unsupervised.detach()), unsupervised_weight=weight,
@@ -80,6 +95,9 @@ def train_reference_step(model, optimizer, batch, cfg, device, step):
         context_gamma=[float(m.gamma.detach()) for m in student.context_fusion])
     metrics.update({key + '_s1': value for key, value in coverage.items()})
     metrics.update(ruler_metrics)
+    if aux_weight:
+        metrics["disc_alignment"] = dict(**stats, loss=float(aux.detach()), weight=aux_weight,
+                                         e1_grad_norm=float(e1.grad.norm()))
     metrics.update(anchor_metrics)
     metrics['reference_gates'] = [float(m.gate.detach().tanh()) for m in student.reference_adapters]
     if neighbors:

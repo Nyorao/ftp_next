@@ -119,6 +119,12 @@ CONFIGS=configs/reference_joint/seed42
 - `tools/train_disc_prompts.py` 仅用当前预算的完整标注病例训练局部分类器。完整实验需要本地 BiomedCLIP、BiomedBERT 和 `radiological_gradings.csv`。提示由模型预测的节段号索引，不能根据分级表中的节段集合增删结构。
 - `tools/evaluate_disc_prompts.py` 只评估 valid。加 `--visual-only` 可在已有 `heads.pt` 上跳过读取分级。判断文本增益时同时比较纯视觉、直接分级、随机编码和打乱病例提示，区分片内 1 mm 轮廓匹配率与整卷 HD95。该实验未接入默认推理。
 
+### E1 逐盘等级对齐
+
+- [计划和复现命令](docs/disc_text_alignment_plan_20261215.md)对应 `for_next` 10% 研究。先用 `tools/prepare_disc_alignment.py` 在新目录生成 `targets.json`、`preflight.json` 和各组配置。O 使用正确等级，O-shuffle 在同节段、有无掩膜各自的病例池内错排。分级属于额外的训练监督。
+- 在独立 tmux 会话中用 `scripts/run_disc_alignment.py --study "$STUDY" --gpus 1 3 0` 启动，按显卡占用替换编号。队列按 B、O、O-shuffle 顺序分配显卡，第 1,720 步暂停核对并自动续训，PID 会变化。不要把这次暂停当作完成，不要另起单臂重复训练。
+- 进度见 `$STUDY/queue.log`、`$STUDY/logs/<臂>.log` 和 `$STUDY/pct10/<臂>/status.json`。阶段判定见 `$STUDY/reports/gate_*.json`。O 通过后才运行 M，后续 G、R 逐关决定。恢复队列时保留原配置、源码和分级表，确认原队列已退出后使用相同入口。部署仍只需原分割网络和冻结 A。
+
 ### 单卷推理
 
 - `scripts/predict.py` 优先使用显式传入的 `--geometry-manifest`，否则自动查找输入所在目录及上级数据目录的几何清单，再查仓库清单。匹配后核对体素哈希与尺寸。推理回执记录实际使用的清单和输出几何。已知头信息异常的病例（如 `SPIDER_126`）须能核实修正信息。

@@ -31,8 +31,9 @@ def tissue_probabilities(probabilities):
 class TissueAnchorDataset(Dataset):
     """Adds `anchor_tissue` (int8, H x W; -1 = neutral) to every sample."""
 
-    def __init__(self, inner, cache):
+    def __init__(self, inner, cache, *, disc_alignment=False):
         self.inner, self.cache = inner, cache
+        self.disc_alignment = disc_alignment
         self.slices = getattr(inner, "base", inner)
 
     def __len__(self):
@@ -51,15 +52,23 @@ class TissueAnchorDataset(Dataset):
         shape = tuple(self.slices.image_size)
         if sample["is_labeled"]:
             sample["anchor_tissue"] = torch.full(shape, -1, dtype=torch.int8)
+            if self.disc_alignment:
+                sample["anchor_disc"] = torch.zeros(5, *shape, dtype=torch.bool)
             return sample
-        tissue = tissue_probabilities(self.cache.read(self.slices.names[index]))
-        auxiliary = torch.cat([tissue, torch.ones(1, *shape)])
+        probs = self.cache.read(self.slices.names[index])
+        fields = [tissue_probabilities(probs), torch.ones(1, *shape)]
+        if self.disc_alignment:
+            fields.append(probs[11:16])
+        auxiliary = torch.cat(fields)
         if self.slices.augment:
             _, _, auxiliary = self.slices._geometry(torch.zeros(1, *shape), None, index, auxiliary, "bilinear")
         # argmax is invariant to the positive support factor, so no division.
-        anchor = auxiliary[:-1].argmax(0).to(torch.int8)
-        anchor[auxiliary[-1] <= MIN_SUPPORT] = -1
+        anchor = auxiliary[:4].argmax(0).to(torch.int8)
+        anchor[auxiliary[4] <= MIN_SUPPORT] = -1
         sample["anchor_tissue"] = anchor
+        if self.disc_alignment:
+            # Keep only fully supported pixels for the separate level-specific loss.
+            sample["anchor_disc"] = (auxiliary[5:] >= 0.80) & (auxiliary[4] >= 1 - 1e-5)
         return sample
 
 

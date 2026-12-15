@@ -302,7 +302,9 @@ class ReferenceContextUNet(ContextUNet):
             skips[level] = value
         return self.decode_features(skips)
 
-    def forward_features(self, images, reference=None):
+    def forward_features(self, images, reference=None, *, return_e1=False):
+        if return_e1 and (not self.training or reference is None):
+            raise ValueError("The centre E1 tap is only used during reference training")
         if images.ndim != 4 or images.shape[1] != 3:
             raise ValueError("Reference model requires an unchanged local triplet")
         encoded = self.encode(images.reshape(-1, 1, *images.shape[-2:]))
@@ -325,8 +327,10 @@ class ReferenceContextUNet(ContextUNet):
                     self._pad(reference['valid'][start:end]),
                     neighbor_bank=pad_bank(neighbors, start, end))[:end-start])
             return torch.cat(results)
-        return self.decode_reference(triplets, bank, reference["si"], reference["valid"],
-                                     reference.get("donor"), reference.get("mix"), neighbors)
+        features = self.decode_reference(triplets, bank, reference["si"], reference["valid"],
+                                         reference.get("donor"), reference.get("mix"), neighbors)
+        # The reference encoders may have been called since the target was encoded.
+        return (features, triplets[1][:, 1]) if return_e1 else features
 
     def forward(self, images, reference=None):
         return self.project(self.forward_features(images, reference))

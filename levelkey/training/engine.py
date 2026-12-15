@@ -55,7 +55,7 @@ def make_optimizer(model, cfg):
                              weight_decay=cfg.weight_decay)
 
 
-def train_step(model, optimizer, batch, cfg, device, step):
+def train_step(model, optimizer, batch, cfg, device, step, alignment=None):
     """One Mean Teacher step (A, or supervised-only); reference arms have their own step.
 
     The EMA teacher labels the unlabeled half before intensity perturbation;
@@ -64,7 +64,7 @@ def train_step(model, optimizer, batch, cfg, device, step):
     """
     if cfg.reference_condition != 'none':
         from levelkey.training.reference_step import train_reference_step
-        return train_reference_step(model, optimizer, batch, cfg, device, step)
+        return train_reference_step(model, optimizer, batch, cfg, device, step, alignment)
     model.train()
     images = batch["image"].to(device=device, dtype=torch.float32)
     labels = batch["label"].to(device=device, dtype=torch.long)
@@ -117,15 +117,19 @@ def train_step(model, optimizer, batch, cfg, device, step):
     return metrics
 
 
-def save_checkpoint(path, model, optimizer, cfg, step, best_score, *, teacher_sha256=""):
+def save_checkpoint(path, model, optimizer, cfg, step, best_score, *, teacher_sha256="", alignment=None):
     path = Path(path)
     if cfg.reference_condition != "none" and not teacher_sha256:
         teacher_sha256 = file_hash(cfg.reference_teacher)
     temporary = path.with_suffix(".pt.tmp")
-    torch.save({"format_version": 3, "config": cfg.to_dict(), "model": model.state_dict(),
-                "reference_teacher_sha256": teacher_sha256,
-                "optimizer": optimizer.state_dict(), "step": step, "best_score": best_score,
-                "torch_rng": torch.get_rng_state()}, temporary)
+    payload = {"format_version": 3, "config": cfg.to_dict(), "model": model.state_dict(),
+               "reference_teacher_sha256": teacher_sha256,
+               "optimizer": optimizer.state_dict(), "step": step, "best_score": best_score,
+               "torch_rng": torch.get_rng_state()}
+    if alignment is not None:
+        payload["disc_head"] = alignment.head.state_dict()
+        payload["disc_empty_steps"] = alignment.empty_steps
+    torch.save(payload, temporary)
     temporary.replace(path)
 
 
@@ -246,6 +250,13 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
         raise ValueError("Training and validation caches use different frozen teachers")
     model = StudentTeacherSystem(cfg).to(device)
     optimizer = make_optimizer(model, cfg)
+    alignment = None
+    if cfg.disc_alignment != "none":
+        from levelkey.training.disc_alignment import DiscAlignment
+        alignment = DiscAlignment(cfg, split_manifest, device)
+        optimizer.add_param_group({"params": alignment.head.parameters()})
+        split_manifest["disc_alignment"] = dict(arm=cfg.disc_alignment, targets_sha256=cfg.disc_targets_sha256,
+                                                levels=[1, 2, 3, 4, 5], train_only=True)
     step, best, last_validation = 0, -1.0, None
     initial_hash = state_hash(model.students[0])
     if resume is not None:
@@ -259,6 +270,9 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
                for name, digest in hashes.items()):
             raise ValueError("Source changed since the run; resume from its snapshot or start a new run")
         model.load_state_dict(checkpoint["model"], strict=True)
+        if alignment is not None:
+            alignment.head.load_state_dict(checkpoint["disc_head"], strict=True)
+            alignment.empty_steps = checkpoint["disc_empty_steps"]
         optimizer.load_state_dict(checkpoint["optimizer"])
         torch.set_rng_state(checkpoint["torch_rng"].cpu())
         step, best = checkpoint["step"], checkpoint["best_score"]
@@ -275,7 +289,8 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
             "steps_per_epoch": len(sampler), "planned_steps": cfg.max_steps,
             "batch_size": cfg.batch_size, "labeled_bs": cfg.labeled_bs,
             "initial_student1_hash": initial_hash,
-            "trainable_parameters": sum(p.numel() for p in model.student_parameters() if p.requires_grad),
+            "trainable_parameters": sum(p.numel() for group in optimizer.param_groups
+                                        for p in group["params"] if p.requires_grad),
             "slice_context": cfg.slice_context,
             "image_exposures_per_center": 1 if cfg.slice_context == "none" else 3,
             "reference_condition": cfg.reference_condition,
@@ -286,10 +301,12 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
             "torch_version": str(torch.__version__), "device": str(device),
             "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
             "test_content_accessed": False,
-            "supervision": "confidence-masked hard pseudo labels",
+            "supervision": "confidence-masked hard pseudo labels" + (
+                " + train-only disc grades (" + cfg.disc_alignment + ")" if alignment is not None else ""),
             "not_official_reproduction": True, "efficacy_verified": False})
     def save(name):
-        save_checkpoint(output / name, model, optimizer, cfg, step, best, teacher_sha256=teacher_sha256)
+        save_checkpoint(output / name, model, optimizer, cfg, step, best, teacher_sha256=teacher_sha256,
+                        alignment=alignment)
 
     end_step = min(cfg.max_steps, step + stop_after) if stop_after else cfg.max_steps
     if cfg.checkpoint_every and step and step % cfg.checkpoint_every == 0 and not (output / f"step_{step}.pt").exists():
@@ -313,7 +330,7 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
                     lr = cfg.base_lr * (1 - step / cfg.max_steps) ** 0.9
                     for group in optimizer.param_groups:
                         group["lr"] = lr
-                    metrics = train_step(model, optimizer, batch, cfg, device, step)
+                    metrics = train_step(model, optimizer, batch, cfg, device, step, alignment)
                     step += 1
                     log.write(json.dumps(dict(metrics, kind="train", step=step, epoch=step/len(sampler), lr=lr), allow_nan=False) + "\n")
                     if step == 1 or step % cfg.log_every == 0:

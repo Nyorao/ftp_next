@@ -65,6 +65,10 @@ class ExperimentConfig:
     # arm (JOINT-pos-TA.yaml); off = the JOINT-pos ablation, and configs written
     # before F1 stay byte-identical (to_dict drops the key when off).
     pseudo_anchor: str = "none"
+    # Train-only E1 disc supervision. The frozen mapping is not needed at inference.
+    disc_alignment: str = "none"
+    disc_targets: str = ""
+    disc_targets_sha256: str = ""
     checkpoint_every: int = 0
     num_classes: int = 20
     image_size: int = 224
@@ -153,6 +157,16 @@ class ExperimentConfig:
             raise ValueError("pseudo_anchor must be none or tissue")
         if self.pseudo_anchor != "none" and self.reference_condition != "position":
             raise ValueError("pseudo_anchor reads the frozen A of a reference arm (reference_condition=position)")
+        if self.disc_alignment not in ("none", "O", "O-shuffle", "M", "G", "R"):
+            raise ValueError("Unknown disc alignment arm")
+        if self.disc_alignment != "none":
+            if (self.pseudo_anchor != "tissue" or self.reference_sources != "case_neighbors"
+                    or self.pseudo_ruler != "none" or not self.labeled_cases):
+                raise ValueError("Disc alignment requires whole-case JOINT-pos-TA")
+            if not self.disc_targets or len(self.disc_targets_sha256) != 64:
+                raise ValueError("Disc alignment requires a pinned train-only target file")
+        elif self.disc_targets or self.disc_targets_sha256:
+            raise ValueError("Disc targets supplied without an alignment arm")
         if not math.isfinite(self.pseudo_ruler_sigma) or self.pseudo_ruler_sigma <= 0:
             raise ValueError("pseudo_ruler_sigma must be finite and positive")
         if type(self.checkpoint_every) is not int or self.checkpoint_every < 0:
@@ -203,6 +217,9 @@ class ExperimentConfig:
         if self.pseudo_anchor == "none":
             # Configs written before F1 have no such key; keep them byte-identical.
             values.pop("pseudo_anchor")
+        if self.disc_alignment == "none":
+            for key in ("disc_alignment", "disc_targets", "disc_targets_sha256"):
+                values.pop(key)
         return values
 
 
