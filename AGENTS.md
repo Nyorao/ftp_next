@@ -124,6 +124,7 @@ CONFIGS=configs/reference_joint/seed42
 - [计划和复现命令](docs/disc_text_alignment_plan_20261215.md)对应 `for_next` 10% 研究。先用 `tools/prepare_disc_alignment.py` 在新目录生成 `targets.json`、`preflight.json` 和各组配置。O 使用正确等级，O-shuffle 在同节段、有无掩膜各自的病例池内错排。分级属于额外的训练监督。
 - 在独立 tmux 会话中用 `scripts/run_disc_alignment.py --study "$STUDY" --gpus 1 3 0` 启动，按显卡占用替换编号。队列按 B、O、O-shuffle 顺序分配显卡，第 1,720 步暂停核对并自动续训，PID 会变化。不要把这次暂停当作完成，不要另起单臂重复训练。
 - 进度见 `$STUDY/queue.log`、`$STUDY/logs/<臂>.log` 和 `$STUDY/pct10/<臂>/status.json`。阶段判定见 `$STUDY/reports/gate_*.json`。O 通过后才运行 M，后续 G、R 逐关决定。恢复队列时保留原配置、源码和分级表，确认原队列已退出后使用相同入口。部署仍只需原分割网络和冻结 A。
+- [seed 42 首批结果](docs/disc_text_alignment_plan_20261215.md#6-第一批结果)位于 `outputs/disc_alignment_pct10_s42_20261215/`。B、O、O-shuffle 均完成 17,200 步。`reports/gate_O.json` 的 `passed=false` 表示队列按计划结束，M、G、R 只有预生成的配置，无需补训。
 
 ### 单卷推理
 
