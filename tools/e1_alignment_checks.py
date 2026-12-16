@@ -1316,6 +1316,15 @@ def log_compare(entry, values, fields):
     return [f for f in fields if f in values and (f not in entry or entry[f] != values[f])]
 
 
+def expected_split(cfg, split):
+    """split.json as engine.run_experiment writes it: the disc-alignment arms add one entry after the
+    DiscAlignment head is built (DiscAlignment itself reads the split without it)."""
+    if cfg.disc_alignment == "none":
+        return split
+    return dict(split, disc_alignment=dict(arm=cfg.disc_alignment, targets_sha256=cfg.disc_targets_sha256,
+                                           levels=[1, 2, 3, 4, 5], train_only=True))
+
+
 def replay_epoch(run, start, per_epoch, args, device):
     """Replay the batches from checkpoint step `start` to the end of its epoch (or --batches).
 
@@ -1338,7 +1347,7 @@ def replay_epoch(run, start, per_epoch, args, device):
         raise ValueError(f"{checkpoint}: step {payload['step']} != {start}")
     seed_everything(cfg)
     training, sampler, split = build_training_data(cfg)
-    if split != json.loads((run / "split.json").read_text()):
+    if expected_split(cfg, split) != json.loads((run / "split.json").read_text()):
         raise ValueError(f"{run}: training split differs from split.json")
     if len(sampler) != per_epoch:
         raise ValueError("steps_per_epoch differs between arms")
