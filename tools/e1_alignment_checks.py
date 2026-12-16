@@ -1,4 +1,4 @@
-"""Zero-training checks C0-C5 for the E1 disc-alignment study (B / O / O-shuffle).
+"""Zero-training checks C0-C6 for the E1 disc-alignment study (B / O / O-shuffle).
 
 Nothing here trains or updates a network. Valid and train cases only; never the test split.
 
@@ -10,6 +10,7 @@ Nothing here trains or updates a network. Valid and train cases only; never the 
     python tools/e1_alignment_checks.py boundary    --study "$STUDY" --geometry-manifest "$MANIFEST" --device cuda:0
     python tools/e1_alignment_checks.py stages      --study "$STUDY" --geometry-manifest "$MANIFEST" --device cuda:0
     python tools/e1_alignment_checks.py train       --study "$STUDY" --geometry-manifest "$MANIFEST" --device cuda:0
+    python tools/e1_alignment_checks.py pseudo      --study "$STUDY" --device cuda:0
 
 Arms default to B O O-shuffle under <study>/pct<budget>/; the first arm is the reference.
 Every difference is "arm minus reference", case-paired; [low, high] = case bootstrap 95% interval
@@ -48,6 +49,21 @@ train (C3)       last.pt on the labelled training cases (+ the 224 round-trip ce
                  adds the unlabelled training cases, whose hidden labels are read for this diagnosis only.
                  Pre-set reading: labelled contour difference >= -0.1 -> no gap where the supervised
                  gradient acts; a reference contour within 1 point of the ceiling -> low sensitivity.
+pseudo (C6)      Training pseudo labels against the hidden labels of the unlabelled slices on the training 224
+                 grid (diagnosis only). Per stage (epochs 40 60 80 120 180 200) the checkpoint's model,
+                 optimizer and torch RNG are restored and the run's own train_step is executed again on that
+                 epoch's batches (in memory; nothing is written back). Before each step the EMA teacher's pseudo
+                 labels are rebuilt as reference_step.py builds them (weak view, F1 tissue anchor, CutMix
+                 routing, foreground p >= confidence, background p >= background_confidence), and every step is
+                 compared with metrics.jsonl (loss, gradient norm, per-class predicted / selected counts,
+                 reference slices). The final checkpoint and --frozen keep one teacher: only the first batch is
+                 then exact. Counts before the filter, after confidence, after the anchor and after both, in
+                 the image, the GT disc/background band and the any-class band (--band-px); wrong pixels by
+                 type; wrong pixels with p >= .95 / .99; loss-weighted error; precision at the reference arm's
+                 selected count (matched coverage); purity of the disc-alignment regions.
+                 Pre-set reading: disc-band error of the selected pixels and wrong p >= .95 selected pixels per
+                 image both higher (lower bound > 0) at epochs 60 and 80 -> more confident wrong feedback at
+                 the reversal; then matched precision lower -> teacher ranking, else the threshold.
 
 Writes <study>/evaluation/e1_checks/<name>.md and .json (per-checkpoint caches under
 e1_checks/cache/). The thresholds are those of the 2026-12-16 review and are not tuned here.
@@ -1130,6 +1146,577 @@ def command_train(args):
     write_report(out, f"c3_train_{args.checkpoint}", lines, result)
 
 
+# ------------------------------------------------------ C6 pseudo-label errors ---
+
+PSEUDO_SETS = ("all", "confident", "anchored", "selected")
+PSEUDO_REGIONS = ("image", "disc_band", "any_band")
+PSEUDO_COUNTS = ("pixels", "wrong", "bg_as_fg", "fg_as_bg", "wrong_tissue", "wrong_level", "bg_as_disc",
+                 "disc_as_bg", "disc_level", "pred_disc", "gt_disc", "weight", "weighted_wrong",
+                 "wrong_c95", "wrong_c99", "pred_fg")
+RANK_REGIONS = ("image", "disc_band")
+Z_LOW, Z_HIGH, Z_BINS = -0.5, 12.0, 2500
+PURITY_FIELDS = ("pixels", "correct", "background", "other_disc")
+LOG_STRICT = ("loss", "supervised_s1", "unsupervised_s1", "grad_norm_s1", "predicted_pixels_per_class_s1",
+              "selected_pixels_per_class_s1", "reference_names", "reference_indices")
+LOG_TEACHER = ("predicted_pixels_per_class_s1", "selected_pixels_per_class_s1", "reference_names",
+               "anchor_excluded_selected_pixels_per_class")
+C6_VERSION = 1
+FAMILY_TABLE = (0,) + (1,) * 9 + (2,) + (3,) * 9     # = levelkey.data.tissue_anchor.FAMILY (unit-tested)
+
+
+def base_dataset(dataset):
+    """The SpiderSliceDataset under the reference / tissue-anchor wrappers."""
+    from levelkey.data.dataset import SpiderSliceDataset
+    for _ in range(8):
+        if isinstance(dataset, SpiderSliceDataset):
+            return dataset
+        fields = vars(dataset)
+        dataset = fields.get("inner", fields.get("base"))
+    raise ValueError("Could not find the slice dataset under the training wrappers")
+
+
+def hidden_label(base, index):
+    """The label the training grid would carry for slice `index` if it were labelled: 224 nearest resize, then
+    the sample's own affine (SeedSequence(seed, epoch, index), so the same geometry as its image)."""
+    import torch
+    import torch.nn.functional as F
+    from levelkey.data.dataset import _read_transposed
+    label = _read_transposed(base.root / "label" / base.names[index], torch.long)
+    label = F.interpolate(label[None, None].float(), size=base.image_size, mode="nearest")[0, 0].long()
+    if base.augment:
+        _, label = base._geometry(torch.zeros(1, *base.image_size), label, index)
+    return label
+
+
+def interface_bands(gt, radius):
+    """gt (N, H, W) int -> (disc_band, any_band) bool, Chebyshev radius in grid pixels.
+    disc_band: GT disc pixels within `radius` of GT background and GT background within `radius` of GT disc.
+    any_band: pixels whose (2r+1)^2 window holds more than one GT class."""
+    import torch
+    import torch.nn.functional as F
+    gt = torch.as_tensor(gt)
+    if radius < 1:
+        raise ValueError("radius must be >= 1 pixel")
+    k = 2 * radius + 1
+    dilate = lambda m: F.max_pool2d(m[:, None].float(), k, 1, radius)[:, 0] > 0
+    disc, bg = gt >= DISC_FIRST, gt == 0
+    disc_band = (disc & dilate(bg)) | (bg & dilate(disc))
+    g = gt[:, None].float()
+    high = F.max_pool2d(g, k, 1, radius)[:, 0]
+    low = -F.max_pool2d(-g, k, 1, radius)[:, 0]
+    return disc_band, high != low
+
+
+def route(values, donor, mask):
+    """CutMix routing of per-pixel values (N, H, W): the mixed-in rectangle takes the donor sample's values."""
+    import torch
+    return torch.where(mask[:, 0] > 0, values[donor], values)
+
+
+def rank_bins(neg_logp):
+    """Certainty score z = -log10(-log p_max) (p_max = teacher argmax probability, float64) -> histogram bin."""
+    z = -np.log10(np.clip(neg_logp, 1e-300, None))
+    return np.clip(((z - Z_LOW) / (Z_HIGH - Z_LOW) * Z_BINS).astype(np.int64), 0, Z_BINS - 1)
+
+
+def pseudo_statistics(label, certainty, gt, keep, bands, neg_logp, source, n, cfg):
+    """Counts per source sample of the pixels that enter (or are kept out of) the pseudo-label loss.
+
+    All arrays are after CutMix routing (N, H, W); `source` = the sample each pixel came from.
+    Returns counts (n, sets, regions, quantities) and rank histogram (n, rank regions, fg, wrong, bins)."""
+    label, gt, source = (np.asarray(x, np.int64) for x in (label, gt, source))
+    certainty = np.asarray(certainty)
+    keep = np.asarray(keep, bool)
+    family = np.asarray(FAMILY_TABLE)
+    fg = label != 0
+    gate = np.where(fg, certainty >= cfg.confidence, certainty >= cfg.background_confidence)
+    sets = (np.ones_like(fg), gate, keep, gate & keep)
+    wrong = label != gt
+    gt_fg = gt != 0
+    weight = np.where(fg, 1.0, cfg.background_weight)
+    quantities = (np.ones_like(fg), wrong, (gt == 0) & fg, gt_fg & ~fg,
+                  gt_fg & fg & (family[label] != family[gt]), gt_fg & fg & (family[label] == family[gt]) & wrong,
+                  (gt == 0) & (label >= DISC_FIRST), (gt >= DISC_FIRST) & (label == 0),
+                  (gt >= DISC_FIRST) & (label >= DISC_FIRST) & wrong, label >= DISC_FIRST, gt >= DISC_FIRST,
+                  weight, weight * wrong, wrong & (certainty >= 0.95), wrong & (certainty >= 0.99), fg)
+    regions = (np.ones_like(fg),) + tuple(np.asarray(b, bool) for b in bands)
+    counts = np.zeros((n, len(PSEUDO_SETS), len(PSEUDO_REGIONS), len(PSEUDO_COUNTS)))
+    for s, chosen in enumerate(sets):
+        for r, region in enumerate(regions):
+            m = chosen & region
+            for q, values in enumerate(quantities):
+                counts[:, s, r, q] = np.bincount(source[m], weights=values[m].astype(float), minlength=n)[:n]
+    bins = rank_bins(np.asarray(neg_logp))
+    histogram = np.zeros((n, len(RANK_REGIONS), 2, 2, Z_BINS), np.int64)
+    for r, region in enumerate(regions[:len(RANK_REGIONS)]):
+        m = keep & region
+        index = ((source[m] * 2 + fg[m]) * 2 + wrong[m]) * Z_BINS + bins[m]
+        histogram[:, r] = np.bincount(index, minlength=n * 4 * Z_BINS).reshape(n, 2, 2, Z_BINS)
+    return counts, histogram
+
+
+def region_purity(teacher, anchor_disc, gt, min_pixels=64):
+    """Disc-alignment regions (teacher class 11+k >= .80 & anchor_disc slot k, >= min_pixels): pixels whose GT is
+    that disc / background / another disc, per sample. Grade availability is not applied here."""
+    region = (np.asarray(teacher)[:, DISC_FIRST:DISC_FIRST + 5] >= 0.80) & np.asarray(anchor_disc, bool)
+    gt = np.asarray(gt)
+    out = np.zeros((len(gt), len(PURITY_FIELDS)))
+    for i in range(len(gt)):
+        for k in range(5):
+            m = region[i, k]
+            if m.sum() < min_pixels:
+                continue
+            g = gt[i][m]
+            out[i] += (m.sum(), (g == DISC_FIRST + k).sum(), (g == 0).sum(),
+                       ((g >= DISC_FIRST) & (g != DISC_FIRST + k)).sum())
+    return out
+
+
+def mirror_pseudo_labels(teacher_network, batch, cfg, device, step):
+    """The pseudo-label path of levelkey/training/reference_step.py, without the student."""
+    import torch
+    from levelkey.data.tissue_anchor import anchor_keep, route_keep
+    from levelkey.training.augment import aligned_cutmix
+    if cfg.pseudo_ruler != "none":
+        raise ValueError("C6 mirrors pseudo_ruler=none only")
+    labeled = batch["is_labeled"].bool()
+    unlabeled = (~labeled).to(device)
+    image = batch["image"].to(device)
+    reference = {k: batch["reference_" + k].to(device) for k in ("image", "probabilities", "si", "valid")}
+    if cfg.reference_sources in ("neighbors", "case_neighbors"):
+        for k in ("neighbor_image", "neighbor_probabilities", "neighbor_valid"):
+            reference[k] = batch["reference_" + k].to(device)
+    with torch.no_grad():
+        logits = teacher_network(image[unlabeled], reference={k: v[unlabeled] for k, v in reference.items()})
+        target = logits.softmax(1)
+        neg_logp = -logits.double().log_softmax(1).max(1).values
+        keep, anchor_metrics = None, {}
+        if cfg.pseudo_anchor != "none":
+            keep, anchor_metrics = anchor_keep(target, batch["anchor_tissue"].to(device)[unlabeled], cfg)
+    seed = cfg.seed + step * 104729
+    _, mixed, donor, mask = aligned_cutmix(image[unlabeled], target, seed + 17, cfg.cutmix_probability,
+                                           return_routing=True)
+    keep_routed = (torch.ones(mixed.shape[0], *mixed.shape[2:], dtype=torch.bool, device=device) if keep is None
+                   else route_keep(keep, donor, mask))
+    certainty, label = mixed.max(1)
+    fg = label != 0
+    selected = torch.where(fg, certainty >= cfg.confidence, certainty >= cfg.background_confidence) & keep_routed
+    per_class = lambda m: [int((label[m] == c).sum()) for c in range(mixed.shape[1])]
+    counts = {"predicted_pixels_per_class_s1": per_class(torch.ones_like(fg)),
+              "selected_pixels_per_class_s1": per_class(selected)}
+    if anchor_metrics:
+        counts["anchor_excluded_selected_pixels_per_class"] = anchor_metrics["anchor_excluded_selected_pixels_per_class"]
+    return dict(target=target, mixed=mixed, label=label, certainty=certainty, keep=keep_routed, donor=donor,
+                mask=mask, neg_logp=route(neg_logp, donor, mask), counts=counts, mixed_step=bool(mask.any()))
+
+
+def log_compare(entry, values, fields):
+    if entry is None:
+        return ["<no log line>"]
+    return [f for f in fields if f in values and (f not in entry or entry[f] != values[f])]
+
+
+def replay_epoch(run, start, per_epoch, args, device):
+    """Replay the batches from checkpoint step `start` to the end of its epoch (or --batches).
+
+    Default: the run's own train_step is executed again from the checkpoint's model, optimizer and torch RNG
+    (as engine.run_experiment resumes), so each batch is pseudo-labelled by exactly the EMA teacher of that
+    training step; every step is compared with metrics.jsonl. Nothing is written back to the run.
+    --frozen, or a checkpoint at the final step, keeps the checkpoint teacher for all batches."""
+    import torch
+    from torch.utils.data import DataLoader
+    from levelkey.config import ExperimentConfig
+    from levelkey.data.dataset import _case_id, build_training_data
+    from levelkey.data.tissue_anchor import TissueAnchorDataset
+    from levelkey.models.unet import StudentTeacherSystem
+    from levelkey.training.engine import make_optimizer, train_step
+    from levelkey.utils import file_hash, seed_everything
+    checkpoint = resolve_checkpoint(run, step=start)
+    payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    cfg = ExperimentConfig.from_dict(payload["config"]).validate()
+    if payload["step"] != start:
+        raise ValueError(f"{checkpoint}: step {payload['step']} != {start}")
+    seed_everything(cfg)
+    training, sampler, split = build_training_data(cfg)
+    if split != json.loads((run / "split.json").read_text()):
+        raise ValueError(f"{run}: training split differs from split.json")
+    if len(sampler) != per_epoch:
+        raise ValueError("steps_per_epoch differs between arms")
+    base = base_dataset(training)
+    index_of = {name: i for i, name in enumerate(base.names)}
+    if isinstance(training, TissueAnchorDataset):
+        training.disc_alignment = True        # adds anchor_disc for the purity table; other fields unchanged
+    model = StudentTeacherSystem(cfg).to(device)
+    model.load_state_dict(payload["model"], strict=True)
+    replaying = not args.frozen and start < cfg.max_steps
+    optimizer = alignment = None
+    if replaying:
+        optimizer = make_optimizer(model, cfg)
+        if cfg.disc_alignment != "none":
+            from levelkey.training.disc_alignment import DiscAlignment
+            alignment = DiscAlignment(cfg, split, device)
+            optimizer.add_param_group({"params": alignment.head.parameters()})
+            alignment.head.load_state_dict(payload["disc_head"], strict=True)
+            alignment.empty_steps = payload["disc_empty_steps"]
+        optimizer.load_state_dict(payload["optimizer"])
+        torch.set_rng_state(payload["torch_rng"].cpu())
+    del payload
+    log, _ = read_train_log(run)
+    epoch, offset = divmod(start, per_epoch)
+    training.set_epoch(epoch)
+    sampler.set_epoch(epoch)
+    loader = DataLoader(training, batch_sampler=sampler, num_workers=0,
+                        generator=torch.Generator().manual_seed(cfg.seed + epoch))
+    cases, images, counts, histograms, purity = [], {}, {}, {}, {}
+    fidelity = {"mode": "replay" if replaying else "frozen", "steps": [], "first_mismatch": None,
+                "mirror_mismatches": 0}
+    names_trace = []
+    replayed = 0
+    for b, batch in enumerate(loader):
+        if b < offset:
+            continue
+        if args.batches and replayed >= args.batches:
+            break
+        step = start + replayed
+        labeled = batch["is_labeled"].bool()
+        names = list(batch["file_name"])
+        names_trace.append(names)
+        gt_all = torch.stack([hidden_label(base, index_of[n]) for n in names])
+        if not torch.equal(gt_all[labeled], batch["label"][labeled]):
+            raise AssertionError(f"step {step + 1}: hidden-label path differs from the batch's labelled targets")
+        mirror = mirror_pseudo_labels(model.teachers[0], batch, cfg, device, step)
+        gt = gt_all[~labeled]
+        disc_band, any_band = interface_bands(gt, args.band_px)
+        cpu = lambda t: t.detach().cpu()
+        donor, mask = cpu(mirror["donor"]), cpu(mirror["mask"])
+        source = route(torch.arange(len(gt))[:, None, None].expand_as(gt), donor, mask)
+        c, h = pseudo_statistics(cpu(mirror["label"]).numpy(), cpu(mirror["certainty"]).numpy(),
+                                 route(gt, donor, mask).numpy(), cpu(mirror["keep"]).numpy(),
+                                 (route(disc_band, donor, mask).numpy(), route(any_band, donor, mask).numpy()),
+                                 cpu(mirror["neg_logp"]).numpy(), source.numpy(), len(gt), cfg)
+        p = (region_purity(cpu(mirror["target"]).numpy(), batch["anchor_disc"][~labeled].numpy(), gt.numpy())
+             if "anchor_disc" in batch and not mirror["mixed_step"] else np.zeros((len(gt), len(PURITY_FIELDS))))
+        for i, name in enumerate(n for n, l in zip(names, labeled.tolist()) if not l):
+            case = _case_id(name)
+            if case not in counts:
+                cases.append(case)
+                counts[case] = np.zeros(c.shape[1:])
+                histograms[case] = np.zeros(h.shape[1:], np.int64)
+                purity[case] = np.zeros(len(PURITY_FIELDS))
+                images[case] = 0
+            counts[case] += c[i]
+            histograms[case] += h[i]
+            purity[case] += p[i]
+            images[case] += 1
+        entry = log.get(step + 1)
+        record = {"step": step + 1, "mixed": mirror["mixed_step"]}
+        if replaying:
+            lr = cfg.base_lr * (1 - step / cfg.max_steps) ** 0.9
+            for group in optimizer.param_groups:
+                group["lr"] = lr
+            metrics = train_step(model, optimizer, batch, cfg, device, step, alignment)
+            mirror_bad = log_compare(metrics, mirror["counts"], LOG_TEACHER)
+            if mirror_bad:
+                fidelity["mirror_mismatches"] += 1
+                raise AssertionError(f"step {step + 1}: C6 pseudo-label mirror differs from train_step in {mirror_bad}")
+            record["log_mismatch"] = log_compare(entry, metrics, LOG_STRICT + ("anchor_excluded_selected_pixels_per_class",))
+        else:
+            values = dict(mirror["counts"], reference_names=list(batch["reference_name"]))
+            record["log_mismatch"] = log_compare(entry, values, LOG_TEACHER)
+            record["teacher_exact"] = replayed == 0
+        if record["log_mismatch"] and fidelity["first_mismatch"] is None:
+            fidelity["first_mismatch"] = record
+        fidelity["steps"].append(record)
+        replayed += 1
+    if not replayed:
+        raise ValueError(f"{run}: no batches replayed from step {start}")
+    end = start + replayed
+    fidelity["end_step"] = end
+    fidelity["steps_matching_log"] = sum(not r["log_mismatch"] for r in fidelity["steps"])
+    fidelity["first_batch_matches_log"] = not fidelity["steps"][0]["log_mismatch"]
+    if replaying and (run / f"step_{end}.pt").exists():
+        saved = torch.load(run / f"step_{end}.pt", map_location="cpu", weights_only=True)["model"]
+        state = model.state_dict()
+        fidelity["end_checkpoint_identical"] = all(torch.equal(state[k].cpu(), saved[k]) for k in saved)
+    import hashlib
+    trace = hashlib.sha256(json.dumps(names_trace).encode()).hexdigest()
+    return {"checkpoint": str(checkpoint), "checkpoint_sha256": file_hash(checkpoint), "epoch": epoch,
+            "start_step": start, "batches": replayed, "names_sha256": trace, "fidelity": fidelity,
+            "strict": replaying and fidelity["steps_matching_log"] == replayed,
+            "cases": cases, "images": images, "counts": counts, "histograms": histograms, "purity": purity}
+
+
+def cached_replay(out, arm, run, start, per_epoch, args, device):
+    import torch
+    from levelkey.utils import file_hash
+    directory = out / "cache" / "pseudo" / arm
+    directory.mkdir(parents=True, exist_ok=True)
+    stem = directory / f"step_{start}_r{args.band_px}_b{args.batches or 0}_{'frozen' if args.frozen else 'replay'}"
+    checkpoint_sha = file_hash(resolve_checkpoint(run, step=start))
+    meta = cached(stem.with_suffix(".json"), checkpoint_sha)
+    if meta is not None and meta.get("version") == C6_VERSION and stem.with_suffix(".npz").exists():
+        arrays = np.load(stem.with_suffix(".npz"))
+        cases = meta["cases"]
+        meta["counts"] = dict(zip(cases, arrays["counts"]))
+        meta["histograms"] = dict(zip(cases, arrays["histograms"]))
+        meta["purity"] = dict(zip(cases, arrays["purity"]))
+        return meta
+    result = replay_epoch(run, start, per_epoch, args, device)
+    cases = result["cases"]
+    np.savez_compressed(stem.with_suffix(".npz"), counts=np.stack([result["counts"][c] for c in cases]),
+                        histograms=np.stack([result["histograms"][c] for c in cases]),
+                        purity=np.stack([result["purity"][c] for c in cases]))
+    meta = {k: v for k, v in result.items() if k not in ("counts", "histograms", "purity")}
+    stem.with_suffix(".json").write_text(json.dumps(dict(meta, version=C6_VERSION), indent=1))
+    torch.cuda.empty_cache() if torch.cuda.is_available() else None
+    return result
+
+
+def ratio_difference(num_a, den_a, num_b, den_b, draws=10000, seed=0):
+    """(sum num_b / sum den_b) - (sum num_a / sum den_a) over the same cases; case-bootstrap 95% interval."""
+    arrays = [np.asarray(x, float) for x in (num_a, den_a, num_b, den_b)]
+    n = len(arrays[0])
+    point = lambda na, da, nb, db: nb / db - na / da
+    if n == 0 or arrays[1].sum() == 0 or arrays[3].sum() == 0:
+        return {"mean": None, "ci": [None, None], "n": n}
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mean = point(*(x.sum() for x in arrays))
+        if n < 2:
+            return {"mean": float(mean), "ci": [float(mean), float(mean)], "n": n}
+        idx = np.random.default_rng(seed).integers(0, n, (draws, n))
+        sums = [x[idx].sum(1) for x in arrays]
+        values = point(*sums)
+    values = values[np.isfinite(values)]
+    low, high = np.percentile(values, [2.5, 97.5]) if len(values) else (np.nan, np.nan)
+    return {"mean": float(mean), "ci": [float(low), float(high)], "n": n}
+
+
+def matched_counts(histogram, budget):
+    """Per-case (kept, wrong) at a global certainty threshold that keeps `budget` pixels in total.
+
+    histogram (cases, 2 [right, wrong], bins). Pixels are taken from the most certain bin down; the threshold bin
+    is taken fractionally (expected value under random tie-breaking)."""
+    h = np.asarray(histogram, float)
+    total = h.sum((0, 1))
+    above = np.cumsum(total[::-1])[::-1]          # pixels in bins >= b
+    if budget <= 0 or total.sum() == 0:
+        return np.zeros(len(h)), np.zeros(len(h)), 0.0
+    budget = min(budget, total.sum())
+    candidates = np.nonzero(above >= budget)[0]
+    b = int(candidates[-1])                        # highest bin whose cumulative count reaches the budget
+    strictly_above = above[b] - total[b]
+    fraction = (budget - strictly_above) / total[b] if total[b] else 0.0
+    kept = h[:, :, b + 1:].sum((1, 2)) + fraction * h[:, :, b].sum(1)
+    wrong = h[:, 1, b + 1:].sum(1) + fraction * h[:, 1, b]
+    return kept, wrong, float(fraction)
+
+
+def scaled(entry, factor):
+    if entry["mean"] is None:
+        return dict(entry)
+    return {"mean": factor * entry["mean"], "ci": [factor * v for v in entry["ci"]], "n": entry["n"]}
+
+
+def pseudo_metric(counts, images, key):
+    """(numerator, denominator) per case for a named C6 metric."""
+    S = {s: i for i, s in enumerate(PSEUDO_SETS)}
+    R = {r: i for i, r in enumerate(PSEUDO_REGIONS)}
+    Q = {q: i for i, q in enumerate(PSEUDO_COUNTS)}
+    c = lambda s, r, q: counts[:, S[s], R[r], Q[q]]
+    table = {
+        "coverage": (c("selected", "image", "pixels"), c("all", "image", "pixels")),
+        "coverage_disc_band": (c("selected", "disc_band", "pixels"), c("all", "disc_band", "pixels")),
+        "error_before": (c("all", "image", "wrong"), c("all", "image", "pixels")),
+        "error_confident": (c("confident", "image", "wrong"), c("confident", "image", "pixels")),
+        "error_selected": (c("selected", "image", "wrong"), c("selected", "image", "pixels")),
+        "disc_band_error_before": (c("all", "disc_band", "wrong"), c("all", "disc_band", "pixels")),
+        "disc_band_error_selected": (c("selected", "disc_band", "wrong"), c("selected", "disc_band", "pixels")),
+        "any_band_error_before": (c("all", "any_band", "wrong"), c("all", "any_band", "pixels")),
+        "any_band_error_selected": (c("selected", "any_band", "wrong"), c("selected", "any_band", "pixels")),
+        "wrong_selected_per_image": (c("selected", "image", "wrong"), images),
+        "wrong_c95_selected_per_image": (c("selected", "image", "wrong_c95"), images),
+        "wrong_c99_selected_per_image": (c("selected", "image", "wrong_c99"), images),
+        "bg_as_disc_selected_per_image": (c("selected", "image", "bg_as_disc"), images),
+        "disc_as_bg_selected_per_image": (c("selected", "image", "disc_as_bg"), images),
+        "disc_level_selected_per_image": (c("selected", "image", "disc_level"), images),
+        "wrong_level_selected_per_image": (c("selected", "image", "wrong_level"), images),
+        "weighted_error_selected": (c("selected", "image", "weighted_wrong"), c("selected", "image", "weight")),
+        "errors_removed": (c("all", "image", "wrong") - c("selected", "image", "wrong"), c("all", "image", "wrong")),
+        "removal_precision": (c("all", "image", "wrong") - c("selected", "image", "wrong"),
+                              c("all", "image", "pixels") - c("selected", "image", "pixels")),
+    }
+    return table[key]
+
+
+C6_ROWS = (("coverage", 100, "coverage %"), ("coverage_disc_band", 100, "disc-band coverage %"),
+           ("error_before", 100, "error before filter %"), ("error_confident", 100, "error after confidence %"),
+           ("error_selected", 100, "error after filter %"),
+           ("disc_band_error_before", 100, "disc-band error before %"),
+           ("disc_band_error_selected", 100, "disc-band error after %"),
+           ("any_band_error_selected", 100, "any-boundary error after %"),
+           ("wrong_selected_per_image", 1, "wrong selected px / image"),
+           ("wrong_c95_selected_per_image", 1, "wrong selected px with p>=.95 / image"),
+           ("wrong_c99_selected_per_image", 1, "wrong selected px with p>=.99 / image"),
+           ("bg_as_disc_selected_per_image", 1, "selected bg->disc px / image"),
+           ("disc_as_bg_selected_per_image", 1, "selected disc->bg px / image"),
+           ("disc_level_selected_per_image", 1, "selected disc wrong-level px / image"),
+           ("weighted_error_selected", 100, "loss-weighted error %"),
+           ("errors_removed", 100, "errors removed by the filter %"),
+           ("removal_precision", 100, "wrong among removed px %"))
+C6_PRIMARY = ("disc_band_error_selected", "wrong_c95_selected_per_image")
+
+
+def read_pseudo(differences, epochs=(60, 80)):
+    """Pre-set reading for one arm: both primary differences > 0 (lower bound) at every reversal epoch present."""
+    present = [e for e in epochs if str(e) in differences]
+    lower = lambda e, k: differences[str(e)][k]["ci"][0]
+    up = bool(present) and all(lower(e, k) is not None and lower(e, k) > 0 for e in present for k in C6_PRIMARY)
+    if not up:
+        return {"feedback_errors_up": False, "epochs": present, "mechanism": None}
+    matched = [differences[str(e)]["matched_fg_precision_disc_band"]["ci"] for e in present]
+    ranking = all(high is not None and high < 0 for _, high in matched)
+    return {"feedback_errors_up": True, "epochs": present,
+            "mechanism": "ranking" if ranking else "threshold"}
+
+
+def command_pseudo(args):
+    from levelkey.utils import resolve_device
+    study = args.study.resolve()
+    runs = arm_runs(study, args.budget, args.arms)
+    device = resolve_device(args.device)
+    reference = args.arms[0]
+    out = output_dir(study)
+    per_epoch = json.loads((runs[reference] / "split.json").read_text())["steps_per_epoch"]
+    stages = ([(step / per_epoch, step) for step in args.steps] if args.steps
+              else [(epoch, epoch * per_epoch) for epoch in args.epochs])
+    stages = [(int(e) if float(e).is_integer() else round(e, 2), s) for e, s in stages]
+    data = {(arm, e): cached_replay(out, arm, run, s, per_epoch, args, device)
+            for e, s in stages for arm, run in runs.items()}
+    result = {"reference": reference, "band_px": args.band_px, "steps_per_epoch": per_epoch, "stages": [],
+              "arms": {}, "differences": {}, "reading": {}}
+    lines = [f"# C6 training pseudo labels against hidden labels (pct{args.budget}, 224 grid)", "",
+             "Per stage: the batches of the epoch that starts at the checkpoint, pseudo-labelled by the EMA teacher "
+             "exactly as reference_step.py does (weak view, softmax, F1 tissue anchor, CutMix routing, foreground "
+             f"p >= confidence / background p >= background_confidence). GT = the unlabelled slice's hidden label on "
+             f"the same 224 grid and affine (diagnosis only). Bands: radius {args.band_px} grid px. Ratios pool "
+             "pixels over cases; Δ = arm - reference, case-bootstrap 95% interval.", ""]
+    for epoch, step in stages:
+        ref = data[(reference, epoch)]
+        for arm in args.arms[1:]:
+            if data[(arm, epoch)]["names_sha256"] != ref["names_sha256"]:
+                raise ValueError(f"{arm} epoch {epoch}: batches differ from {reference}")
+        cases = ref["cases"]
+        stage = {"epoch": epoch, "step": step, "batches": ref["batches"], "cases": len(cases),
+                 "images": int(sum(ref["images"].values())),
+                 "fidelity": {arm: {k: data[(arm, epoch)]["fidelity"].get(k) for k in
+                                    ("mode", "steps_matching_log", "first_batch_matches_log", "first_mismatch",
+                                     "end_checkpoint_identical")}
+                              | {"strict": data[(arm, epoch)]["strict"], "batches": data[(arm, epoch)]["batches"]}
+                              for arm in args.arms}}
+        result["stages"].append(stage)
+        stacked = {arm: (np.stack([data[(arm, epoch)]["counts"][c] for c in cases]),
+                         np.array([data[(arm, epoch)]["images"][c] for c in cases], float),
+                         np.stack([data[(arm, epoch)]["histograms"][c] for c in cases]),
+                         np.stack([data[(arm, epoch)]["purity"][c] for c in cases])) for arm in args.arms}
+        per_arm = {}
+        for arm in args.arms:
+            counts, images, histogram, purity = stacked[arm]
+            row = {}
+            for key, scale, _ in C6_ROWS:
+                num, den = pseudo_metric(counts, images, key)
+                row[key] = float(scale * num.sum() / den.sum()) if den.sum() else None
+            row["purity"] = float(100 * purity[:, 1].sum() / purity[:, 0].sum()) if purity[:, 0].sum() else None
+            row["purity_background"] = float(100 * purity[:, 2].sum() / purity[:, 0].sum()) if purity[:, 0].sum() else None
+            per_arm[arm] = row
+        # Matched coverage: each arm's most certain kept pixels, as many as the reference arm selected.
+        matched = {}
+        for r_name in RANK_REGIONS:
+            for fg_flag, fg_name in ((1, "fg"), (0, "bg")):
+                key = f"matched_{fg_name}_precision_{r_name}"
+                budget = selected_split(stacked[reference][0], r_name)[fg_name]
+                for arm in args.arms:
+                    hist = stacked[arm][2][:, RANK_REGIONS.index(r_name), fg_flag]
+                    kept, wrong, fraction = matched_counts(hist, budget)
+                    matched.setdefault(arm, {})[key] = (kept - wrong, kept, fraction)
+                    per_arm[arm][key] = float(100 * (kept - wrong).sum() / kept.sum()) if kept.sum() else None
+        result["arms"][str(epoch)] = per_arm
+        result.setdefault("matched_budget", {})[str(epoch)] = {
+            r: selected_split(stacked[reference][0], r) for r in RANK_REGIONS}
+        lines += [f"## Epoch {epoch} (step {step}; {stage['batches']} batches, {stage['images']} unlabelled images, "
+                  f"{stage['cases']} cases)", "",
+                  "Replay fidelity: " + "; ".join(
+                      f"{arm} {f['mode']} {f['steps_matching_log']}/{f['batches']} steps == metrics.jsonl"
+                      + (" (STRICT)" if f["strict"] else
+                         " (final checkpoint: no later training step, no log line)"
+                         if f["mode"] == "frozen" and (f["first_mismatch"] or {}).get("log_mismatch") == ["<no log line>"]
+                         else f", first batch == log: {f['first_batch_matches_log']}" if f["mode"] == "frozen" else "")
+                      + ("" if f.get("end_checkpoint_identical") is None else
+                         f", end weights == next checkpoint: {f['end_checkpoint_identical']}")
+                      for arm, f in stage["fidelity"].items()), "",
+                  "| metric | " + " | ".join(args.arms) + " |", "|---|" + "---:|" * len(args.arms)]
+        labels = [(k, label) for k, _, label in C6_ROWS] + [
+            (f"matched_{f}_precision_{r}", f"{f} precision at {reference}'s selected count, {r} %")
+            for r in RANK_REGIONS for f in ("fg", "bg")] + [
+            ("purity", "aux disc-region purity %"), ("purity_background", "aux disc-region background %")]
+        for key, label in labels:
+            lines.append(f"| {label} | " + " | ".join(fmt(per_arm[a].get(key), 3) for a in args.arms) + " |")
+        lines.append("")
+        for arm in args.arms[1:]:
+            diffs = {}
+            ca, ia = stacked[reference][:2]
+            cb, ib = stacked[arm][:2]
+            for key, scale, _ in C6_ROWS:
+                na, da = pseudo_metric(ca, ia, key)
+                nb, db = pseudo_metric(cb, ib, key)
+                d = ratio_difference(na, da, nb, db)
+                diffs[key] = scaled(d, scale)
+            for key in matched[reference]:
+                ra, ka, _ = matched[reference][key]
+                rb, kb, _ = matched[arm][key]
+                d = ratio_difference(ra, ka, rb, kb)
+                diffs[key] = scaled(d, 100)
+            pa, pb = stacked[reference][3], stacked[arm][3]
+            d = ratio_difference(pa[:, 1], pa[:, 0], pb[:, 1], pb[:, 0])
+            diffs["purity"] = scaled(d, 100)
+            result["differences"].setdefault(arm, {})[str(epoch)] = diffs
+        lines += ["| Δ vs " + reference + " | " + " | ".join(args.arms[1:]) + " |",
+                  "|---|" + "---|" * (len(args.arms) - 1)]
+        for key in ("disc_band_error_selected", "wrong_c95_selected_per_image", "error_selected",
+                    "disc_band_error_before", "coverage", "coverage_disc_band", "bg_as_disc_selected_per_image",
+                    "disc_as_bg_selected_per_image", "matched_fg_precision_disc_band", "matched_bg_precision_disc_band",
+                    "matched_fg_precision_image", "purity"):
+            label = dict(labels)[key]
+            lines.append(f"| {label}{' (primary)' if key in C6_PRIMARY else ''} | " + " | ".join(
+                fmt_diff(result["differences"][arm][str(epoch)][key]) for arm in args.arms[1:]) + " |")
+        lines.append("")
+    for arm in args.arms[1:]:
+        reading = read_pseudo(result["differences"][arm])
+        result["reading"][arm] = reading
+        text = (f"Reading {arm}: " + ("no pre-set increase of selected wrong pseudo labels at epochs "
+                                      f"{reading['epochs'] or '60/80 (not run)'}" if not reading["feedback_errors_up"] else
+                "selected disc-band error rate AND wrong p>=.95 pixels per image both higher at epochs "
+                f"{reading['epochs']} -> more confident wrong feedback; "
+                + ("the teacher's ranking is worse too (fg precision at the same count lower): a threshold or "
+                   "calibration change alone cannot remove it" if reading["mechanism"] == "ranking" else
+                   "at the reference's selected count the precision is not lower: the excess comes from where the "
+                   "fixed threshold cuts -> calibration-aware selection is a candidate")) + ".")
+        lines.append(text)
+    lines += ["", "Pre-set reading (2026-12-16): primary = disc-band error rate of the selected pixels and wrong "
+              "selected pixels with p >= .95 per image; both lower bounds > 0 at epochs 60 and 80 -> confident wrong "
+              "feedback rises at the reversal. Matched precision then separates threshold (fixable by selection) from "
+              "ranking. Other rows and stages are descriptive (no multiplicity correction)."]
+    write_report(out, "c6_pseudo_labels", lines, result)
+
+
+def selected_split(counts, region):
+    """Reference arm's selected pixel totals in a region, split by pseudo label foreground / background."""
+    S, R = PSEUDO_SETS.index("selected"), PSEUDO_REGIONS.index(region)
+    Q = PSEUDO_COUNTS.index
+    total = counts[:, S, R, Q("pixels")].sum()
+    fg = counts[:, S, R, Q("pred_fg")].sum()
+    return {"fg": float(fg), "bg": float(total - fg)}
+
+
 # --------------------------------------------------------------------- main ---
 
 def main(argv=None):
@@ -1180,12 +1767,21 @@ def main(argv=None):
     train.add_argument("--include-unlabeled", action="store_true",
                        help="also score the unlabelled training cases against their hidden labels (diagnosis only)")
     train.add_argument("--max-cases", type=int, help="first N cases per group (quick look)")
+    pseudo = sub.add_parser("pseudo", help="C6 training pseudo labels vs hidden labels (replayed training steps)")
+    common(pseudo)
+    pseudo.add_argument("--epochs", type=int, nargs="+", default=[40, 60, 80, 120, 180, 200])
+    pseudo.add_argument("--steps", type=int, nargs="+", help="explicit checkpoint steps instead of --epochs")
+    pseudo.add_argument("--batches", type=int, help="replay only the first N batches of each stage (default: to the "
+                        "end of the epoch)")
+    pseudo.add_argument("--band-px", type=int, default=2, help="boundary band radius in 224-grid pixels")
+    pseudo.add_argument("--frozen", action="store_true", help="keep the checkpoint teacher for every batch (no "
+                        "replayed optimizer steps; only the first batch is then exact)")
     args = parser.parse_args(argv)
     if len(args.arms) < 2:
         parser.error("Need a reference arm and at least one other arm")
     {"logs": command_logs, "trajectory": command_trajectory,
      "calibration": command_calibration, "boundary": command_boundary, "stages": command_stages,
-     "train": command_train}[args.command](args)
+     "train": command_train, "pseudo": command_pseudo}[args.command](args)
 
 
 if __name__ == "__main__":

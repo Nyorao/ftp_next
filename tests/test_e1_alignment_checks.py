@@ -165,3 +165,135 @@ def test_read_boundary():
     assert tool.read_boundary({"auroc": d(0.0, -0.004), "nll": d(0.1, 0.01), "brier": d(0.1, 0.01)}, 0.005)["pattern"]
     assert not tool.read_boundary({"auroc": d(0.0, -0.006), "nll": d(0.1, 0.01), "brier": d(0.1, 0.01)}, 0.005)["pattern"]
     assert not tool.read_boundary({"auroc": d(0.0, 0.0), "nll": d(0.1, -0.01), "brier": d(0.1, 0.01)}, 0.005)["pattern"]
+
+
+# ------------------------------------------------------------------- C6 ---
+
+def test_family_table_matches_tissue_anchor():
+    from levelkey.data.tissue_anchor import FAMILY
+    assert tool.FAMILY_TABLE == tuple(FAMILY)
+
+
+def test_interface_bands_brute_force():
+    rng = np.random.default_rng(3)
+    gt = rng.choice([0, 0, 0, 5, 10, 11, 12], size=(2, 9, 11))
+    for radius in (1, 2):
+        disc, anyb = (b.numpy() for b in tool.interface_bands(gt, radius))
+        for n, i, j in np.ndindex(gt.shape):
+            window = gt[n, max(0, i - radius):i + radius + 1, max(0, j - radius):j + radius + 1]
+            g = gt[n, i, j]
+            want_disc = (g >= 11 and (window == 0).any()) or (g == 0 and (window >= 11).any())
+            assert disc[n, i, j] == want_disc
+            assert anyb[n, i, j] == (len(np.unique(window)) > 1)
+
+
+def test_route_follows_cutmix():
+    import torch
+    values = torch.arange(2 * 3 * 3).reshape(2, 3, 3)
+    mask = torch.zeros(2, 1, 3, 3)
+    mask[:, :, 1:, 1:] = 1
+    routed = tool.route(values, torch.tensor([1, 0]), mask)
+    assert routed[0, 2, 2] == values[1, 2, 2] and routed[0, 0, 0] == values[0, 0, 0]
+    assert routed[1, 1, 1] == values[0, 1, 1]
+
+
+class Cfg:
+    confidence, background_confidence, background_weight = 0.8, 0.95, 0.25
+
+
+def test_pseudo_statistics_brute_force():
+    rng = np.random.default_rng(0)
+    shape = (3, 6, 7)
+    label = rng.choice([0, 1, 2, 10, 11, 12], size=shape)
+    gt = rng.choice([0, 1, 2, 10, 11, 12], size=shape)
+    certainty = rng.uniform(0.5, 1.0, size=shape)
+    keep = rng.random(shape) > 0.3
+    bands = (rng.random(shape) > 0.5, rng.random(shape) > 0.4)
+    neg = -np.log(certainty)
+    source = rng.integers(0, 3, size=shape)
+    counts, hist = tool.pseudo_statistics(label, certainty, gt, keep, bands, neg, source, 3, Cfg)
+    fam = np.array(tool.FAMILY_TABLE)
+    for n in range(3):
+        for s_name, s in zip(tool.PSEUDO_SETS, range(4)):
+            for r in range(3):
+                total = wrong = c95 = level = weight = 0
+                for idx in np.ndindex(shape):
+                    if source[idx] != n:
+                        continue
+                    fg = label[idx] != 0
+                    gate = certainty[idx] >= (0.8 if fg else 0.95)
+                    member = {"all": True, "confident": gate, "anchored": keep[idx], "selected": gate and keep[idx]}[s_name]
+                    region = True if r == 0 else bands[r - 1][idx]
+                    if not (member and region):
+                        continue
+                    bad = label[idx] != gt[idx]
+                    total += 1
+                    wrong += bad
+                    c95 += bad and certainty[idx] >= 0.95
+                    level += bad and fg and gt[idx] != 0 and fam[label[idx]] == fam[gt[idx]]
+                    weight += 1.0 if fg else 0.25
+                row = counts[n, s, r]
+                Q = tool.PSEUDO_COUNTS.index
+                assert row[Q("pixels")] == total and row[Q("wrong")] == wrong
+                assert row[Q("wrong_c95")] == c95 and row[Q("wrong_level")] == level
+                assert abs(row[Q("weight")] - weight) < 1e-9
+    # histogram: kept pixels only, split by fg and wrong, one bin each
+    assert hist[:, 0].sum() == keep.sum()
+    assert hist[:, 0, 1].sum() == (keep & (label != 0)).sum()
+    assert hist[:, 0, :, 1].sum() == (keep & (label != gt)).sum()
+    assert hist[:, 1].sum() == (keep & bands[0]).sum()
+
+
+def test_rank_bins_monotone():
+    p = np.array([0.05, 0.5, 0.8, 0.95, 0.999, 1 - 1e-9])
+    bins = tool.rank_bins(-np.log(p))
+    assert (np.diff(bins) > 0).all() and bins[0] >= 0 and bins[-1] < tool.Z_BINS
+
+
+def test_matched_counts_fractional_ties():
+    # 2 cases, bins 0..3; case 0: bin 3 has 4 right + 0 wrong; case 1: bin 3 has 2 right, bin 2 has 2 right + 2 wrong
+    h = np.zeros((2, 2, 4))
+    h[0, 0, 3] = 4
+    h[1, 0, 3] = 2
+    h[1, 0, 2] = 2
+    h[1, 1, 2] = 2
+    kept, wrong, fraction = tool.matched_counts(h, 8)          # 6 in bin 3 + half of bin 2's 4
+    assert fraction == 0.5 and kept.tolist() == [4, 4] and wrong.tolist() == [0, 1]
+    kept, wrong, fraction = tool.matched_counts(h, 6)
+    assert kept.sum() == 6 and wrong.sum() == 0
+    kept, wrong, _ = tool.matched_counts(h, 100)
+    assert kept.sum() == 10 and wrong.sum() == 2
+
+
+def test_ratio_difference():
+    d = tool.ratio_difference([1, 1], [10, 10], [2, 2], [10, 10])
+    assert abs(d["mean"] - 0.1) < 1e-12 and d["ci"] == [pytest.approx(0.1), pytest.approx(0.1)]
+    assert tool.ratio_difference([1], [0], [1], [1])["mean"] is None
+
+
+def test_region_purity():
+    teacher = np.zeros((1, 20, 10, 10))
+    teacher[0, 11, :, :8] = 0.9
+    anchor = np.zeros((1, 5, 10, 10), bool)
+    anchor[0, 0] = True
+    gt = np.zeros((1, 10, 10), np.int64)
+    gt[0, :, :5] = 11
+    gt[0, :, 5:6] = 12
+    out = tool.region_purity(teacher, anchor, gt)
+    assert out[0].tolist() == [80, 50, 20, 10]
+    assert tool.region_purity(teacher, anchor, gt, min_pixels=81)[0].sum() == 0
+
+
+def test_read_pseudo():
+    up = {"mean": 1, "ci": [0.1, 2]}
+    flat = {"mean": 0, "ci": [-1, 1]}
+    low = {"mean": -1, "ci": [-2, -0.1]}
+    diffs = {"60": {"disc_band_error_selected": up, "wrong_c95_selected_per_image": up,
+                    "matched_fg_precision_disc_band": flat},
+             "80": {"disc_band_error_selected": up, "wrong_c95_selected_per_image": up,
+                    "matched_fg_precision_disc_band": low}}
+    assert tool.read_pseudo(diffs) == {"feedback_errors_up": True, "epochs": [60, 80], "mechanism": "threshold"}
+    diffs["60"]["matched_fg_precision_disc_band"] = low
+    assert tool.read_pseudo(diffs)["mechanism"] == "ranking"
+    diffs["80"]["wrong_c95_selected_per_image"] = flat
+    assert tool.read_pseudo(diffs)["feedback_errors_up"] is False
