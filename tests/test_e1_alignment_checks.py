@@ -119,3 +119,49 @@ def test_read_calibration():
     assert not tool.read_calibration(before, {"mean": -0.4, "ci": [-0.8, 0.1]})["calibration_shift"]
     assert not tool.read_calibration(before, {"mean": -0.1, "ci": [-0.2, -0.01]})["calibration_shift"]
     assert tool.read_calibration({"mean": 0.3, "ci": [0, 1]}, {"mean": 0.1, "ci": [0, 1]})["shrink"] is None
+
+
+def test_boundary_band():
+    plane = np.zeros((20, 20), np.uint8)
+    plane[8:12, 4:16] = 11
+    plane[0:3, :] = 1                              # vertebra far away: never in the band
+    band = tool.boundary_band(plane, (1.0, 1.0), 2.0)
+    assert not band[plane == 1].any()
+    assert band[10, 10] and band[6, 10] and not band[4, 10]      # 2 px from the interface at 1 mm, 4 px out
+    coarse = tool.boundary_band(plane, (2.0, 2.0), 2.0)   # interface rows 7/8; one 2 mm pixel beyond still counts
+    assert coarse[6, 10] and not coarse[5, 10] and coarse[9, 10]
+    assert not tool.boundary_band(np.zeros((5, 5), np.uint8), (1.0, 1.0)).any()
+
+
+def test_ranking_metrics_match_brute_force():
+    rng = np.random.default_rng(0)
+    p = np.round(rng.random(300), 2)               # ties on purpose
+    y = rng.random(300) < 0.3 + 0.4 * p
+    pos, neg = p[y], p[~y]
+    brute = np.mean((pos[:, None] > neg[None]) + 0.5 * (pos[:, None] == neg[None]))
+    assert tool.roc_auc(p, y) == pytest.approx(brute)
+    thresholds = np.unique(p)[::-1]
+    precision = [y[p >= t].mean() for t in thresholds]
+    recall = [y[p >= t].sum() / y.sum() for t in thresholds]
+    ap = np.sum(np.diff(np.r_[0, recall]) * precision)
+    assert tool.average_precision(p, y) == pytest.approx(ap)
+    first = next(i for i, r in enumerate(recall) if r >= 0.9)
+    assert tool.precision_at_recall(p, y, 0.9) == pytest.approx(precision[first])
+    assert tool.roc_auc(p, np.ones_like(y)) is None and tool.precision_at_recall(p, np.zeros_like(y), 0.9) is None
+
+
+def test_probability_summary_calibration():
+    y = np.array([1, 1, 0, 0], bool)
+    perfect = tool.probability_summary(np.array([1., 1., 0., 0.]), y, {"r90": 0.9}, y)
+    assert perfect["auroc"] == 1 and perfect["brier"] == 0 and perfect["ece"] == 0 and perfect["argmax_precision"] == 1
+    soft = tool.probability_summary(np.array([.6, .6, .4, .4]), y, {"r90": 0.9}, y)
+    assert soft["auroc"] == 1 and soft["brier"] == pytest.approx(0.16) and soft["nll"] == pytest.approx(-np.log(.6))
+    assert soft["ece"] == pytest.approx(0.4) and sum(soft["reliability"]["count"]) == 4
+    assert sum(soft["distribution"]["disc"]) == 2
+
+
+def test_read_boundary():
+    d = lambda mean, low: {"mean": mean, "ci": [low, mean + 1]}
+    assert tool.read_boundary({"auroc": d(0.0, -0.004), "nll": d(0.1, 0.01), "brier": d(0.1, 0.01)}, 0.005)["pattern"]
+    assert not tool.read_boundary({"auroc": d(0.0, -0.006), "nll": d(0.1, 0.01), "brier": d(0.1, 0.01)}, 0.005)["pattern"]
+    assert not tool.read_boundary({"auroc": d(0.0, 0.0), "nll": d(0.1, -0.01), "brier": d(0.1, 0.01)}, 0.005)["pattern"]

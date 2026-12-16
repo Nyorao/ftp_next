@@ -1,4 +1,4 @@
-"""Zero-training checks C0-C3 for the E1 disc-alignment study (B / O / O-shuffle).
+"""Zero-training checks C0-C5 for the E1 disc-alignment study (B / O / O-shuffle).
 
 Nothing here trains or updates a network. Valid and train cases only; never the test split.
 
@@ -7,6 +7,8 @@ Nothing here trains or updates a network. Valid and train cases only; never the 
     python tools/e1_alignment_checks.py logs        --study "$STUDY"
     python tools/e1_alignment_checks.py trajectory  --study "$STUDY" --geometry-manifest "$MANIFEST" --device cuda:0
     python tools/e1_alignment_checks.py calibration --study "$STUDY" --geometry-manifest "$MANIFEST" --device cuda:0
+    python tools/e1_alignment_checks.py boundary    --study "$STUDY" --geometry-manifest "$MANIFEST" --device cuda:0
+    python tools/e1_alignment_checks.py stages      --study "$STUDY" --geometry-manifest "$MANIFEST" --device cuda:0
     python tools/e1_alignment_checks.py train       --study "$STUDY" --geometry-manifest "$MANIFEST" --device cuda:0
 
 Arms default to B O O-shuffle under <study>/pct<budget>/; the first arm is the reference.
@@ -33,6 +35,15 @@ calibration (C2) Multiplies the V7 background probability by w before the argmax
                  and picks w per arm leave-one-case-out on the contour score (secondary: on main Dice).
                  Pre-set reading: the contour gap shrinks by >= 50% after calibration and its interval
                  covers 0 -> global calibration shift; otherwise a local localisation difference.
+boundary (C4)    Band = GT disc or background pixels within --band-mm (2 mm, in-plane, native) of the GT
+                 disc/background interface; score = V7 probability summed over the disc classes. Per case:
+                 AUROC, AUPRC, precision at recall 0.90 / 0.95 / the reference arm's argmax recall, argmax
+                 precision and recall, Brier, NLL, ECE; pooled reliability curve and probability histograms.
+                 AUROC is invariant to C2's background scale, so it is discrimination after calibration.
+                 Pre-set reading: AUROC lower bound > -0.005 and NLL and Brier lower bounds > 0 -> same or
+                 better discrimination with worse calibration.
+stages (C5)      C2 at epochs 40 60 80 120 180 200 (step = epoch x steps_per_epoch; step_<n>.pt, or last.pt
+                 for the final step): per arm the in-sample best w, LOO contour, and the gap at every fixed w.
 train (C3)       last.pt on the labelled training cases (+ the 224 round-trip ceiling); --include-unlabeled
                  adds the unlabelled training cases, whose hidden labels are read for this diagnosis only.
                  Pre-set reading: labelled contour difference >= -0.1 -> no gap where the supervised
@@ -521,7 +532,7 @@ def command_trajectory(args):
 
 # ---------------------------------------------------------- C2 calibration ---
 
-def sweep_checkpoint(run, checkpoint, network, scales, manifest, device, expected=None):
+def sweep_checkpoint(checkpoint, network, scales, manifest, device, prepared, expected=None):
     """{case: {w: metrics}} with the V7 background probability multiplied by w before the argmax."""
     import torch
     from levelkey.cli.score import _network_outputs
@@ -530,9 +541,12 @@ def sweep_checkpoint(run, checkpoint, network, scales, manifest, device, expecte
     from levelkey.evaluation.volumes import prepare_validation
     from levelkey.training.engine import load_model
     from levelkey.utils import seed_everything
-    model, cfg, _ = load_model(run / f"{checkpoint}.pt", device)
+    model, cfg, _ = load_model(checkpoint, device)
     seed_everything(cfg)
-    dataset, records = prepare_validation(cfg, split="valid")
+    key = json.dumps(cfg.to_dict(), sort_keys=True)
+    if key not in prepared:
+        prepared[key] = prepare_validation(cfg, split="valid")
+    dataset, records = prepared[key]
     indices = {name: index for index, name in enumerate(dataset.names)}
     linear, out = OffsetLinear(), {}
     model.eval()
@@ -554,11 +568,27 @@ def sweep_checkpoint(run, checkpoint, network, scales, manifest, device, expecte
                 prediction = reconstruct(slices[w], *layout)
                 metrics, confusion = case_metrics(prediction, target, spacing, record["slice_axis"])
                 if w == 1.0 and expected is not None:
-                    check_counts(confusion, expected[record["case"]]["classes"], f"{run.name} {record['case']} w=1")
+                    check_counts(confusion, expected[record["case"]]["classes"], f"{checkpoint} {record['case']} w=1")
                 out[record["case"]][w] = metrics
-            print(f"{run.name} {record['case']}", flush=True)
+            print(f"{checkpoint} {record['case']}", flush=True)
     del model
     return out
+
+
+def cached_sweep(out, arm, checkpoint, network, scales, manifest, device, prepared, expected=None):
+    """sweep_checkpoint with a per-checkpoint cache (keyed by checkpoint hash, network and scales)."""
+    from levelkey.utils import file_hash
+    digest = file_hash(checkpoint)
+    path = out / "cache" / "sweep" / arm / f"{checkpoint.stem}.json"
+    payload = cached(path, digest)
+    if payload is None or payload["network"] != network or payload["scales"] != list(scales):
+        sweep = sweep_checkpoint(checkpoint, network, scales, manifest, device, prepared, expected)
+        payload = {"arm": arm, "checkpoint_sha256": digest, "network": network, "scales": list(scales),
+                   "checked_against_score": expected is not None,
+                   "cases": {c: {str(w): m for w, m in by_w.items()} for c, by_w in sweep.items()}}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, allow_nan=False))
+    return {c: {float(w): m for w, m in by_w.items()} for c, by_w in payload["cases"].items()}
 
 
 def leave_one_out(per_case, scales, key):
@@ -596,13 +626,14 @@ def command_calibration(args):
     scales = tuple(sorted(set(args.scales) | {1.0}))
     reference = args.arms[0]
     network = primary_network(runs[reference], args.network)
-    sweeps, selections = {}, {}
+    sweeps, selections, prepared = {}, {}, {}
     for arm, run in runs.items():
         scored = score_results(study, args.budget, arm, network) if args.checkpoint == "last" else None
         expected = {c["case"]: c for c in scored["cases"]} if scored else None
         if expected is None:
             print(f"WARNING {arm}: no score.py results, w=1 not cross-checked", flush=True)
-        sweeps[arm] = sweep_checkpoint(run, args.checkpoint, network, scales, manifest, device, expected)
+        sweeps[arm] = cached_sweep(output_dir(study, network), arm, run / f"{args.checkpoint}.pt", network, scales,
+                                   manifest, device, prepared, expected)
         selections[arm] = {key: leave_one_out(sweeps[arm], scales, key)[0] for key in ("contour_1mm", "dice")}
 
     def at(arm, choice):
@@ -647,6 +678,334 @@ def command_calibration(args):
                      "CALIBRATION SHIFT (gap shrinks >= 50% and the interval covers 0)" if reading["calibration_shift"]
                      else "local localisation difference (calibration does not close the gap)") + ".")
     write_report(output_dir(study, network), f"c2_calibration_{args.checkpoint}", lines, result)
+
+
+# ------------------------------------------------- C4 boundary probabilities ---
+
+BAND_MM = 2.0
+RELIABILITY_BINS = 10
+DISTRIBUTION_BINS = 20
+
+
+def boundary_band(gt_plane, sampling, band_mm=BAND_MM):
+    """GT disc (classes 11-19) or background pixels within band_mm (in-plane) of the disc/background interface."""
+    from scipy import ndimage as ndi
+    cross = ndi.generate_binary_structure(2, 1)
+    disc, background = gt_plane >= DISC_FIRST, gt_plane == 0
+    interface = (disc & ndi.binary_dilation(background, cross)) | (background & ndi.binary_dilation(disc, cross))
+    if not interface.any():
+        return np.zeros_like(disc)
+    distance = ndi.distance_transform_edt(~interface, sampling=sampling)
+    return (distance <= band_mm) & (disc | background)
+
+
+def roc_auc(scores, labels):
+    """Mann-Whitney AUROC with average ranks for ties; None without both classes."""
+    from scipy.stats import rankdata
+    labels = np.asarray(labels, bool)
+    positives, negatives = int(labels.sum()), int((~labels).sum())
+    if not positives or not negatives:
+        return None
+    ranks = rankdata(scores)
+    return float((ranks[labels].sum() - positives * (positives + 1) / 2) / (positives * negatives))
+
+
+def precision_recall_steps(scores, labels):
+    """(precision, recall) at every distinct threshold, highest threshold first (ties grouped)."""
+    order = np.argsort(-np.asarray(scores, float), kind="mergesort")
+    s, y = np.asarray(scores, float)[order], np.asarray(labels, bool)[order]
+    ends = np.r_[np.flatnonzero(np.diff(s) != 0), len(s) - 1]
+    tp = np.cumsum(y)[ends]
+    predicted = ends + 1
+    return tp / predicted, tp / max(int(y.sum()), 1)
+
+
+def average_precision(scores, labels):
+    if not np.asarray(labels, bool).any():
+        return None
+    precision, recall = precision_recall_steps(scores, labels)
+    return float(np.sum(np.diff(np.r_[0.0, recall]) * precision))
+
+
+def precision_at_recall(scores, labels, target):
+    """Precision at the highest threshold whose recall reaches target (None if no positives)."""
+    if target is None or not np.asarray(labels, bool).any():
+        return None
+    precision, recall = precision_recall_steps(scores, labels)
+    reached = np.flatnonzero(recall >= target - 1e-12)
+    return float(precision[reached[0]]) if len(reached) else None
+
+
+def probability_summary(p, y, recall_targets, argmax_disc, eps=1e-7):
+    """Discrimination, calibration and distribution summaries of one set of band pixels."""
+    p = np.clip(np.asarray(p, float), 0, 1)
+    y = np.asarray(y, bool)
+    q = np.clip(p, eps, 1 - eps)
+    tp = int((argmax_disc & y).sum())
+    edges = np.linspace(0, 1, RELIABILITY_BINS + 1)
+    bins = np.clip(np.digitize(p, edges[1:-1]), 0, RELIABILITY_BINS - 1)
+    count = np.bincount(bins, minlength=RELIABILITY_BINS)
+    mean_p = np.bincount(bins, weights=p, minlength=RELIABILITY_BINS)
+    observed = np.bincount(bins, weights=y.astype(float), minlength=RELIABILITY_BINS)
+    distribution = {name: np.histogram(p[mask], bins=DISTRIBUTION_BINS, range=(0, 1))[0].tolist()
+                    for name, mask in (("disc", y), ("background", ~y))}
+    out = {"pixels": int(len(p)), "disc_pixels": int(y.sum()),
+           "auroc": roc_auc(p, y), "auprc": average_precision(p, y),
+           "brier": float(np.mean((p - y) ** 2)) if len(p) else None,
+           "nll": float(-np.mean(np.where(y, np.log(q), np.log(1 - q)))) if len(p) else None,
+           "ece": float(np.sum(np.abs(observed - mean_p)) / len(p)) if len(p) else None,
+           "argmax_precision": tp / int(argmax_disc.sum()) if argmax_disc.any() else None,
+           "argmax_recall": tp / int(y.sum()) if y.any() else None,
+           "mean_p_disc": float(p[y].mean()) if y.any() else None,
+           "mean_p_background": float(p[~y].mean()) if (~y).any() else None,
+           "reliability": {"count": count.tolist(), "sum_p": mean_p.tolist(), "sum_y": observed.tolist()},
+           "distribution": distribution}
+    for name, target in recall_targets.items():
+        out[f"precision_at_{name}"] = precision_at_recall(p, y, target)
+    return out
+
+
+def boundary_checkpoint(checkpoint, network, manifest, device, prepared, expected=None, band_mm=BAND_MM):
+    """{case: (p_disc, y_disc, argmax_disc)} of the band pixels of one checkpoint (V7, valid)."""
+    import torch
+    from levelkey.cli.score import _network_outputs
+    from levelkey.data.volume import reconstruct
+    from levelkey.evaluation.upsample import OffsetLinear
+    from levelkey.evaluation.volumes import prepare_validation
+    from levelkey.training.engine import load_model
+    from levelkey.utils import seed_everything
+    from tools.edge_refiner import in_plane
+    model, cfg, _ = load_model(checkpoint, device)
+    seed_everything(cfg)
+    key = json.dumps(cfg.to_dict(), sort_keys=True)
+    if key not in prepared:
+        prepared[key] = prepare_validation(cfg, split="valid")
+    dataset, records = prepared[key]
+    indices = {name: index for index, name in enumerate(dataset.names)}
+    linear, out = OffsetLinear(), {}
+    model.eval()
+    with torch.inference_mode():
+        for record in records:
+            target, spacing = native_target(record, manifest)
+            disc_p, labels = [], []
+            for scores, shape, logits in _network_outputs(model, dataset, indices, record, device, network,
+                                                          cfg.eval_batch_size):
+                probabilities = scores.float().softmax(0) if logits else scores
+                maps = linear.interpolate(probabilities, shape)
+                disc_p.append(maps[DISC_FIRST:].sum(0).cpu().numpy().astype(np.float32).T.copy())
+                labels.append(maps.argmax(0).cpu().numpy().astype(np.uint8).T.copy())
+            layout = (record["slice_axis"], record["undo_vertical_flip"], record["array_shape_zyx"])
+            p_volume, prediction = reconstruct(disc_p, *layout), reconstruct(labels, *layout)
+            if expected is not None:
+                check_counts(confusion_of(prediction, target), expected[record["case"]]["classes"],
+                             f"{checkpoint} {record['case']}")
+            axis = record["slice_axis"]
+            sampling = in_plane(spacing, axis)
+            ps, ys, argmax = [], [], []
+            for gt_plane, p_plane, pred_plane in zip(np.moveaxis(target, axis, 0), np.moveaxis(p_volume, axis, 0),
+                                                     np.moveaxis(prediction, axis, 0)):
+                band = boundary_band(gt_plane, sampling, band_mm)
+                ps.append(p_plane[band])
+                ys.append(gt_plane[band] >= DISC_FIRST)
+                argmax.append(pred_plane[band] >= DISC_FIRST)
+            out[record["case"]] = (np.concatenate(ps).astype(np.float32), np.concatenate(ys).astype(bool),
+                                   np.concatenate(argmax).astype(bool))
+            print(f"{checkpoint} {record['case']}", flush=True)
+    del model
+    return out
+
+
+BOUNDARY_KEYS = ("auroc", "auprc", "precision_at_r90", "precision_at_r95", "precision_at_ref_argmax",
+                 "argmax_precision", "argmax_recall", "brier", "nll", "ece", "mean_p_disc", "mean_p_background")
+
+
+def read_boundary(differences, margin):
+    """Pre-set: AUROC non-inferior (lower bound > -margin) and NLL and Brier worse (lower bounds > 0)."""
+    auroc, nll, brier = differences["auroc"], differences["nll"], differences["brier"]
+    if auroc["mean"] is None or nll["mean"] is None or brier["mean"] is None:
+        return {"discrimination_not_worse": None, "calibration_worse": None, "pattern": None}
+    not_worse = auroc["ci"][0] > -margin
+    worse_calibration = nll["ci"][0] > 0 and brier["ci"][0] > 0
+    return {"discrimination_not_worse": not_worse, "calibration_worse": worse_calibration,
+            "pattern": not_worse and worse_calibration}
+
+
+def command_boundary(args):
+    from levelkey.utils import resolve_device
+    study = args.study.resolve()
+    runs = arm_runs(study, args.budget, args.arms)
+    device = resolve_device(args.device)
+    manifest = json.loads(args.geometry_manifest.read_text())
+    reference = args.arms[0]
+    network = primary_network(runs[reference], args.network)
+    out = output_dir(study, network)
+    name = args.checkpoint if args.step is None else f"step_{args.step}"
+    prepared, pixels = {}, {}
+    for arm, run in runs.items():
+        checkpoint = resolve_checkpoint(run, args.checkpoint, args.step)
+        scored = score_results(study, args.budget, arm, network) if args.step is None and args.checkpoint == "last" else None
+        expected = {c["case"]: c for c in scored["cases"]} if scored else None
+        pixels[arm] = boundary_checkpoint(checkpoint, network, manifest, device, prepared, expected, args.band_mm)
+    cases = sorted(pixels[reference])
+    targets = {c: {"r90": 0.90, "r95": 0.95, "ref_argmax": None} for c in cases}
+    for c in cases:
+        p, y, argmax = pixels[reference][c]
+        targets[c]["ref_argmax"] = float((argmax & y).sum() / y.sum()) if y.any() else None
+    per_case = {arm: {c: probability_summary(*pixels[arm][c][:2], targets[c], pixels[arm][c][2]) for c in cases}
+                for arm in args.arms}
+    pooled = {}
+    for arm in args.arms:
+        p = np.concatenate([pixels[arm][c][0] for c in cases])
+        y = np.concatenate([pixels[arm][c][1] for c in cases])
+        argmax = np.concatenate([pixels[arm][c][2] for c in cases])
+        reference_recall = float(np.mean([t["ref_argmax"] for t in targets.values() if t["ref_argmax"] is not None]))
+        pooled[arm] = probability_summary(p, y, {"r90": 0.90, "r95": 0.95, "ref_argmax": reference_recall}, argmax)
+    result = {"reference": reference, "network": network, "checkpoint": name, "band_mm": args.band_mm,
+              "margin": args.margin, "per_case": {arm: {c: {k: v for k, v in row.items() if k in BOUNDARY_KEYS}
+                                                          for c, row in rows.items()} for arm, rows in per_case.items()},
+              "pooled": pooled, "means": {}, "differences": {}, "reading": {}}
+    lines = [f"# C4 boundary probabilities (pct{args.budget}, {network}, {name}, V7, valid)", "",
+             f"Pixels: GT disc (11-19) or background within {args.band_mm:g} mm (in-plane, native) of the GT disc/"
+             "background interface. Score = V7 probability summed over the disc classes; label = GT disc. Case "
+             "means (each case's own AUROC etc.), Δ = arm - reference with case bootstrap 95% CI. precision@ref "
+             f"= precision at the recall of {reference}'s argmax in the same case.", "",
+             "| arm | AUROC | AUPRC | prec@R90 | prec@R95 | prec@ref | argmax prec | argmax rec | Brier | NLL | ECE | "
+             "mean p (disc) | mean p (bg) |", "|---|" + "---:|" * 12]
+    for arm in args.arms:
+        m = {k: case_mean(per_case[arm], k) for k in BOUNDARY_KEYS}
+        result["means"][arm] = m
+        lines.append(f"| {arm} | " + " | ".join(fmt(m[k], 4) for k in BOUNDARY_KEYS) + " |")
+    lines += ["", "| comparison | " + " | ".join(BOUNDARY_KEYS[:5]) + " | brier | nll | ece |",
+              "|---|" + "---|" * 8]
+    for arm in args.arms[1:]:
+        d = {k: paired(per_case[reference], per_case[arm], k) for k in BOUNDARY_KEYS}
+        result["differences"][arm] = {k: {x: v[x] for x in ("n", "mean", "ci", "higher")} for k, v in d.items()}
+        result["reading"][arm] = read_boundary(d, args.margin)
+        lines.append(f"| {arm} - {reference} | " + " | ".join(fmt_diff(d[k], 4) for k in
+                     ("auroc", "auprc", "precision_at_r90", "precision_at_r95", "precision_at_ref_argmax",
+                      "brier", "nll", "ece")) + " |")
+    lines += ["", "## Pooled over all band pixels (descriptive)", "",
+              "| arm | pixels | disc share | AUROC | AUPRC | Brier | NLL | ECE |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for arm in args.arms:
+        m = pooled[arm]
+        lines.append(f"| {arm} | {m['pixels']} | {fmt(m['disc_pixels'] / max(m['pixels'], 1), 3)} | {fmt(m['auroc'], 4)} | "
+                     f"{fmt(m['auprc'], 4)} | {fmt(m['brier'], 4)} | {fmt(m['nll'], 4)} | {fmt(m['ece'], 4)} |")
+    lines += ["", "## Reliability (pooled; bins of p, observed disc frequency / mean p / pixels)", "",
+              "| bin | " + " | ".join(args.arms) + " |", "|---|" + "---|" * len(args.arms)]
+    for b in range(RELIABILITY_BINS):
+        cells = []
+        for arm in args.arms:
+            r = pooled[arm]["reliability"]
+            n = r["count"][b]
+            cells.append("–" if not n else f"{r['sum_y'][b] / n:.3f} / {r['sum_p'][b] / n:.3f} / {n}")
+        lines.append(f"| {b / RELIABILITY_BINS:.1f}-{(b + 1) / RELIABILITY_BINS:.1f} | " + " | ".join(cells) + " |")
+    lines += ["", "## Probability distributions (pooled; share of each GT group per bin of p)", "",
+              "| p | " + " | ".join(f"{arm} disc | {arm} bg" for arm in args.arms) + " |",
+              "|---|" + "---:|" * (2 * len(args.arms))]
+    for b in range(DISTRIBUTION_BINS):
+        cells = []
+        for arm in args.arms:
+            for group in ("disc", "background"):
+                counts = pooled[arm]["distribution"][group]
+                cells.append(fmt(100 * counts[b] / max(sum(counts), 1), 2))
+        lines.append(f"| {b / DISTRIBUTION_BINS:.2f}-{(b + 1) / DISTRIBUTION_BINS:.2f} | " + " | ".join(cells) + " |")
+    lines.append("")
+    for arm, reading in result["reading"].items():
+        lines.append(f"Reading {arm}: AUROC non-inferior (lower bound > -{args.margin:g}) = "
+                     f"{reading['discrimination_not_worse']}; NLL and Brier worse (both lower bounds > 0) = "
+                     f"{reading['calibration_worse']} -> "
+                     + ("SAME/BETTER DISCRIMINATION, WORSE CALIBRATION" if reading["pattern"] else "pattern not shown")
+                     + ".")
+    write_report(out, f"c4_boundary_{name}", lines, result)
+
+
+# --------------------------------------------------- C5 staged calibration ---
+
+def resolve_checkpoint(run, kind="last", step=None):
+    """step_<step>.pt, or last.pt when the run's final step equals step; otherwise <kind>.pt."""
+    if step is None:
+        return run / f"{kind}.pt"
+    path = run / f"step_{step}.pt"
+    if path.exists():
+        return path
+    result = json.loads((run / "result.json").read_text()) if (run / "result.json").exists() else {}
+    if result.get("step") == step and (run / "last.pt").exists():
+        return run / "last.pt"
+    raise FileNotFoundError(f"{run}: no checkpoint for step {step}")
+
+
+def command_stages(args):
+    from levelkey.utils import resolve_device
+    study = args.study.resolve()
+    runs = arm_runs(study, args.budget, args.arms)
+    device = resolve_device(args.device)
+    manifest = json.loads(args.geometry_manifest.read_text())
+    scales = tuple(sorted(set(args.scales) | {1.0}))
+    reference = args.arms[0]
+    network = primary_network(runs[reference], args.network)
+    out = output_dir(study, network)
+    per_epoch = json.loads((runs[reference] / "split.json").read_text())["steps_per_epoch"]
+    stages = ([(step / per_epoch, step) for step in args.steps] if args.steps
+              else [(epoch, epoch * per_epoch) for epoch in args.epochs])
+    stages = [(int(e) if float(e).is_integer() else round(e, 2), s) for e, s in stages]
+    prepared, sweeps = {}, {}
+    for arm, run in runs.items():
+        last = score_results(study, args.budget, arm, network)
+        for epoch, step in stages:
+            checkpoint = resolve_checkpoint(run, step=step)
+            # step_<final>.pt and last.pt hold the same weights: both are checked against score.py.
+            expected = ({c["case"]: c for c in last["cases"]} if last is not None and last["step"] == step else None)
+            sweeps[(arm, epoch)] = cached_sweep(out, arm, checkpoint, network, scales, manifest, device, prepared,
+                                                expected)
+    result = {"reference": reference, "network": network, "scales": list(scales), "steps_per_epoch": per_epoch,
+              "stages": [{"epoch": e, "step": s} for e, s in stages], "arms": {}, "differences": {}}
+    lines = [f"# C5 staged calibration (pct{args.budget}, {network}, V7, valid)", "",
+             "Per stage, each arm's background scale w: best = highest mean contour over all valid cases (in-sample, "
+             "descriptive); LOO = each case uses the w chosen on the other cases. Fixed-w table: the same w for "
+             "every arm. Contour = 1 mm disc contour match (%).", "",
+             "| epoch | step | " + " | ".join(f"{a} best w | {a} contour w=1 | {a} contour LOO" for a in args.arms) + " |",
+             "|---:|---:|" + "---|---:|---:|" * len(args.arms)]
+    for epoch, step in stages:
+        cells = []
+        for arm in args.arms:
+            sweep = sweeps[(arm, epoch)]
+            means = [case_mean({c: v[w] for c, v in sweep.items()}, "contour_1mm") for w in scales]
+            best = scales[int(np.nanargmax(np.array(means, dtype=float)))]
+            chosen = leave_one_out(sweep, scales, "contour_1mm")[0]
+            loo = {c: sweep[c][chosen[c]] for c in sweep}
+            result["arms"].setdefault(arm, {})[str(epoch)] = {
+                "best_w": best, "contour_by_w": dict(zip(map(str, scales), means)),
+                "contour_w1": case_mean({c: v[1.0] for c, v in sweep.items()}, "contour_1mm"),
+                "contour_loo": case_mean(loo, "contour_1mm"), "loo_chosen": chosen}
+            r = result["arms"][arm][str(epoch)]
+            cells += [f"{best:g}", fmt(r["contour_w1"]), fmt(r["contour_loo"])]
+        lines.append(f"| {epoch} | {step} | " + " | ".join(cells) + " |")
+    for arm in args.arms[1:]:
+        lines += ["", f"## {arm} - {reference}: contour Δ by stage", "",
+                  "| epoch | Δ w=1 | Δ after LOO | shrink | calibration shift | "
+                  + " | ".join(f"Δ w={w:g}" for w in scales) + " |", "|---:|---|---|---:|---|" + "---|" * len(scales)]
+        result["differences"][arm] = {}
+        for epoch, _ in stages:
+            ref, oth = sweeps[(reference, epoch)], sweeps[(arm, epoch)]
+            ref_loo = {c: ref[c][w] for c, w in leave_one_out(ref, scales, "contour_1mm")[0].items()}
+            oth_loo = {c: oth[c][w] for c, w in leave_one_out(oth, scales, "contour_1mm")[0].items()}
+            before = paired({c: v[1.0] for c, v in ref.items()}, {c: v[1.0] for c, v in oth.items()}, "contour_1mm")
+            after = paired(ref_loo, oth_loo, "contour_1mm")
+            fixed = {w: paired({c: v[w] for c, v in ref.items()}, {c: v[w] for c, v in oth.items()}, "contour_1mm")
+                     for w in scales}
+            reading = read_calibration(before, after)
+            result["differences"][arm][str(epoch)] = {
+                "w1": {x: before[x] for x in ("n", "mean", "ci", "higher")},
+                "loo": {x: after[x] for x in ("n", "mean", "ci", "higher")},
+                "fixed": {str(w): {x: v[x] for x in ("mean", "ci")} for w, v in fixed.items()}, "reading": reading}
+            lines.append(f"| {epoch} | {fmt_diff(before)} | {fmt_diff(after)} | "
+                         f"{fmt(None if reading['shrink'] is None else 100 * reading['shrink'], 1)}% | "
+                         f"{reading['calibration_shift']} | " + " | ".join(fmt(v["mean"], 3, True) for v in fixed.values())
+                         + " |")
+    lines += ["", "Reading per stage as in C2: the gap shrinks >= 50% after LOO and its interval covers 0 -> "
+              "calibration shift at that stage. Fixed-w columns show whether one common w closes the gap at "
+              "every stage. 'best w' is chosen on the same cases it is reported on."]
+    write_report(out, "c5_stages", lines, result)
 
 
 # ---------------------------------------------------------------- C3 train ---
@@ -804,6 +1163,17 @@ def main(argv=None):
     common(calibration)
     calibration.add_argument("--checkpoint", choices=("last", "best"), default="last")
     calibration.add_argument("--scales", type=float, nargs="+", default=list(SCALES))
+    boundary = sub.add_parser("boundary", help="C4 boundary-band probabilities: discrimination and calibration")
+    common(boundary)
+    boundary.add_argument("--checkpoint", choices=("last", "best"), default="last")
+    boundary.add_argument("--step", type=int, help="score step_<step>.pt instead of --checkpoint")
+    boundary.add_argument("--band-mm", type=float, default=BAND_MM)
+    boundary.add_argument("--margin", type=float, default=0.005, help="AUROC non-inferiority margin")
+    stages = sub.add_parser("stages", help="C5 C2 at several epochs, LOO and fixed w")
+    common(stages)
+    stages.add_argument("--epochs", type=int, nargs="+", default=[40, 60, 80, 120, 180, 200])
+    stages.add_argument("--scales", type=float, nargs="+", default=list(SCALES))
+    stages.add_argument("--steps", type=int, nargs="+", help="explicit steps instead of --epochs")
     train = sub.add_parser("train", help="C3 training cases")
     common(train)
     train.add_argument("--checkpoint", choices=("last", "best"), default="last")
@@ -814,7 +1184,8 @@ def main(argv=None):
     if len(args.arms) < 2:
         parser.error("Need a reference arm and at least one other arm")
     {"logs": command_logs, "trajectory": command_trajectory,
-     "calibration": command_calibration, "train": command_train}[args.command](args)
+     "calibration": command_calibration, "boundary": command_boundary, "stages": command_stages,
+     "train": command_train}[args.command](args)
 
 
 if __name__ == "__main__":
