@@ -126,6 +126,10 @@ CONFIGS=configs/reference_joint/seed42
 - 进度见 `$STUDY/queue.log`、`$STUDY/logs/<臂>.log` 和 `$STUDY/pct10/<臂>/status.json`。阶段判定见 `$STUDY/reports/gate_*.json`。O 通过后才运行 M，后续 G、R 逐关决定。恢复队列时保留原配置、源码和分级表，确认原队列已退出后使用相同入口。部署仍只需原分割网络和冻结 A。
 - [seed 42 首批结果](docs/disc_text_alignment_plan_20261215.md#6-第一批结果)位于 `outputs/disc_alignment_pct10_s42_20261215/`。B、O、O-shuffle 均完成 17,200 步。`reports/gate_O.json` 的 `passed=false` 表示队列按计划结束，M、G、R 只有预生成的配置，无需补训。
 
+### 椎间盘边界两侧的图文差分
+
+- [Q21 零训练验证计划](docs/disc_boundary_directions_plan_20261217.md)为待实现的独立分析。冻结 BiomedCLIP 双塔，先用 17 例标注训练病例构造已知偏移，再从 B 的 21 例 valid 原始 V7 预测生成候选。先保存分数和位移，再读取 valid GT 评分。不读取无标注病例的隐藏标签、患者分级或 test。
+
 ### 单卷推理
 
 - `scripts/predict.py` 优先使用显式传入的 `--geometry-manifest`，否则自动查找输入所在目录及上级数据目录的几何清单，再查仓库清单。匹配后核对体素哈希与尺寸。推理回执记录实际使用的清单和输出几何。已知头信息异常的病例（如 `SPIDER_126`）须能核实修正信息。
