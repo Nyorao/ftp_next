@@ -24,15 +24,17 @@ def describe(grade, narrow, bulge):
             f"{height} and {contour}. Delineate the outer disc margin from surrounding tissue.")
 
 
-def encode_prompts(hub):
-    """Offline BiomedCLIP text tower only. Never tokenize patient identifiers or level lists."""
+def snapshot(hub, name):
+    """Local Hugging Face snapshot directory of `name` (refs/main), no network."""
+    root = Path(hub) / ("models--" + name.replace("/", "--"))
+    return root / "snapshots" / (root / "refs/main").read_text().strip()
+
+
+def encode_sentences(hub, sentences, max_length=256):
+    """Offline BiomedCLIP text tower: last-layer CLS -> original MLP projection -> L2 norm (FP32)."""
     from transformers import BertConfig, BertModel, BertTokenizer
 
-    def snapshot(name):
-        root = Path(hub) / ("models--" + name.replace("/", "--"))
-        return root / "snapshots" / (root / "refs/main").read_text().strip()
-
-    clip, bert = snapshot(CLIP), snapshot(BERT)
+    clip, bert = snapshot(hub, CLIP), snapshot(hub, BERT)
     checkpoint = clip / "open_clip_pytorch_model.bin"
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     encoder = BertModel(BertConfig.from_json_file(str(bert / "config.json")), add_pooling_layer=False)
@@ -41,17 +43,28 @@ def encode_prompts(hub):
     encoder.load_state_dict(weights, strict=True)
     encoder.eval().requires_grad_(False)
     tokenizer = BertTokenizer.from_pretrained(str(bert), local_files_only=True)
-    prompts = [describe(*a) for a in ATTRIBUTES]
-    tokens = tokenizer(prompts, padding=True, return_tensors="pt")
+    tokens = tokenizer(list(sentences), padding=True, truncation=True, max_length=max_length,
+                       return_tensors="pt")
     with torch.no_grad():
         cls = encoder(**tokens).last_hidden_state[:, 0]
         hidden = F.gelu(F.linear(cls, state["text.proj.0.weight"]))
         vectors = F.normalize(F.linear(hidden, state["text.proj.2.weight"]))
-    if not torch.isfinite(vectors).all() or vectors.shape != (len(prompts), 512):
-        raise ValueError("Invalid BiomedCLIP prompt vectors")
+    if not torch.isfinite(vectors).all() or vectors.shape[0] != len(sentences):
+        raise ValueError("Invalid BiomedCLIP text vectors")
     return vectors, dict(model=CLIP, revision=clip.name, tokenizer_revision=bert.name,
                          weights_sha256=file_hash(checkpoint), vocab_sha256=file_hash(bert / "vocab.txt"),
-                         prompts=prompts, fields=list(FIELDS))
+                         logit_scale=float(state["logit_scale"].exp()) if "logit_scale" in state else None,
+                         truncated=int((tokens["attention_mask"].sum(1) >= max_length).sum()))
+
+
+def encode_prompts(hub):
+    """Offline BiomedCLIP text tower only. Never tokenize patient identifiers or level lists."""
+    prompts = [describe(*a) for a in ATTRIBUTES]
+    vectors, info = encode_sentences(hub, prompts)
+    if vectors.shape != (len(prompts), 512):
+        raise ValueError("Invalid BiomedCLIP prompt vectors")
+    info = {k: info[k] for k in ("model", "revision", "tokenizer_revision", "weights_sha256", "vocab_sha256")}
+    return vectors, dict(info, prompts=prompts, fields=list(FIELDS))
 
 
 def banks(vectors, seed):

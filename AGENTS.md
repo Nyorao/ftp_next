@@ -128,7 +128,7 @@ CONFIGS=configs/reference_joint/seed42
 
 ### 椎间盘边界两侧的图文差分
 
-- [Q21 零训练验证计划](docs/disc_boundary_directions_plan_20261217.md)为待实现的独立分析。冻结 BiomedCLIP 双塔，先用 17 例标注训练病例构造已知偏移，再从 B 的 21 例 valid 原始 V7 预测生成候选。先保存分数和位移，再读取 valid GT 评分。不读取无标注病例的隐藏标签、患者分级或 test。
+- [Q21 零训练验证计划](docs/disc_boundary_directions_plan_20261217.md)由 `tools/probe_disc_boundary_directions.py` 实现，依次运行 `text`、`gt`、`predict`、`score`，命令见脚本开头。冻结 BiomedCLIP 双塔，先用 17 例标注训练病例构造已知偏移，再从 B 的 21 例 valid 原始 V7 预测生成候选。先保存分数和位移，再读取 valid GT 评分。不读取无标注病例的隐藏标签、患者分级或 test。
 
 ### 单卷推理
 
