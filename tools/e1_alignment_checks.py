@@ -1341,6 +1341,10 @@ def replay_epoch(run, start, per_epoch, args, device):
     from levelkey.training.engine import make_optimizer, train_step
     from levelkey.utils import file_hash, seed_everything
     checkpoint = resolve_checkpoint(run, step=start)
+    print(f"C6 {run.name} step {start}: replaying", flush=True)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
     payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg = ExperimentConfig.from_dict(payload["config"]).validate()
     if payload["step"] != start:
@@ -1405,6 +1409,8 @@ def replay_epoch(run, start, per_epoch, args, device):
                                  cpu(mirror["neg_logp"]).numpy(), source.numpy(), len(gt), cfg)
         p = (region_purity(cpu(mirror["target"]).numpy(), batch["anchor_disc"][~labeled].numpy(), gt.numpy())
              if "anchor_disc" in batch and not mirror["mixed_step"] else np.zeros((len(gt), len(PURITY_FIELDS))))
+        teacher_counts, mixed_step = mirror["counts"], mirror["mixed_step"]
+        del mirror                                   # free the teacher outputs before the training step
         for i, name in enumerate(n for n, l in zip(names, labeled.tolist()) if not l):
             case = _case_id(name)
             if case not in counts:
@@ -1418,19 +1424,19 @@ def replay_epoch(run, start, per_epoch, args, device):
             purity[case] += p[i]
             images[case] += 1
         entry = log.get(step + 1)
-        record = {"step": step + 1, "mixed": mirror["mixed_step"]}
+        record = {"step": step + 1, "mixed": mixed_step}
         if replaying:
             lr = cfg.base_lr * (1 - step / cfg.max_steps) ** 0.9
             for group in optimizer.param_groups:
                 group["lr"] = lr
             metrics = train_step(model, optimizer, batch, cfg, device, step, alignment)
-            mirror_bad = log_compare(metrics, mirror["counts"], LOG_TEACHER)
+            mirror_bad = log_compare(metrics, teacher_counts, LOG_TEACHER)
             if mirror_bad:
                 fidelity["mirror_mismatches"] += 1
                 raise AssertionError(f"step {step + 1}: C6 pseudo-label mirror differs from train_step in {mirror_bad}")
             record["log_mismatch"] = log_compare(entry, metrics, LOG_STRICT + ("anchor_excluded_selected_pixels_per_class",))
         else:
-            values = dict(mirror["counts"], reference_names=list(batch["reference_name"]))
+            values = dict(teacher_counts, reference_names=list(batch["reference_name"]))
             record["log_mismatch"] = log_compare(entry, values, LOG_TEACHER)
             record["teacher_exact"] = replayed == 0
         if record["log_mismatch"] and fidelity["first_mismatch"] is None:
@@ -1447,7 +1453,17 @@ def replay_epoch(run, start, per_epoch, args, device):
         saved = torch.load(run / f"step_{end}.pt", map_location="cpu", weights_only=True)["model"]
         state = model.state_dict()
         fidelity["end_checkpoint_identical"] = all(torch.equal(state[k].cpu(), saved[k]) for k in saved)
+        del state, saved
+    import gc
     import hashlib
+    del model, optimizer, alignment, batch, loader
+    gc.collect()
+    if device.type == "cuda":
+        fidelity["peak_reserved_gib"] = torch.cuda.max_memory_reserved(device) / 2 ** 30
+        torch.cuda.empty_cache()
+    print(f"C6 {run.name} step {start}: {replayed} batches, {fidelity['steps_matching_log']} == metrics.jsonl"
+          + (f", peak reserved {fidelity['peak_reserved_gib']:.2f} GiB" if "peak_reserved_gib" in fidelity else ""),
+          flush=True)
     trace = hashlib.sha256(json.dumps(names_trace).encode()).hexdigest()
     return {"checkpoint": str(checkpoint), "checkpoint_sha256": file_hash(checkpoint), "epoch": epoch,
             "start_step": start, "batches": replayed, "names_sha256": trace, "fidelity": fidelity,
