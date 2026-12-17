@@ -11,12 +11,12 @@ import pytest
 import SimpleITK as sitk
 from PIL import Image
 
-from freqssl.config import ExperimentConfig
-from freqssl.data import build_training_data
-from freqssl.engine import run_experiment
-from freqssl.evaluation import anatomical_diagnostics, prepare_validation
-from freqssl.reference_data import build_prediction_cache
-from spider_volume import aggregate_cases, volume_metrics
+from levelkey.config import ExperimentConfig
+from levelkey.data.dataset import build_training_data
+from levelkey.training.engine import run_experiment
+from levelkey.evaluation.volumes import anatomical_diagnostics, prepare_validation
+from levelkey.data.reference_cache import build_prediction_cache
+from levelkey.data.volume import aggregate_cases, volume_metrics
 
 
 @pytest.fixture
@@ -54,6 +54,19 @@ def test_unlabeled_sample_opens_no_mask(config, context, monkeypatch):
     assert sample["is_labeled"]
     assert set(sample["label"].unique().tolist()) == {0, 1, 3}
     assert dataset.root / "label" / name in opened
+
+
+def test_explicit_training_cases_drive_labeled_batches(config):
+    selected = replace(config, labeled_cases=["SPIDER_002"], slice_context="adaptive")
+    cfg = ExperimentConfig.from_dict(selected.to_dict()).validate()
+    dataset, sampler, split = build_training_data(cfg)
+
+    assert split["training_partition_unit"] == "case"
+    assert split["labeled_cases"] == ["SPIDER_002"]
+    assert split["unlabeled_cases"] == ["SPIDER_001"]
+    assert len(dataset.labeled_names) == cfg.labelnum
+    for batch in sampler:
+        assert [dataset.names[index] in dataset.labeled_names for index in batch] == [True, True, False, False]
 
 
 def test_training_and_validation_open_no_test_files(config, monkeypatch, two_cpu_threads):
@@ -112,7 +125,7 @@ def test_reference_cache_requires_the_specified_teacher(config, tmp_path, monkey
         assert manifest["teacher_sha256"] == teacher_hash
 
     # The geometry audit is independent of which teacher produced each cache.
-    monkeypatch.setattr("freqssl.case_context.verify_dataset_geometry", lambda *_: ({}, {}))
+    monkeypatch.setattr("levelkey.data.case_context.verify_dataset_geometry", lambda *_: ({}, {}))
     conditioned = replace(
         source, reference_condition="position", context_geometry_manifest="fixture.json",
         reference_teacher=str(teacher), reference_teacher_sha256=teacher_hash,

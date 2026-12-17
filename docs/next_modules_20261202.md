@@ -1,6 +1,8 @@
 # 下一步模块方向（2026-12-02）
 
-依据：`claud_research`（head 4b5a71e）的代码与文档、JOINT-pos 主图（`figures/jointpos_main_20261201/`）、本次检索的 2024–2026 文献，以及一次合成数据估算。**没有训练，没有读 `outputs/`，没有接触 SPIDER 真实数据**（Zenodo 和 Hugging Face 在本环境的网络策略下不可达）。本次新增两个只读脚本：`experiments/resolution_ceiling.py`（真实标签上的分辨率上限，零训练）和 `experiments/simulate_resolution_ceiling.py`（本文第 2 节数字的来源，合成数据）。两者都不在 `engine.snapshot_sources` 里，拉取后不影响任何续训哈希。
+依据：`claud_research`（head 4b5a71e）的代码与文档、JOINT-pos 主图（`figures/jointpos_main_20261201/`）、本次检索的 2024–2026 文献，以及一次合成数据估算。**没有训练，没有读 `outputs/`，没有接触 SPIDER 真实数据**（Zenodo 和 Hugging Face 在本环境的网络策略下不可达）。本次新增两个只读脚本：`tools/resolution_ceiling.py`（真实标签上的分辨率上限，零训练）和 `b1708bf:tools/simulate_resolution_ceiling.py`（本文第 2 节数字的来源，合成数据）。两者都不在 `engine.snapshot_sources` 里，拉取后不影响任何续训哈希。
+
+> **2026-12-02 更新（真实 valid 标签）**：`resolution_ceiling.py` 已在集群上跑完，结果见第 2.4 节。224 上即使预测完美，现有转换也只剩 85.39% 主 Dice，触发第 2.3 节预先写定的规则：在任何新模块之前先做 A1/A2。A1 的配对推理脚本 `tools/evaluate_upsampling.py` 已写好，命令见第 2.4 节。
 
 标记：**[已核]** 我在仓库代码或文档原文里确认；**[合成估算]** 来自合成数据，不是 SPIDER；**[文献已读]** 读过相应段落；**[文献部分]** 只读到部分正文或摘要；**[推断]**；**[提案]**。
 
@@ -34,7 +36,7 @@
 | 椎间盘 Dice 损失 | A 剩余 19.84pp 中占 11.60pp（58%）；L5/S1、L4/L5 两个就占 4.2pp；所有参考组的腰椎间盘 Dice 与 A 相差都不到 1pp | [已核] `docs/history_directions_20261201.md` 第 0 节第 4 条 | **否** |
 | 灾难性错号（条件错号率 > 5%） | A 5/63 次运行，KV 3，NB 2，JOINT 0，MERGE 2；全部在 SPIDER_126/170 | [已核] `docs/reference_merge_20261201.md` | 是，但需要冻结 A，+21.48% 参数、1.220× MAC |
 | GT 编号上端的误检类 | 每多一个误检类，该例 union 约降 4–5pp，平摊到 21 例约 0.2–0.3pp；A seed42 去掉 <1000 体素误检的 union 上界只 +0.65pp | [已核] 路线图第 10 节 | 间接（参考组 union 上升） |
-| 位置捷径 | 画布平移 32 像素，A 有 6.44% 的 GT 前景改变同组织编号 | [文档称] `docs/docs_summary_20261201.md` 第 3 节 | 否 |
+| 位置捷径 | 画布平移 32 像素，A 有 6.44% 的 GT 前景改变同组织编号 | [文档称] `b1708bf:docs/docs_summary_20261201.md` 第 3 节 | 否 |
 | 级联混杂、部署两网络 | 两个分支的 V 都含冻结 A 的概率 | [已核] `docs/reference_novelty_20261201.md` 第 0 节 | 这是主图自身的问题 |
 | 少标注 | 从未测过；现有预算 = 68/168 病例全标 | [已核] `docs/contextunet_multisource_lowlabel_20261130.md` | — |
 
@@ -53,7 +55,7 @@ SPIDER 原文的 3D 全分辨率基线也是椎间盘最低：IIS 椎体 0.93、
 
 ### 2.2 合成估算 [合成估算]
 
-`experiments/simulate_resolution_ceiling.py`：椎间盘用矢状面上的椭圆（前后半轴 20mm，高 h，倾斜 0° 或 30°；L5/S1 通常明显倾斜），椎体用 35×25mm 椭圆；原生 512 像素、0.586mm（300mm 视野）。V1–V4 是四种转换：
+`b1708bf:tools/simulate_resolution_ceiling.py`：椎间盘用矢状面上的椭圆（前后半轴 20mm，高 h，倾斜 0° 或 30°；L5/S1 通常明显倾斜），椎体用 35×25mm 椭圆；原生 512 像素、0.586mm（300mm 视野）。V1–V4 是四种转换：
 
 - V1：现有管线，nearest 缩小、nearest 放大。
 - V2：训练不变，推理时把概率双线性放大后再 argmax。
@@ -85,11 +87,11 @@ SPIDER 原文的 3D 全分辨率基线也是椎间盘最低：IIS 椎体 0.93、
 ### 2.3 真实标签上的零训练核查（脚本已写）
 
 ```sh
-python experiments/resolution_ceiling.py --root "$SPIDER_PNG_ROOT" \
+python tools/resolution_ceiling.py --root "$SPIDER_PNG_ROOT" \
     --split valid --sizes 224 320 384 \
     --output-dir outputs/resolution_ceiling_20261202
 # 可选：在标注预算内的 68 个训练病例上再跑一次（不打开无标注病例的掩膜）
-python experiments/resolution_ceiling.py --root "$SPIDER_PNG_ROOT" \
+python tools/resolution_ceiling.py --root "$SPIDER_PNG_ROOT" \
     --split train --labelnum 1496 --sizes 224 384 \
     --output-dir outputs/resolution_ceiling_train_20261202
 ```
@@ -97,7 +99,7 @@ python experiments/resolution_ceiling.py --root "$SPIDER_PNG_ROOT" \
 它只读标签 PNG（拒绝 test），对每张切片做 V1–V4，按病例堆叠后算逐类 3D Dice、主 Dice、union，以及椎体、椎管、椎间盘各自占的 Dice 损失（与历史文档“椎间盘 11.60/19.84pp”同一口径）。输出 `report.md`、`per_case.csv`、`per_class.csv`。我在本地合成 PNG 上跑通了 valid 和 train 两种模式，test 会被拒绝；**没有在真实 SPIDER 文件上跑过**。V1 的索引公式按 PyTorch 文档写成 numpy，没有在 torch 上逐位核对；集群上可以用下面一行确认：
 
 ```sh
-python -c "import torch,sys;sys.path.insert(0,'experiments');from resolution_ceiling import floor_index,exact_index;x=torch.arange(512.)[None,None,:,None];f=lambda m:torch.nn.functional.interpolate(x,size=(224,1),mode=m).flatten().long().numpy();assert (f('nearest')==floor_index(512,224)).all() and (f('nearest-exact')==exact_index(512,224)).all();print('ok')"
+python -c "import torch,sys;sys.path.insert(0,'tools');from resolution_ceiling import floor_index,exact_index;x=torch.arange(512.)[None,None,:,None];f=lambda m:torch.nn.functional.interpolate(x,size=(224,1),mode=m).flatten().long().numpy();assert (f('nearest')==floor_index(512,224)).all() and (f('nearest-exact')==exact_index(512,224)).all();print('ok')"
 ```
 
 **预先写定的判读：**
@@ -107,6 +109,50 @@ python -c "import torch,sys;sys.path.insert(0,'experiments');from resolution_cei
 - 介于两者之间：做 A1（只改推理），不急着重训。
 
 ---
+
+### 2.4 2026-12-02 真实 valid 标签的结果 [用户回传，21 例]
+
+| 网格 | 变体 | 主 Dice 上限 % | 损失 pp | 其中椎体 | 椎管 | 椎间盘 |
+|---|---|---:|---:|---:|---:|---:|
+| 224 | V1 现有管线 | 85.39 | 14.61 | 4.22 | 0.52 | 9.88 |
+| 224 | V2 只改推理（双线性） | 90.35 | 9.65 | 2.85 | 0.35 | 6.45 |
+| 224 | V3 nearest-exact（需重训） | 94.22 | 5.78 | 1.79 | 0.24 | 3.75 |
+| 224 | V4 完美软预测 | 98.90 | 1.10 | 0.31 | 0.03 | 0.76 |
+| 384 | V1 现有管线 | 93.62 | 6.38 | 1.82 | 0.21 | 4.36 |
+| 384 | V3 nearest-exact | 98.71 | 1.29 | 0.40 | 0.05 | 0.85 |
+
+224 V1 下逐类上限：L5/S1 椎间盘 73.26%、L4/L5 74.34%，其余椎间盘 75–83%（T9/T10 只有 1 例，66.23%）；腰椎椎体约 91–92%，椎管 92.58%。
+
+**解读。**
+
+1. **比合成估算更严重。** 历史文档里 A 剩余约 19.84pp 的 Dice 损失中，椎间盘占 11.60pp；现有转换在完美预测下就要丢 14.61pp，其中椎间盘 9.88pp。A 的三种子主 Dice 79.752% 离 224 V1 上限只差约 5.6pp。Dice 损失不能严格相加，这只是量级判断，但“椎间盘差得多主要是模型问题”这一说法不再成立 [推断]。
+2. **组间比较仍然有效。** 所有组用同一条管线，之前的组间差值不受影响；变的是绝对数字和“误差主要在哪里”。在模型自身约 5.6pp 的误差里，SPIDER_126 这类整卷错号的占比相对变大。
+3. **valid 原生切片大多是 384–448 宽**（报告列出的转置后形状有 384×293、384×610、448×448 等），不是第 2.2 节假设的 512。所以 384 网格对部分病例几乎就是原生分辨率，384 的数字不能直接外推到更大的原生切片。
+4. **脚本的一处小误差已修正。** torch 的 `nearest` 用 float32 计算源坐标；回传这次用的是 float64，放大方向上在少数整数点会差一个像素（例如 224→384 的 384 行里有 3 行）。已改为 float32，并在本地对 180–720 与 224/256/320/384/448 之间的 5410 组尺寸逐一与 torch 2.15 核对完全一致。对 85.39% 的影响应在小数点后两位以内 [推断]，重跑可得准确值。
+5. 新增 V5–V7 三种**只改推理**的对齐变体：按训练标签的实际采样位置 `floor(j·in/out)` 做 nearest（V5）或线性插值（V6），或只校正一个常数平均偏移（V7）。在合成数据上它们比 V2 更接近 V3。真实上限可以用同一命令重跑 `resolution_ceiling.py` 得到。
+
+**A1：在现有检查点上配对推理（零训练）。**
+
+```sh
+python tools/evaluate_upsampling.py \
+  --run A:42=outputs/case_reference_20261112/screen/A/last.pt \
+  --run A:43=outputs/case_reference_followup_20261116/training/seed43/A/last.pt \
+  --run A:44=outputs/case_reference_followup_20261116/training/seed44/A/last.pt \
+  --run JOINT:42=outputs/reference_joint_20261127/training/seed42/JOINT-pos/last.pt \
+  --run JOINT:43=outputs/reference_joint_20261127/training/seed43/JOINT-pos/last.pt \
+  --run JOINT:44=outputs/reference_joint_20261127/training/seed44/JOINT-pos/last.pt \
+  --output-dir outputs/upsampling_paired_20261202
+```
+
+路径按配置里的 `output_dir` 和 `reference_teacher` 写；如果检查点不在这些位置，换成实际路径（需要第 6000 步的 `last.pt`，和之前的比较一致）。脚本对每个检查点跑一次 valid，得到同一 logits 的 V1、V2、V5、V6、V7 五种放大结果，再用现有的 `evaluate_volumes` 跑一遍并断言 V1 与它逐例完全一致，不一致就报错退出。它只读 valid，不读 test，不改 `freqssl/`。本地验证（在合并 12-02 仓库精简 3b71158 之后重跑）：用仓库 smoketest 的合成数据训练 1 步的 A 和 2 步的 JOINT，V1 与 `evaluate_volumes`、与训练时写出的 `valid_step_*.json` 都一致；网格等于原生尺寸时五种变体都退化为恒等。`--network` 只接受 `teacher1`/`student1`（精简后评估只保留这两个），默认用检查点的主网络。**没有在真实数据和 GPU 上跑过**，本地用的是 torch 2.15，不是集群的 2.0.1。
+
+输出 `report.md`：每个检查点每种变体的主 Dice、union、椎间盘 Dice、灾难性错号例数，以及相对 V1 的配对差值（按病例 bootstrap）。
+
+**预先写定的判读。**
+
+- 某个只改推理的变体在 A 和 JOINT 的 6 个检查点上主 Dice 都高于 V1，且两组的区间都不跨 0：今后所有评估改用它（对所有组同样适用，论文里作为评估管线说明，不作为贡献）。
+- 只改推理的增益明显小于第 2.4 节同名变体的上限：说明网络并没有学到 floor 采样的偏移，A2（nearest-exact 标签重训）更值得做。
+- A 与 JOINT 的组间差随变体明显改变（例如差值缩小一半以上）：之前的组间结论需要在新管线下重新报告。
 
 ## 3. 四个方向
 
@@ -196,7 +242,7 @@ B0 回答“JOINT 的第二个网络是否必要”，而且是零训练、同�
 
 **三道零训练门槛（任何一道不过就停）。**
 
-1. **G1 层级对应**：D5b 的 C 项（`experiments/audit_spider_followup.py`，已写好，等回传）确认分级的 IVD 编号与掩膜椎间盘编号一致。
+1. **G1 层级对应**：D5b 的 C 项（`tools/audit_spider_followup.py`，已写好，等回传）确认分级的 IVD 编号与掩膜椎间盘编号一致。
 2. **G2 退变是否影响分割**：用 A 三种子 `valid_step_6000.json` 里逐例逐类的 Dice，与分级按层级连接，看椎间盘 Dice 是否随 Pfirrmann 升高、变窄而下降（约 21 例 × 7 层 ≈ 150 个椎间盘，按病例做聚类 bootstrap）。没有明显关系，D 的动机就不成立。我找到的直接相关论文（PMC11372286，标题为 “Neural network segmentation of disc volume from magnetic resonance images and the effect of degeneration and spinal level”）没读到正文，不能引用其结论。
 3. **G3 文本对照**：路线图 T0（随机向量替换文本，保持范数和类间余弦），再加“病人间打乱报告”。D-cond 相对两者都要 ≥ +0.3pp 才能主张报告语义。
 

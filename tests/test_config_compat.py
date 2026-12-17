@@ -1,7 +1,7 @@
 """Configs and checkpoints written before the 2026-12-02 cleanup still load."""
 import pytest
 
-from freqssl.config import RETIRED_PARAMETERS, RETIRED_SWITCHES, ExperimentConfig
+from levelkey.config import RETIRED_PARAMETERS, RETIRED_SWITCHES, ExperimentConfig
 
 
 def saved_before_cleanup(**overrides):
