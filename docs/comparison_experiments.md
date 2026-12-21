@@ -11,6 +11,8 @@ JOINT-pos-TA 是 LevelKey 主方法。后续训练、数据路径及评估口径
 
 整卷结果和配对区间由 [score.py](../scripts/score.py) 输出。解释后期退化时用 [jointpos_stability.py](../tools/jointpos_stability.py)，研究稀有节段与错号时用 [rare_level_audit.py](../tools/rare_level_audit.py) 和 [anchor_diagnostics.py](../tools/anchor_diagnostics.py)。真实标签的分辨率上限和仅改推理的对照分别用 [resolution_ceiling.py](../tools/resolution_ceiling.py) 和 [evaluate_upsampling.py](../tools/evaluate_upsampling.py)。
 
+[行内组织语义匹配方案](row_semantics_plan_20261221.md)先用冻结 BiomedCLIP 检查片内前后方向和整行组织检索，再规划固定参考片的 K0 与 K2。前两阶段使用[独立零训练入口](../tools/probe_row_semantics.py)，训练模块尚未接入。
+
 ## 实验产物
 
 - 当前 `for_next` 对照研究位于 `outputs/jointpos_mt_long_200e_seed42_for_next_20261207/`。在此目录保留全部训练臂的权重、冻结 A、两个预算的缓存、训练曲线、评分和 `evaluation/for_next_checkpoint_metrics.xlsx`。
