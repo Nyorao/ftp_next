@@ -70,6 +70,9 @@ CONFIGS=configs/reference_joint/seed42
 
 # 只给仅有 JOINT-pos 的旧研究补训 JOINT-pos-TA，输出到 pct10/JOINT-pos-TA。for_next 研究直接重跑长程入口。
 "$PYTHON" scripts/run_pseudo_anchor.py --study "$STUDY" --budget 10 --checkpoint-every 1720
+
+# 行内语义方案的 K0：复制 JOINT-pos-TA 配置，仅把训练参考片改为推理同款固定片（reference_sampling: fixed），输出到 pct10/JOINT-pos-TA-K0。
+"$PYTHON" scripts/run_fixed_reference.py --study "$STUDY" --budget 10
 ```
 
 ### 日志与续训

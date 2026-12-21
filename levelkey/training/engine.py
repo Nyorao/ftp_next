@@ -295,6 +295,7 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
             "image_exposures_per_center": 1 if cfg.slice_context == "none" else 3,
             "reference_condition": cfg.reference_condition,
             "reference_sources": cfg.reference_sources,
+            "reference_sampling": cfg.reference_sampling,
             "reference_teacher": cfg.reference_teacher,
             "pseudo_ruler": cfg.pseudo_ruler,
             "parameters_per_student": [sum(p.numel() for p in s.parameters()) for s in model.students],

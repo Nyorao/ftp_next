@@ -174,10 +174,14 @@ class ReferenceTrainingDataset(Dataset):
         case = _case_id(name)
         names = self.cache.groups[case]
         target_index = names.index(name)
-        candidates = [i for i in self.cache.candidates[case] if i != target_index]
-        candidates = candidates or self.cache.candidates[case]
-        rng = np.random.default_rng(np.random.SeedSequence([self.cfg.seed, self.base.epoch, index, 71349]))
-        reference_index = int(rng.choice(candidates))
+        if self.cfg.reference_sampling == 'fixed':
+            # The inference rule, even when the target is the reference slice.
+            reference_index = self.cache.selected[case]
+        else:
+            candidates = [i for i in self.cache.candidates[case] if i != target_index]
+            candidates = candidates or self.cache.candidates[case]
+            rng = np.random.default_rng(np.random.SeedSequence([self.cfg.seed, self.base.epoch, index, 71349]))
+            reference_index = int(rng.choice(candidates))
         reference_name = names[reference_index]
         probabilities = self.cache.read(reference_name)
         si = si_coordinates(1, self.base.image_size)[0]

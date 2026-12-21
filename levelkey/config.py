@@ -16,10 +16,11 @@ METHODS = ("supervised", "mean_teacher")
 # cycle reference variants). Checkpoints and YAMLs written before then still
 # carry these keys. A switch loads only at its "off" value; the parameters of a
 # switched-off arm had no effect and are dropped. The removed code is in git
-# history (commit 0061779).
+# history (commit 0061779). reference_sampling came back on 2026-12-21 with its
+# old meaning (fixed = the inference reference, cache.selected).
 RETIRED_SWITCHES = {
     "case_reference": "none", "context_position": "none",
-    "reference_sampling": "random", "reference_gt": False, "reference_cycle_weight": 0.0,
+    "reference_gt": False, "reference_cycle_weight": 0.0,
     "prompt_source": "none", "internal_text": "none", "text_bank": "",
     "text_alignment_weight": 0.0, "training_split": "",
     "pseudo_dice_weight": 0.0, "region_weight": 0.0,
@@ -51,6 +52,10 @@ class ExperimentConfig:
     reference_windows: tuple[int, int] = (2, 1)
     # case = KV-pos, neighbors = NB-pos, case_neighbors = JOINT-pos.
     reference_sources: str = "case"
+    # Case reference in training: random = one of the case's candidate slices per
+    # sample (LevelKey); fixed = the slice inference uses (max frozen-A canal area,
+    # select_reference), also when it is the target itself. Row-semantics plan K0.
+    reference_sampling: str = "random"
     # B1: rectify the EMA teacher's pseudo labels with a per-volume level ruler
     # from the frozen A cache (levelkey/data/level_ruler.py). anchor = A's anchor
     # slice, volume = row-wise majority over all slices of the case.
@@ -144,6 +149,11 @@ class ExperimentConfig:
             raise ValueError("reference_sources must be case, neighbors or case_neighbors")
         if self.reference_sources != "case" and self.reference_condition != "position":
             raise ValueError("Neighbour references require reference_condition=position")
+        if self.reference_sampling not in ("random", "fixed"):
+            raise ValueError("reference_sampling must be random or fixed")
+        if self.reference_sampling == "fixed" and (self.reference_condition != "position"
+                                                    or self.reference_sources == "neighbors"):
+            raise ValueError("reference_sampling=fixed needs a case reference branch")
         if self.pseudo_ruler not in ("none", "anchor", "volume"):
             raise ValueError("pseudo_ruler must be none, anchor or volume")
         if self.pseudo_ruler != "none":
@@ -214,6 +224,9 @@ class ExperimentConfig:
             values["labeled_cases"] = list(self.labeled_cases)
         else:
             values.pop("labeled_cases")
+        if self.reference_sampling == "random":
+            # Configs written before 2026-12-21 have no such key; keep them byte-identical.
+            values.pop("reference_sampling")
         if self.pseudo_anchor == "none":
             # Configs written before F1 have no such key; keep them byte-identical.
             values.pop("pseudo_anchor")
