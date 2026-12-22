@@ -319,9 +319,11 @@ def build_training_data(cfg):
         cache = ReferencePredictionCache(Path(cfg.reference_cache) / 'train', dataset, teacher_hash)
         manifest['reference_conditioning'] = dict(condition=cfg.reference_condition,
             teacher_sha256=teacher_hash, cache_manifest_sha256=cache.manifest_hash,
-            sampling='random', gt_curriculum=False,
+            sampling=cfg.reference_sampling, gt_curriculum=False,
             reference_labels_restricted_to_labeled_files=True, geometry=receipt)
         dataset = ReferenceTrainingDataset(dataset, cfg, cache)
+        if cfg.row_bundle:
+            manifest['row_bundle_sha256'] = cfg.row_bundle_sha256
         if cfg.pseudo_anchor != 'none':
             from levelkey.data.tissue_anchor import MIN_SUPPORT, TISSUES, TissueAnchorDataset
             dataset = TissueAnchorDataset(dataset, cache, disc_alignment=cfg.disc_alignment != "none")

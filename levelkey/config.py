@@ -56,6 +56,10 @@ class ExperimentConfig:
     # sample (LevelKey); fixed = the slice inference uses (max frozen-A canal area,
     # select_reference), also when it is the target itself. Row-semantics plan K0.
     reference_sampling: str = "random"
+    # K2: fixed text/projection bundle and image-only response cache.
+    row_bundle: str = ""
+    row_bundle_sha256: str = ""
+    row_cache: str = ""
     # B1: rectify the EMA teacher's pseudo labels with a per-volume level ruler
     # from the frozen A cache (levelkey/data/level_ruler.py). anchor = A's anchor
     # slice, volume = row-wise majority over all slices of the case.
@@ -154,6 +158,14 @@ class ExperimentConfig:
         if self.reference_sampling == "fixed" and (self.reference_condition != "position"
                                                     or self.reference_sources == "neighbors"):
             raise ValueError("reference_sampling=fixed needs a case reference branch")
+        if self.row_bundle:
+            if (len(self.row_bundle_sha256) != 64 or not self.row_cache or self.num_workers != 0
+                    or self.reference_sampling != "fixed" or self.reference_sources != "case_neighbors"
+                    or self.pseudo_anchor != "tissue" or self.pseudo_ruler != "none"
+                    or self.disc_alignment != "none" or not self.labeled_cases):
+                raise ValueError("K2 needs a pinned bundle, cache, fixed JOINT-pos-TA and num_workers=0")
+        elif self.row_bundle_sha256 or self.row_cache:
+            raise ValueError("Missing K2 row bundle")
         if self.pseudo_ruler not in ("none", "anchor", "volume"):
             raise ValueError("pseudo_ruler must be none, anchor or volume")
         if self.pseudo_ruler != "none":
@@ -227,6 +239,9 @@ class ExperimentConfig:
         if self.reference_sampling == "random":
             # Configs written before 2026-12-21 have no such key; keep them byte-identical.
             values.pop("reference_sampling")
+        if not self.row_bundle:
+            for key in ("row_bundle", "row_bundle_sha256", "row_cache"):
+                values.pop(key)
         if self.pseudo_anchor == "none":
             # Configs written before F1 have no such key; keep them byte-identical.
             values.pop("pseudo_anchor")

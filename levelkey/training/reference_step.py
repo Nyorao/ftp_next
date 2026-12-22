@@ -28,6 +28,9 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
     if not labeled.any() or not (~labeled).any():
         raise ValueError('Reference training requires both labeled and unlabeled targets')
     reference = {key: batch['reference_' + key].to(device) for key in ('image', 'probabilities', 'si', 'valid')}
+    if cfg.row_bundle:
+        for key in ('row_query','row_key'):
+            reference[key] = batch['reference_' + key].to(device)
     neighbors = cfg.reference_sources in ('neighbors', 'case_neighbors')
     if neighbors:
         for key in ('neighbor_image', 'neighbor_probabilities', 'neighbor_valid'):
@@ -63,6 +66,11 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
     condition['mix'][~labeled] = mask
     optimizer.zero_grad(set_to_none=True)
     student = model.students[0]
+    record = cfg.row_bundle and (step == 0 or (step+1) % cfg.log_every == 0)
+    if record:
+        from levelkey.models.row_semantics import RowRecorder
+        mixer = student.reference_adapters[0].row_mixer
+        mixer.recorder = RowRecorder(self_pairs=batch['reference_is_target'].tolist())
     aux_weight = alignment_weight(step) if alignment is not None else 0.
     if aux_weight:
         features, e1 = student.forward_features(strong, reference=condition, return_e1=True)
@@ -99,6 +107,9 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
         metrics["disc_alignment"] = dict(**stats, loss=float(aux.detach()), weight=aux_weight,
                                          e1_grad_norm=float(e1.grad.norm()))
     metrics.update(anchor_metrics)
+    if record:
+        metrics['row_semantics'] = mixer.recorder.summary()
+        mixer.recorder = None
     metrics['reference_gates'] = [float(m.gate.detach().tanh()) for m in student.reference_adapters]
     if neighbors:
         metrics['reference_sources'] = cfg.reference_sources

@@ -11,7 +11,7 @@ JOINT-pos-TA 是 LevelKey 主方法。后续训练、数据路径及评估口径
 
 整卷结果和配对区间由 [score.py](../scripts/score.py) 输出。解释后期退化时用 [jointpos_stability.py](../tools/jointpos_stability.py)，研究稀有节段与错号时用 [rare_level_audit.py](../tools/rare_level_audit.py) 和 [anchor_diagnostics.py](../tools/anchor_diagnostics.py)。真实标签的分辨率上限和仅改推理的对照分别用 [resolution_ceiling.py](../tools/resolution_ceiling.py) 和 [evaluate_upsampling.py](../tools/evaluate_upsampling.py)。
 
-[行内组织语义匹配方案](row_semantics_plan_20261221.md)先用冻结 BiomedCLIP 检查片内前后方向和整行组织检索，再规划固定参考片的 K0 与 K2。前两阶段使用[独立零训练入口](../tools/probe_row_semantics.py)，训练模块尚未接入。
+[行内组织语义匹配实验](row_semantics_plan_20261221.md#7-空间关系监督对齐)先完成冻结 BiomedCLIP 的方向诊断和整行检索。17 例 T3 减 T1 的覆盖率差值在零训练时为 −0.310 个百分点，监督对齐后按病例留出评估为 +2.874 个百分点。分割阶段比较[固定参考片 K0](../scripts/run_fixed_reference.py)和[加入 E3 行内语义的 K2](../scripts/run_row_semantics.py)。
 
 ## 实验产物
 

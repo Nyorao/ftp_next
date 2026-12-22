@@ -21,6 +21,11 @@ SPIDER_DIR=/data/zhp/dataset_spine_for_next/spider
 - 10% 长程配置使用 17 个标注病例（344 片），20% 使用 34 个标注病例（713 片）。参考臂及 B1、F1 使用同一数据集、种子和标注划分的冻结 A 与概率缓存。
 - 构建缓存和训练参考臂、B1 时会核对冻结 A 的种子、分辨率、数据根目录、标注与无标注文件、验证病例。迁移冻结 A 时保留同一 run 的 `split.json`。B1 与参考分支一起启用时，两者须使用同一份冻结 A 和训练缓存。
 
+## 零训练预检
+
+- 已约定方案中的本地零训练预检可直接启动，无需另行确认。先检查已有结果和运行中的进程，避免重复计算。需要 GPU 时先用 `nvidia-smi` 选择空闲卡，使用独立输出目录，保留日志。
+- [行内组织语义预检](docs/row_semantics_plan_20261221.md)的 `check` 只核对输入。前两阶段使用 `run`，结束后核对退出状态、`directions.json`、`summary.json` 和两份逐病例表。预检不自动启动训练或 Q27 干预。
+
 ## 正式训练
 
 ### 启动前
@@ -132,6 +137,12 @@ CONFIGS=configs/reference_joint/seed42
 ### 椎间盘边界两侧的图文差分
 
 - [Q21 零训练验证计划](docs/disc_boundary_directions_plan_20261217.md)由 `tools/probe_disc_boundary_directions.py` 实现，依次运行 `text`、`gt`、`predict`、`score`，命令见脚本开头。冻结 BiomedCLIP 双塔，先用 17 例标注训练病例构造已知偏移，再从 B 的 21 例 valid 原始 V7 预测生成候选。先保存分数和位移，再读取 valid GT 评分。不读取无标注病例的隐藏标签、患者分级或 test。
+
+### K2 行内语义分割
+
+- [对齐结果和分割命令](docs/row_semantics_plan_20261221.md#8-k0-与-k2-分割训练)对应 `for_next`、seed 42、10%。17 例空间关系监督对齐按病例留出，T3 减 T1 为 +2.874 个百分点。该数值衡量组织检索覆盖率，分割主比较仍用 K2 减 K0 的末步整卷验证 Dice。
+- 两臂使用 `tmux -L ftp_row_s42`。本次 K0 按记录的独立源码续训。K2 的 `scripts/run_row_semantics.py` 复用 `configs/JOINT-pos-TA-K2.pt` 与投影摘要，按需生成 `pct10/row_cache/`，第一次遇到每片时需要本地 BiomedCLIP 和额外计算时间。每步可查 `metrics.jsonl`，第 1 步和每 25 步的 `row_semantics` 记录语义门控及分头权重变化。
+- 两组完成后用 `last.pt`、`teacher1`、`offset_linear` 和同一 21 例 valid 配对评分。仅在 K2 主 Dice 严格高于 K0 时考虑 Q27。不要依据检索覆盖率、单次门值或最佳检查点启动干预。
 
 ### 单卷推理
 

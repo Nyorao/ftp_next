@@ -5,7 +5,7 @@ import json
 import pytest
 
 from levelkey.config import ExperimentConfig, load_config
-from tests.test_smoke import CONFIG_DIR, prepare_assets, shrink, start_and_resume, workspace  # noqa: F401
+from test_smoke import CONFIG_DIR, prepare_assets, shrink, start_and_resume, workspace  # noqa: F401
 
 MAIN = CONFIG_DIR / "reference_joint/seed42/JOINT-pos-TA.yaml"
 

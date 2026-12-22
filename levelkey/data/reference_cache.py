@@ -152,6 +152,9 @@ class ReferenceTrainingDataset(Dataset):
     def __init__(self, base, cfg, cache):
         self.base, self.cfg, self.cache = base, cfg, cache
         self.lookup = {name: i for i, name in enumerate(base.names)}
+        if cfg.row_bundle:
+            from levelkey.data.row_features import RowCache
+            self.row_cache = RowCache(cfg, 'train', cache)
 
     def __len__(self):
         return len(self.base)
@@ -188,6 +191,9 @@ class ReferenceTrainingDataset(Dataset):
         valid = torch.ones_like(si)
         parts = [probabilities, si, valid]
         channels = [('probabilities', 20), ('si', 1), ('valid', 1)]
+        if self.cfg.row_bundle:
+            parts.append(si.transpose(-1, -2))
+            channels.append(('ap', 1))
         image = torch.cat([self._image(reference_name)])
         auxiliary = torch.cat(parts)
         image, _, auxiliary = self.base._geometry(image, None, index, auxiliary, 'bilinear')
@@ -199,6 +205,12 @@ class ReferenceTrainingDataset(Dataset):
         for key in fields:
             if key != 'valid':
                 fields[key] = fields[key] / validity.clamp_min(1e-8)
+        if self.cfg.row_bundle:
+            from levelkey.data.row_features import warp_fields
+            raw = torch.cat((self.row_cache.read(name, False), self.row_cache.read(reference_name, True)))
+            size = tuple(s//8 for s in self.base.image_size)
+            warped = warp_fields(raw, fields['si'], fields.pop('ap'), size)
+            fields['row_query'], fields['row_key'] = warped.split((8, 12))
         sample.update({'reference_' + key: value for key, value in fields.items()})
         sample.update(reference_image=image, reference_name=reference_name,
                       reference_index=reference_index, reference_is_target=reference_name == name)

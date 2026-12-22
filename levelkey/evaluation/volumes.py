@@ -100,6 +100,9 @@ def prepare_validation(cfg, split="valid"):
             dataset.test_source = (cfg.reference_teacher, teacher_hash)
         else:
             dataset.reference_cache = ReferencePredictionCache(cache_dir, dataset, teacher_hash)
+        if cfg.row_bundle:
+            from levelkey.data.row_features import RowCache
+            dataset.row_cache = RowCache(cfg, split, getattr(dataset, 'reference_cache', None))
     return dataset, records
 
 
@@ -140,7 +143,7 @@ def _context_case_slices(model, dataset, indices, record, device, network, batch
             read_probability = probabilities.__getitem__
             reference_index = None
         iterator = iter_reference_logits(backbone, len(names), read, read_probability, device, batch_size,
-                                         reference_index=reference_index)
+            reference_index=reference_index, read_row=lambda i, ref: dataset.row_cache.read(names[i], ref, device))
     else:
         iterator = iter_cached_logits(backbone, len(names), read, device, batch_size)
     for start, logits in iterator:
@@ -156,7 +159,7 @@ def _context_case_slices(model, dataset, indices, record, device, network, batch
 
 @torch.inference_mode()
 def evaluate_volumes(model, dataset, records, device, networks=("teacher1",), batch_size=8,
-                     upsample=DEFAULT_UPSAMPLE):
+                     upsample=DEFAULT_UPSAMPLE, row_example=None):
     """Score named networks from the same in-memory checkpoint, independently.
 
     Each slice's class probabilities go from the network grid to the original
@@ -195,6 +198,11 @@ def evaluate_volumes(model, dataset, records, device, networks=("teacher1",), ba
         for record in records:
             slices = {network: [] for network in networks}
             case_names = record["slice_names"]
+            row_stats = {}
+            if hasattr(dataset, 'row_cache') and 'teacher1' in networks:
+                from levelkey.models.row_semantics import RowRecorder
+                mixer = model.teachers[0].reference_adapters[0].row_mixer
+                mixer.recorder = RowRecorder(visualize=row_example is not None and not cases['teacher1'])
             context = dataset.slice_context != "none"
             if context:
                 probabilities = None
@@ -205,6 +213,13 @@ def evaluate_volumes(model, dataset, records, device, networks=("teacher1",), ba
                                                         network, batch_size, upsample, linear, probabilities)
                           for network in networks}
                 del probabilities
+                if hasattr(dataset, 'row_cache') and 'teacher1' in networks:
+                    monitor = mixer.recorder
+                    mixer.recorder = None
+                    row_stats['teacher1'] = monitor.summary()
+                    if monitor.example is not None:
+                        np.savez_compressed(row_example, case=record['case'], target=case_names[0],
+                                            **monitor.example)
             for start in ([] if context else range(0, len(case_names), batch_size)):
                 samples = [dataset[indices[name]] for name in case_names[start:start + batch_size]]
                 images = torch.stack([sample["image"] for sample in samples]).to(device)
@@ -231,6 +246,8 @@ def evaluate_volumes(model, dataset, records, device, networks=("teacher1",), ba
                                          surfaces=False)
                 cases[network].append({"case": record["case"], "classes": classes,
                                        "anatomy": anatomical_diagnostics(prediction, target)})
+                if network in row_stats:
+                    cases[network][-1]['row_semantics'] = row_stats[network]
                 del prediction
             del target, reference
     finally:

@@ -7,7 +7,8 @@ their residuals are added to the same stride-8/16 CRF features.
 
 Spatial axes are (AP, SI). Coordinates are normalized *unaugmented* SI pixel
 centres, transported with the image, not row numbers in the augmented tensor.
-Keys are positional encodings of SI only; values come from the mask encoder.
+K2 optionally redistributes the case E3 attention within original SI bins.
+Values always come from the mask encoder.
 """
 import math
 
@@ -80,6 +81,7 @@ class RowWindowAttention(nn.Module):
         bias = -.5 * (torch.arange(-window, window + 1).float() / window).square()
         self.row_bias = nn.Parameter(bias[None].repeat(heads, 1))
         self.attention_macs = 0
+        self.row_mixer = None
 
     def _bias(self, delta):
         index = (delta + self.window).clamp(0, 2 * self.window)
@@ -88,7 +90,7 @@ class RowWindowAttention(nn.Module):
         fraction = index - lower
         return self.row_bias[:, lower] * (1 - fraction) + self.row_bias[:, upper] * fraction
 
-    def attend(self, q, k, v, qy, ky, qvalid, kvalid, rows):
+    def attend(self, q, k, v, qy, ky, qvalid, kvalid, rows, semantic=None):
         # Each batch element owns a reference bank. No cross-patient softmax.
         outputs = []
         for batch in range(len(q)):
@@ -114,16 +116,21 @@ class RowWindowAttention(nn.Module):
             logits = logits.masked_fill(~legal[None], -1e9)
             weights = logits.softmax(-1) * legal[None]
             weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-12)
+            if semantic is not None:
+                weights = self.row_mixer(semantic, batch, weights, indices, legal, query_y,
+                                         ky[batch], rows, kvalid[batch])
             output = torch.einsum("hqk,qkhd->qhd", weights, value).flatten(1)
             outputs.append(output)
             self.attention_macs += 2 * len(query_y) * indices.shape[1] * self.dimension
         return torch.stack(outputs)
 
-    def forward(self, feature, key_image, value_mask, qsi, ksi, qvalid, kvalid):
+    def forward(self, feature, key_image, value_mask, qsi, ksi, qvalid, kvalid, fields=None):
         b, c, h, w = feature.shape
         flatten = lambda x: x.flatten(2).transpose(1, 2)
         qy, ky = qsi.flatten(1), ksi.flatten(1)
-        q = self.query(self.query_norm(flatten(feature))) + position_encoding(qy * w, self.dimension)
+        q_image = self.query_norm(flatten(feature))
+        q = self.query(q_image) + position_encoding(qy * w, self.dimension)
+        semantic = None
         if key_image is None:
             # Neighbour branch: keys are SI positions only.
             k = position_encoding(ky * w, self.dimension)
@@ -131,10 +138,15 @@ class RowWindowAttention(nn.Module):
             # Case branch (KV-pos): the key projection of the reference
             # features is multiplied by zero, so keys are again SI positions
             # only. Kept bit for bit; see the class docstring.
-            content = self.key(self.key_norm(flatten(key_image)))
+            k_image = self.key_norm(flatten(key_image))
+            content = self.key(k_image)
             k = content * 0. + position_encoding(ky * w, self.dimension)
+            if self.row_mixer is not None:
+                if fields is None:
+                    raise ValueError('K2 requires target and reference row features')
+                semantic = self.row_mixer.prepare(q_image, k_image, fields)
         v = self.value(flatten(value_mask))
-        result = self.attend(q, k, v, qy, ky, qvalid.flatten(1), kvalid.flatten(1), w)
+        result = self.attend(q, k, v, qy, ky, qvalid.flatten(1), kvalid.flatten(1), w, semantic)
         residual = self.gate.tanh() * self.output(result.transpose(1, 2).reshape(b, self.dimension, h, w))
         # output has a bias; no eligible bank must still produce exactly zero.
         with torch.no_grad():
@@ -160,7 +172,7 @@ class ReferenceContextUNet(ContextUNet):
     reference_condition = "position"
 
     def __init__(self, num_classes, base_channels, max_channels, mode="adaptive",
-                 reference_windows=(2, 1), reference_sources="case"):
+                 reference_windows=(2, 1), reference_sources="case", row_bundle="", row_bundle_sha256=""):
         super().__init__(num_classes, base_channels, max_channels, mode)
         if reference_sources not in REFERENCE_SOURCES:
             raise ValueError("Unknown reference_sources")
@@ -169,6 +181,8 @@ class ReferenceContextUNet(ContextUNet):
         self.uses_neighbor_reference = reference_sources in ("neighbors", "case_neighbors")
         self.reference_teacher_path = ""
         self.reference_teacher_sha256 = ""
+        self.row_bundle = row_bundle
+        self.row_bundle_sha256 = row_bundle_sha256
         channels = [self.widths[k] for k in (3, 4)]
         if self.uses_case_reference:
             with torch.random.fork_rng(devices=[]):
@@ -191,6 +205,10 @@ class ReferenceContextUNet(ContextUNet):
                 self.neighbor_mask_encoder = MaskEncoder(channels)
                 self.neighbor_adapters = nn.ModuleList(
                     RowWindowAttention(c, w) for c, w in zip(channels, reference_windows))
+        if row_bundle:
+            from levelkey.models.row_semantics import RowMixer
+            with torch.random.fork_rng(devices=[]):
+                self.reference_adapters[0].row_mixer = RowMixer(channels[0], reference_windows[0])
 
     def prepare_reference(self, image, probabilities, si, valid, encoded=None):
         if image.ndim != 4 or image.shape[1] != 1 or probabilities.shape != (len(image), 20, *image.shape[-2:]):
@@ -280,18 +298,24 @@ class ReferenceContextUNet(ContextUNet):
             original = skips[level]
             shape = original.shape[-2:]
             qsi, qvalid = spatial_resize(query_si, shape), spatial_resize(query_valid, shape)
-            def case_residual(reference, si, valid):
+            def case_residual(reference, si, valid, active):
+                fields = None
+                if self.row_bundle and offset == 0:
+                    fields = reference['row_query'], reference['row_key'], active.flatten(1)
                 return self.reference_adapters[offset](original, reference["key"], reference["value"],
-                    si, reference["si"], valid, reference["valid"])
-            def neighbor_residual(reference, si, valid):
+                    si, reference["si"], valid, reference["valid"], fields)
+            def neighbor_residual(reference, si, valid, active):
                 return self.neighbor_adapters[offset](original, None, reference["value"],
                     si, reference["si"], valid, reference["valid"])
             def routed(residual, level_bank):
-                own = residual(level_bank, qsi, qvalid)
-                if donor is not None and mix is not None and bool(mix.any()):
+                mixed = donor is not None and mix is not None and bool(mix.any())
+                mask = spatial_resize(mix, shape) if mixed else None
+                own = residual(level_bank, qsi, qvalid, 1-mask if mixed else qvalid)
+                if mixed:
                     other = {key: None if value is None else value[donor] for key, value in level_bank.items()}
-                    borrowed = residual(other, qsi[donor], qvalid[donor])
-                    mask = spatial_resize(mix, shape)
+                    if 'row_query' in other and self.reference_adapters[0].row_mixer.recorder is not None:
+                        self.reference_adapters[0].row_mixer.recorder.source = donor.tolist()
+                    borrowed = residual(other, qsi[donor], qvalid[donor], mask)
                     own = own * (1 - mask) + borrowed * mask
                 return own
             value = original
@@ -313,6 +337,8 @@ class ReferenceContextUNet(ContextUNet):
             return self.context_features(triplets)
         bank = (self.prepare_reference(reference["image"], reference["probabilities"],
             reference["si"], reference["valid"]) if self.uses_case_reference else None)
+        if self.row_bundle:
+            bank[0].update(row_query=reference['row_query'], row_key=reference['row_key'])
         neighbors = self.prepare_neighbors(reference) if self.uses_neighbor_reference else None
         if not self.training:
             if reference.get('donor') is not None:

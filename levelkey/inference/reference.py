@@ -16,7 +16,7 @@ from levelkey.inference.profiling import ConvCounter
 
 @torch.inference_mode()
 def iter_reference_logits(backbone, count, read_image, read_probability, device, batch_size=8,
-                          *, reference_index=None, stats=None):
+                          *, reference_index=None, stats=None, read_row=None):
     if backbone.training or count < 1 or batch_size < 1:
         raise ValueError('Reference cache requires eval mode and a nonempty case')
     if reference_index is None:
@@ -61,6 +61,10 @@ def iter_reference_logits(backbone, count, read_image, read_probability, device,
         encode([reference_index])
         encoded = [v[None] for v in cache[reference_index]]
         bank = backbone.prepare_reference(image, probability, si, valid, encoded)
+        if getattr(backbone, 'row_bundle', ''):
+            if read_row is None:
+                raise ValueError('Missing image-only K2 features at inference')
+            bank[0]['row_key'] = read_row(reference_index, True)[None].to(device)
     encoded_until = 0
     # Fixed output microbatches preserve arithmetic independently of caller batching.
     for start in range(0, count, micro):
@@ -84,6 +88,13 @@ def iter_reference_logits(backbone, count, read_image, read_probability, device,
         coords = si_coordinates(micro, shape, device)
         valid = torch.ones_like(coords); valid[end-start:] = 0
         local_bank = (None if bank is None else backbone.select_bank(bank, torch.zeros(micro, device=device, dtype=torch.long)))
+        if getattr(backbone, 'row_bundle', ''):
+            q = torch.stack([read_row(i, False) for i in range(start,end)])
+            local_bank[0]['row_query'] = backbone._pad(q.to(device))
+            recorder = backbone.reference_adapters[0].row_mixer.recorder
+            if recorder is not None:
+                recorder.self_pairs = [i == reference_index for i in range(count)]
+                recorder.source = list(range(start,end))
         neighbor_bank = None
         if use_neighbors:
             encode_neighbors(min(count, end + 1))

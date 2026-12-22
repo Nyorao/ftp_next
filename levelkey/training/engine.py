@@ -244,6 +244,8 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
         torch.cuda.reset_peak_memory_stats(device)
     started = time.monotonic()
     training, sampler, split_manifest = build_training_data(cfg)
+    if cfg.row_bundle:
+        training.row_cache.device = device
     teacher_sha256 = split_manifest.get("reference_conditioning", {}).get("teacher_sha256", "")
     validation, records = prepare_validation(cfg)
     if teacher_sha256 and validation.reference_cache.manifest["teacher_sha256"] != teacher_sha256:
@@ -303,6 +305,7 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
             "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
             "test_content_accessed": False,
             "supervision": "confidence-masked hard pseudo labels" + (
+                " + train-only mask-aligned row relation projection" if cfg.row_bundle else "") + (
                 " + train-only disc grades (" + cfg.disc_alignment + ")" if alignment is not None else ""),
             "not_official_reproduction": True, "efficacy_verified": False})
     def save(name):
@@ -343,8 +346,10 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
                                    "best_dice": None if best < 0 else best})
                     if step % cfg.eval_every == 0 or step == cfg.max_steps:
                         networks = ["student1", "teacher1"]
+                        diagnostics = dict(row_example=output/f"row_step_{step}.npz") if cfg.row_bundle else {}
                         last_validation = evaluate_volumes(model, validation, records, device,
-                                                           networks=networks, batch_size=cfg.eval_batch_size)
+                                                           networks=networks, batch_size=cfg.eval_batch_size,
+                                                           **diagnostics)
                         write_json(output / f"valid_step_{step}.json", last_validation)
                         score = last_validation[cfg.primary_network]["overall"]["dice"]
                         log.write(json.dumps({"kind": "validation", "step": step,
