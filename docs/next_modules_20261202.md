@@ -242,7 +242,7 @@ B0 回答“JOINT 的第二个网络是否必要”，而且是零训练、同�
 
 **三道零训练门槛（任何一道不过就停）。**
 
-1. **G1 层级对应**：D5b 的 C 项（`tools/audit_spider_followup.py`，已写好，等回传）确认分级的 IVD 编号与掩膜椎间盘编号一致。
+1. **G1 层级对应**。用 D5b 的 C 项核对分级的 IVD 编号与掩膜椎间盘编号是否一致。历史脚本 `audit_spider_followup.py` 见[清理记录](comparison_experiments.md#2026-12-22-清理记录)。
 2. **G2 退变是否影响分割**：用 A 三种子 `valid_step_6000.json` 里逐例逐类的 Dice，与分级按层级连接，看椎间盘 Dice 是否随 Pfirrmann 升高、变窄而下降（约 21 例 × 7 层 ≈ 150 个椎间盘，按病例做聚类 bootstrap）。没有明显关系，D 的动机就不成立。我找到的直接相关论文（PMC11372286，标题为 “Neural network segmentation of disc volume from magnetic resonance images and the effect of degeneration and spinal level”）没读到正文，不能引用其结论。
 3. **G3 文本对照**：路线图 T0（随机向量替换文本，保持范数和类间余弦），再加“病人间打乱报告”。D-cond 相对两者都要 ≥ +0.3pp 才能主张报告语义。
 

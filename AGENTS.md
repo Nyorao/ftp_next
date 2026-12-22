@@ -23,6 +23,7 @@ SPIDER_DIR=/data/zhp/dataset_spine_for_next/spider
 
 ## 零训练预检
 
+- [实验产物和清理记录](docs/comparison_experiments.md#2026-12-22-清理记录)列出已删除的 11 月旧权重、历史工具和归档位置。12 月 E1 的 B、O、O-shuffle 仍保留完整检查点，供轨迹分析和 Q21 使用。
 - 已约定方案中的本地零训练预检可直接启动，无需另行确认。先检查已有结果和运行中的进程，避免重复计算。需要 GPU 时先用 `nvidia-smi` 选择空闲卡，使用独立输出目录，保留日志。
 - [行内组织语义预检](docs/row_semantics_plan_20261221.md)的 `check` 只核对输入。前两阶段使用 `run`，结束后核对退出状态、`directions.json`、`summary.json` 和两份逐病例表。预检不自动启动训练或 Q27 干预。
 

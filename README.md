@@ -153,12 +153,12 @@ scripts/                     命令行入口
   run_pseudo_ruler.py          在长程研究上加跑 B1 臂（A-B1 / JOINT-pos-B1）
   run_pseudo_anchor.py         给只有 JOINT-pos 的旧研究补训 JOINT-pos-TA，并写出两者的对比
   run_disc_alignment.py        按 B、O、O-shuffle 的配对结果决定是否启动医学短句及后续对照
+  run_fixed_reference.py       K0 固定参考片对照
+  run_row_semantics.py         K2 行内语义分割及与 K0 的配对评分
   summarize_reference_joint.py 三种子汇总
-tools/                       一次性分析脚本，只读已有的 run 和数据，不在源码哈希里
+tools/                       实验分析、预检和辅助模型训练
   prepare_geometry_manifest.py 生成几何清单（data/ 里的清单由它产生）
-  audit_spider_sources.py  audit_spider_followup.py   SPIDER 原始发布的数据审计
   resolution_ceiling.py  evaluate_upsampling.py   用真实标签计算分辨率上限，比较上采样方式（A1）
-  diagnose_union_drop.py       union-present Dice 下降的分解
   anchor_diagnostics.py        参考片（锚定片）零训练诊断 Z0–Z5，含 B1 预检
   rare_level_audit.py          T9、T9/T10 稀有节段审计
   b1_breakdown.py  ruler_audit.py   B1 的配对拆解；B1 标尺与 GT 的对照
@@ -171,6 +171,10 @@ tools/                       一次性分析脚本，只读已有的 run 和数�
   train_disc_prompts.py        用标注训练病例训练纯视觉、直接分级、随机编码、文本四组分类器
   evaluate_disc_prompts.py     在已有 edge-cc 验证预测上做配对比较，含病例提示错排对照
   prepare_disc_alignment.py    E1 辅助监督的距离矩阵、训练集分级与错排表、冻结检查点回放和历史梯度裁剪统计
+  e1_alignment_checks.py       E1 三组实验的训练轨迹、边界校准与伪标签诊断
+  probe_disc_boundary_directions.py   Q21 椎间盘边界两侧的图文差分
+  probe_row_semantics.py       行内组织方向判断与检索预检
+  cache_row_alignment.py  train_row_alignment.py   缓存视觉特征并按病例留出训练空间关系投影
   edge_refiner.py              原生分辨率边缘带细化（冻结臂之后；train / evaluate，输出 score.py 格式的 <arm>+<name>[-cc]，并拆分改动体素和新增碎块）
   teacher_summary_gates.py     教师整卷层级摘要的零训练门槛：摘要准确率、掩码 argmax 上限、与 LevelKey 已读信息的冗余
 configs/

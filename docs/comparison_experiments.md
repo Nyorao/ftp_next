@@ -16,12 +16,38 @@ JOINT-pos-TA 是 LevelKey 主方法。后续训练、数据路径及评估口径
 ## 实验产物
 
 - 当前 `for_next` 对照研究位于 `outputs/jointpos_mt_long_200e_seed42_for_next_20261207/`。在此目录保留全部训练臂的权重、冻结 A、两个预算的缓存、训练曲线、评分和 `evaluation/for_next_checkpoint_metrics.xlsx`。
-- 旧数据长程研究及三种子参考分支研究的权重、配置、日志和评分留在各自的研究目录。它们用于历史复核，后续配对实验按同一数据划分重新比较。
+- 旧数据长程研究和三种子对照的 A、KV-pos、NB-pos、JOINT-pos、MERGE-pos 权重仍在原目录。保留原配置、训练日志和评分，供历史复核。
 - 原始 `for_next` 数据在 `/data/zhp/dataset_spine_for_next/spider/`。仓库 `data/` 保留旧数据复核、评分和推理所需的几何清单及审计记录。
 
-## 本机归档
+## 2026-12-22 清理记录
 
-以下路径已从 `outputs/` 移到 `outputs/_archive_20261209/`，并保留各自的相对路径。历史检查点仍记录原缓存位置。需要复评或续训旧实验时，先把对应缓存移回原位置。
+已从 11 月的 13 个淘汰实验中删除 26 份权重（每组的 `best.pt` 和 `last.pt`，合计 2.30 GiB）。权重未归档，原目录保留训练日志和验证记录，可复核历史指标。
+
+| 研究目录 | 删除权重的实验臂 |
+| --- | --- |
+| `case_reference_20261112/screen` | B、C |
+| `case_reference_followup_20261116/training` | seed 43、44 的 B |
+| `reference_conditioning_20261125/training` | seed 42、43、44 的 P1、KV，以及 seed 42 的 P1-GT、KV-GT、KV-fixed |
+
+12 月 E1 的 B、O、O-shuffle 保留全部检查点和诊断。Q21 的 `outputs/q21_s42_oUmSL4/` 保留锚点、Z1 分数、锁定的验证预测、哈希及报告。删除 114 份 `embeddings/` 缓存后，在临时目录运行 `score`，汇总、三份 CSV 和报告均与原结果逐字节一致。重新提取特征时会重建缓存。
+
+本机 `outputs/_archive_20261222/manifest.tsv` 记录原路径、处理方式、大小和 SHA256。只有标为 `archive` 的文件进入 `retired_outputs.tar.gz`，包括早期数据审计、探索性分析、未完成的预检和淘汰分支的诊断明细。压缩包内的路径相对于 `outputs/`。从仓库根目录校验并查看清单可用以下命令。
+
+```bash
+(cd outputs/_archive_20261222 && sha256sum -c SHA256SUMS)
+tar -tzf outputs/_archive_20261222/retired_outputs.tar.gz
+```
+
+SPIDER 原始发布审计、并集 Dice 下降拆解和 G3 轮廓偏移检验的历史脚本可从清理前的提交恢复。
+
+```bash
+git restore --source=19df129 --worktree -- tools/audit_spider_sources.py \
+  tools/audit_spider_followup.py tools/diagnose_union_drop.py tools/grading_offset_gate.py
+```
+
+## 2026-12-09 归档记录
+
+以下路径曾从 `outputs/` 移到 `outputs/_archive_20261209/`。2026-12-22 核对时，本机已无该归档目录。复评旧实验前需确认原缓存另有备份，或根据原配置和冻结 A 重建缓存。
 
 | 相对路径 | 内容 |
 | --- | --- |

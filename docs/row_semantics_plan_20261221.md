@@ -220,7 +220,7 @@ M(病例) = [M(病例,椎骨) + M(病例,椎管) + M(病例,椎间盘)] / 3
 
 ### 运行与核对
 
-- 本机结果在 `outputs/row_semantics_s42_QNCUaV/run/`。原运行 `outputs/row_semantics_s42_H3feUH/run.log` 记录了首批推理显存不足。补跑使用物理 GPU 1、进程内 `cuda:0`、批量 32、FP32，输入及权重摘要见 `protocol.json` 和 `vision.json`。
+- 本机结果在 `outputs/row_semantics_s42_QNCUaV/run/`。补跑使用物理 GPU 1、进程内 `cuda:0`、批量 32、FP32，输入及权重摘要见 `protocol.json` 和 `vision.json`。早期尝试的 `row_semantics_s42_H3feUH/run.log` 已[归档](comparison_experiments.md#2026-12-22-清理记录)，该日志仅记录输出目录检查报错。
 - 两份逐病例表均有 17 例。用同目录上级的 `verify.py` 从原生 PNG 标注和 17 份响应文件复算七组全行与完整视野的 M，核对 119 个响应数组、方向和检索汇总、配对区间及推进判断。复算结果一致。
 - [零训练入口](../tools/probe_row_semantics.py)与[测试](../tests/test_probe_row_semantics.py)可复现本轮流程。命名沿用本文定义，与[边界方向实验](disc_boundary_directions_plan_20261217.md)的同名组分开。
 
