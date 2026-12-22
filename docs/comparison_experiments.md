@@ -15,7 +15,7 @@ JOINT-pos-TA 是 LevelKey 主方法。后续训练、数据路径及评估口径
 
 ## 实验产物
 
-- 当前 `for_next` 对照研究位于 `outputs/jointpos_mt_long_200e_seed42_for_next_20261207/`。在此目录保留全部训练臂的权重、冻结 A、两个预算的缓存、训练曲线、评分和 `evaluation/for_next_checkpoint_metrics.xlsx`。
+- 当前 `for_next` 对照研究位于 `outputs/jointpos_mt_long_200e_seed42_for_next_20261207/`。原目录保留全部权重、冻结 A、10% 完整缓存、20% 验证缓存、训练曲线、评分和 `evaluation/for_next_checkpoint_metrics.xlsx`。20% 训练概率可由冻结 A [重新生成](#重建-20-训练缓存)。
 - 旧数据长程研究和三种子对照的 A、KV-pos、NB-pos、JOINT-pos、MERGE-pos 权重仍在原目录。保留原配置、训练日志和评分，供历史复核。
 - 原始 `for_next` 数据在 `/data/zhp/dataset_spine_for_next/spider/`。仓库 `data/` 保留旧数据复核、评分和推理所需的几何清单及审计记录。
 
@@ -44,6 +44,22 @@ SPIDER 原始发布审计、并集 Dice 下降拆解和 G3 轮廓偏移检验的
 git restore --source=19df129 --worktree -- tools/audit_spider_sources.py \
   tools/audit_spider_followup.py tools/diagnose_union_drop.py tools/grading_offset_gate.py
 ```
+
+### 重建 20% 训练缓存
+
+已删除本机 seed 42 研究的 `pct20/cache/train/` 下 3,732 份概率数组及临时压缩包，释放约 6.99 GiB。原清单、状态和回执移至 `outputs/_archive_20261222/pct20_cache/`，供核对原数据和冻结 A。验证仍使用原位的 418 份 `pct20/cache/valid/` 概率，10% 实验无需操作。
+
+在这份研究上补训 20% 参考臂、运行 B1 或读取训练概率前，从仓库根目录用原配置重建。选择空闲的物理 GPU 并替换示例中的编号。
+
+```bash
+STUDY=outputs/jointpos_mt_long_200e_seed42_for_next_20261207
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" scripts/build_reference_cache.py \
+  --config "$STUDY/pct20/configs/JOINT-pos.json" --device cuda:0
+```
+
+构建入口会复用验证缓存，完成后写入新回执。请保留旧回执在归档中，避免长程入口误判缓存已齐。此研究的旧配置缺少后来新增的 `pseudo_ruler` 默认字段，直接重跑当前长程入口会在配置比较时退出。
+
+重建可供新实验使用。原始清单包含运行时间，重建后的哈希会变化。CPU 抽查一例时，1,053,696 个像素中有 5 个的最大概率类别与原 GPU 缓存不同，参考片选择一致。
 
 ## 2026-12-09 归档记录
 
