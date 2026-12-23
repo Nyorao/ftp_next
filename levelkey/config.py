@@ -60,6 +60,9 @@ class ExperimentConfig:
     row_bundle: str = ""
     row_bundle_sha256: str = ""
     row_cache: str = ""
+    # K2-A and K2-B share foreground ranking. Only B adds a scoring matrix.
+    row_ranking_weight: float = 0.0
+    row_cross_match: bool = False
     # B1: rectify the EMA teacher's pseudo labels with a per-volume level ruler
     # from the frozen A cache (levelkey/data/level_ruler.py). anchor = A's anchor
     # slice, volume = row-wise majority over all slices of the case.
@@ -166,6 +169,13 @@ class ExperimentConfig:
                 raise ValueError("K2 needs a pinned bundle, cache, fixed JOINT-pos-TA and num_workers=0")
         elif self.row_bundle_sha256 or self.row_cache:
             raise ValueError("Missing K2 row bundle")
+        if (type(self.row_ranking_weight) not in (int, float) or not math.isfinite(self.row_ranking_weight)
+                or self.row_ranking_weight < 0 or type(self.row_cross_match) is not bool):
+            raise ValueError("Expected a finite nonnegative row_ranking_weight and boolean row_cross_match")
+        if self.row_ranking_weight and not self.row_bundle:
+            raise ValueError("Row ranking requires K2")
+        if self.row_cross_match and not self.row_ranking_weight:
+            raise ValueError("K2-B requires positive row_ranking_weight")
         if self.pseudo_ruler not in ("none", "anchor", "volume"):
             raise ValueError("pseudo_ruler must be none, anchor or volume")
         if self.pseudo_ruler != "none":
@@ -242,6 +252,9 @@ class ExperimentConfig:
         if not self.row_bundle:
             for key in ("row_bundle", "row_bundle_sha256", "row_cache"):
                 values.pop(key)
+        if not self.row_ranking_weight:
+            values.pop("row_ranking_weight")
+            values.pop("row_cross_match")
         if self.pseudo_anchor == "none":
             # Configs written before F1 have no such key; keep them byte-identical.
             values.pop("pseudo_anchor")

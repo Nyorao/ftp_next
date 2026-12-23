@@ -1,4 +1,4 @@
-"""Train the fixed-reference E3 semantic arm and score it against K0 on valid."""
+"""Train one fixed-reference E3 arm (K2, K2-A or K2-B) and score completed arms on valid."""
 import argparse
 from dataclasses import replace
 from pathlib import Path
@@ -16,10 +16,18 @@ from levelkey.utils import file_hash, read_json, write_json
 from scripts.run_pseudo_anchor import train
 
 NAME = 'JOINT-pos-TA-K2'
+ARMS = {'K2': NAME, 'K2-A': NAME+'-A', 'K2-B': NAME+'-B'}
 
 
-def prepare(study, alignment):
+def prepare(study, alignment, arm='K2', ranking_weight=None):
     directory = study.resolve()/'pct10'
+    name = ARMS[arm]
+    if arm == 'K2' and ranking_weight is not None:
+        raise ValueError('Only K2-A and K2-B accept a ranking weight')
+    if arm != 'K2' and ranking_weight is None:
+        ranking_weight = 0.1
+    if ranking_weight is not None and ranking_weight <= 0:
+        raise ValueError('Row ranking requires a positive weight')
     base = load_config(directory/'configs/JOINT-pos-TA-K0.json')
     source = alignment.resolve()
     report, receipt = read_json(source/'summary.json'), read_json(source/'protocol.json')
@@ -51,9 +59,9 @@ def prepare(study, alignment):
                 scale=protocol['prompts']['tower']['logit_scale'],
                 **{k:protocol[k] for k in ('grid','fields_mm','teacher_sha256','cache_sha256','geometry_sha256')})
     bundle = directory/'configs'/f'{NAME}.pt'
-    config = bundle.with_suffix('.json')
+    config = directory/'configs'/f'{name}.json'
     if not bundle.exists():
-        if config.exists():
+        if any((directory/'configs'/f'{n}.json').exists() for n in ARMS.values()):
             raise ValueError('Restore the K2 bundle paired with the existing config')
         with np.load(frozen/'text.npz') as texts:
             tensors = {key:torch.from_numpy(texts[key]) for key in ('name','attr')}
@@ -63,11 +71,13 @@ def prepare(study, alignment):
     saved = read_bundle(bundle, digest)
     if any(saved[k] != v for k,v in pack.items()):
         raise ValueError('Existing K2 bundle belongs to a different experiment')
-    cfg = replace(base, output_dir=str(directory/NAME), row_bundle=str(bundle), row_bundle_sha256=digest,
-                  row_cache=str(directory/'row_cache')).validate()
+    cfg = replace(base, output_dir=str(directory/name), row_bundle=str(bundle), row_bundle_sha256=digest,
+                  row_cache=str(directory/'row_cache'), row_ranking_weight=ranking_weight or 0.,
+                  row_cross_match=arm == 'K2-B').validate()
     if config.exists() and read_json(config) != cfg.to_dict():
         raise ValueError('Existing K2 config changed')
-    write_json(config, cfg.to_dict())
+    if not config.exists():
+        write_json(config, cfg.to_dict())
     return directory, base, cfg, config
 
 
@@ -75,11 +85,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--study', type=Path, required=True)
     parser.add_argument('--alignment', type=Path, required=True)
+    parser.add_argument('--arm', choices=ARMS, default='K2')
+    parser.add_argument('--ranking-weight', type=float, help='K2-A/B only, default 0.1')
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--prepare-only', action='store_true')
     args = parser.parse_args()
-    directory, base, cfg, config = prepare(args.study, args.alignment)
-    print('K2 configuration', config, flush=True)
+    directory, base, cfg, config = prepare(args.study, args.alignment, args.arm, args.ranking_weight)
+    print(args.arm, 'configuration', config, flush=True)
     if args.prepare_only:
         return
     train(directory, cfg, config, args.device)
@@ -90,10 +102,18 @@ def main():
                 or read_json(result)['step'] != arm.max_steps):
             print('Awaiting completed run:', arm.output_dir, 'Rerun the same command to score.')
             return
+    runs = ['pct10/JOINT-pos-TA-K0', 'pct10/'+ARMS[args.arm]]
+    if args.arm != 'K2':
+        for name in ARMS.values():
+            result = directory/name/'result.json'
+            if name != ARMS[args.arm] and result.exists():
+                status = read_json(result)
+                if status['status'] == 'completed' and status['step'] == cfg.max_steps:
+                    runs.append('pct10/'+name)
     subprocess.run([sys.executable, '-u', 'scripts/score.py', '--output-dir', str(directory.parent),
                     '--checkpoint', 'last', '--network', 'teacher1', '--device', args.device,
                     '--geometry-manifest', cfg.context_geometry_manifest, '--runs',
-                    'pct10/JOINT-pos-TA-K0', 'pct10/'+NAME], cwd=ROOT, check=True)
+                    *runs], cwd=ROOT, check=True)
 
 
 if __name__ == '__main__':

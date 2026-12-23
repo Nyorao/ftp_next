@@ -171,6 +171,14 @@ class ReferenceTrainingDataset(Dataset):
         image = _read_transposed(self.base.root / 'image' / name, torch.float32)[None, None]
         return F.interpolate(image, size=self.base.image_size, mode='bilinear', align_corners=False)[0]
 
+    def _ranking_label(self, name):
+        if name not in self.base.labeled_names:
+            raise ValueError(f'Row ranking requires a labeled reference: {name}')
+        label = _read_transposed(self.base.root / 'label' / name, torch.long)
+        if torch.any((label < 0) | (label >= 20)):
+            raise ValueError(f'Unexpected reference labels: {name}')
+        return F.interpolate(label[None, None].float(), size=self.base.image_size, mode='nearest')[0, 0].long()
+
     def __getitem__(self, index):
         sample = self.base[index]
         name = self.base.names[index]
@@ -196,7 +204,14 @@ class ReferenceTrainingDataset(Dataset):
             channels.append(('ap', 1))
         image = torch.cat([self._image(reference_name)])
         auxiliary = torch.cat(parts)
-        image, _, auxiliary = self.base._geometry(image, None, index, auxiliary, 'bilinear')
+        ref_label = None
+        if self.cfg.row_ranking_weight and sample['is_labeled']:
+            ref_label = self._ranking_label(reference_name)
+        image, ref_label, auxiliary = self.base._geometry(image, ref_label, index, auxiliary, 'bilinear')
+        if self.cfg.row_ranking_weight:
+            # Loss-only field. Never place reference annotations in the model input.
+            sample['row_reference_label'] = (ref_label if ref_label is not None
+                                              else torch.full_like(sample['label'], -100))
         image = torch.cat([(v-v.mean())/v.std(unbiased=False).clamp_min(1e-6) for v in image.split(1)])
         cursor, fields = 0, {}
         for key, count in channels:

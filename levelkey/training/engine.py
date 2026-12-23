@@ -306,6 +306,7 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
             "test_content_accessed": False,
             "supervision": "confidence-masked hard pseudo labels" + (
                 " + train-only mask-aligned row relation projection" if cfg.row_bundle else "") + (
+                " + labeled same-row foreground ranking" if cfg.row_ranking_weight else "") + (
                 " + train-only disc grades (" + cfg.disc_alignment + ")" if alignment is not None else ""),
             "not_official_reproduction": True, "efficacy_verified": False})
     def save(name):

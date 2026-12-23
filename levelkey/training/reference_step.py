@@ -15,6 +15,7 @@ from levelkey.data.tissue_anchor import anchor_keep, route_keep
 from levelkey.training.augment import aligned_cutmix, strong_view
 from levelkey.training.disc_alignment import alignment_weight
 from levelkey.training.losses import segmentation_loss, masked_pseudo_loss, linear_ramp
+from levelkey.training.row_ranking import ranking_loss
 
 
 NEIGHBOR_INTENSITY_OFFSETS = (800000011, 1000000007)
@@ -67,22 +68,36 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
     optimizer.zero_grad(set_to_none=True)
     student = model.students[0]
     record = cfg.row_bundle and (step == 0 or (step+1) % cfg.log_every == 0)
+    if cfg.row_bundle:
+        mixer = student.reference_adapters[0].row_mixer
     if record:
         from levelkey.models.row_semantics import RowRecorder
-        mixer = student.reference_adapters[0].row_mixer
         mixer.recorder = RowRecorder(self_pairs=batch['reference_is_target'].tolist())
+    if cfg.row_ranking_weight:
+        captured = dict.fromkeys(batch['is_labeled'].nonzero().flatten().tolist())
+        mixer.ranking_rows = captured
     aux_weight = alignment_weight(step) if alignment is not None else 0.
-    if aux_weight:
-        features, e1 = student.forward_features(strong, reference=condition, return_e1=True)
-        logits = student.project(features)
-    else:
-        logits = student(strong, reference=condition)
+    try:
+        if aux_weight:
+            features, e1 = student.forward_features(strong, reference=condition, return_e1=True)
+            logits = student.project(features)
+        else:
+            logits = student(strong, reference=condition)
+    finally:
+        if cfg.row_ranking_weight:
+            mixer.ranking_rows = None
     supervised = segmentation_loss(logits[labeled], label[labeled])
     unsupervised, coverage = masked_pseudo_loss(logits[~labeled], target,
         cfg.confidence, cfg.background_confidence, cfg.background_weight, keep=keep)
     ramp = linear_ramp(step, cfg.warmup_steps, cfg.ramp_steps)
     weight = cfg.unsupervised_weight * ramp
     loss = supervised + weight * unsupervised
+    if cfg.row_ranking_weight:
+        rank_loss, rank_stats = ranking_loss(captured, label, batch['row_reference_label'].to(device),
+                                             detailed=record)
+        loss = loss + cfg.row_ranking_weight * rank_loss
+        if record and mixer.cross_matrix is not None:
+            rank_stats['cross_matrix_norm'] = float(mixer.cross_matrix.detach().norm())
     parameters = student.parameters()
     if aux_weight:
         aux, stats = alignment.loss(e1, batch, target, bool(mask.any()), step)
@@ -107,6 +122,8 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
         metrics["disc_alignment"] = dict(**stats, loss=float(aux.detach()), weight=aux_weight,
                                          e1_grad_norm=float(e1.grad.norm()))
     metrics.update(anchor_metrics)
+    if cfg.row_ranking_weight:
+        metrics['row_ranking'] = dict(weight=cfg.row_ranking_weight, **rank_stats)
     if record:
         metrics['row_semantics'] = mixer.recorder.summary()
         mixer.recorder = None

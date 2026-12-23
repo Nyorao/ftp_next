@@ -172,7 +172,8 @@ class ReferenceContextUNet(ContextUNet):
     reference_condition = "position"
 
     def __init__(self, num_classes, base_channels, max_channels, mode="adaptive",
-                 reference_windows=(2, 1), reference_sources="case", row_bundle="", row_bundle_sha256=""):
+                 reference_windows=(2, 1), reference_sources="case", row_bundle="", row_bundle_sha256="",
+                 row_cross_match=False):
         super().__init__(num_classes, base_channels, max_channels, mode)
         if reference_sources not in REFERENCE_SOURCES:
             raise ValueError("Unknown reference_sources")
@@ -208,7 +209,8 @@ class ReferenceContextUNet(ContextUNet):
         if row_bundle:
             from levelkey.models.row_semantics import RowMixer
             with torch.random.fork_rng(devices=[]):
-                self.reference_adapters[0].row_mixer = RowMixer(channels[0], reference_windows[0])
+                self.reference_adapters[0].row_mixer = RowMixer(channels[0], reference_windows[0],
+                                                               cross_match=row_cross_match)
 
     def prepare_reference(self, image, probabilities, si, valid, encoded=None):
         if image.ndim != 4 or image.shape[1] != 1 or probabilities.shape != (len(image), 20, *image.shape[-2:]):

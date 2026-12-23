@@ -324,6 +324,10 @@ def build_training_data(cfg):
         dataset = ReferenceTrainingDataset(dataset, cfg, cache)
         if cfg.row_bundle:
             manifest['row_bundle_sha256'] = cfg.row_bundle_sha256
+        if cfg.row_ranking_weight:
+            manifest['row_ranking'] = dict(weight=cfg.row_ranking_weight, cross_match=cfg.row_cross_match,
+                labels='labeled train targets and fixed references only', same_si_bin=True,
+                query_fraction_gt=0.5, balance='mean over present ordered foreground pairs')
         if cfg.pseudo_anchor != 'none':
             from levelkey.data.tissue_anchor import MIN_SUPPORT, TISSUES, TissueAnchorDataset
             dataset = TissueAnchorDataset(dataset, cache, disc_alignment=cfg.disc_alignment != "none")
