@@ -108,7 +108,8 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 **工程**
 
 - [ ] 目录重构只在 CPU 上核对过，CUDA 未核。
-- [x] 论文主图按 2b7f39d 的代码重画，新增数据与部署路径面板 (d)：`figures/levelkey_main_20261214/`（2026-12-14）。12-09 版留在 `figures/levelkey_main_20261209/`。无锚 JOINT-pos 的旧图留在 `figures/jointpos_main_20261201/`，那里的代码行号仍指向重构前的 `freqssl/`。
+- [x] 论文主图按 2b7f39d 的代码重画，新增数据与部署路径面板 (d)：`figures/levelkey_main_20261214/`（2026-12-14）。12-09 版留在 `figures/levelkey_main_20261209/`。
+- [x] K2 主图（行内语义，E3 病例分支）：`figures/levelkey_k2_main_20261223/`（2026-12-23）。K2 末步主 Dice 低于 K0 0.408，区间跨零，图只画结构。无锚 JOINT-pos 的旧图留在 `figures/jointpos_main_20261201/`，那里的代码行号仍指向重构前的 `freqssl/`。
 
 对照实验的入口、历史资料和训练产物的保留位置见 [对照实验索引](docs/comparison_experiments.md)。
 
