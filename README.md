@@ -136,6 +136,7 @@ levelkey/                    可导入的包（全部实现）
   training/
     engine.py                    训练循环、检查点、续训、源码快照
     losses.py                    监督损失与伪标签损失
+    row_column.py                E3 残差的行列分工监督（只在训练时使用，默认关闭）
     augment.py                   强视图与 CutMix
     reference_step.py            参考组的一步训练（含 B1 标尺、组织锚定）
   inference/
@@ -158,6 +159,7 @@ scripts/                     命令行入口
   run_fixed_reference.py       K0 固定参考片对照
   run_row_semantics.py         K2 行内语义分割及与 K0 的配对评分
   run_column_attention.py      K2v2、K2v2-A、K2v2-B：独立的同行列注意力分支（不用 R96 投影），及与 K0 的配对评分
+  run_row_column_loss.py       E3 残差的行列分工监督 RC 与不分工对照 DS，及与 JOINT-pos-TA 的配对评分
   summarize_reference_joint.py 三种子汇总
 tools/                       实验分析、预检和辅助模型训练
   prepare_geometry_manifest.py 生成几何清单（data/ 里的清单由它产生）

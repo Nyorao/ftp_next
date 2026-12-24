@@ -84,6 +84,10 @@ class ExperimentConfig:
     disc_alignment: str = "none"
     disc_targets: str = ""
     disc_targets_sha256: str = ""
+    # Train-only row/column supervision of the E3 residuals (levelkey/training/row_column.py).
+    # split = reference branches learn row means, CRF learns the deviations; joint = control.
+    row_column_weight: float = 0.0
+    row_column_mode: str = "split"
     checkpoint_every: int = 0
     num_classes: int = 20
     image_size: int = 224
@@ -204,6 +208,12 @@ class ExperimentConfig:
                 raise ValueError("Disc alignment requires a pinned train-only target file")
         elif self.disc_targets or self.disc_targets_sha256:
             raise ValueError("Disc targets supplied without an alignment arm")
+        if (type(self.row_column_weight) not in (int, float) or not math.isfinite(self.row_column_weight)
+                or self.row_column_weight < 0 or self.row_column_mode not in ("split", "joint")):
+            raise ValueError("Expected a finite nonnegative row_column_weight and mode split or joint")
+        if self.row_column_weight and (self.pseudo_anchor != "tissue" or self.reference_sources != "case_neighbors"
+                                       or self.row_bundle or self.disc_alignment != "none"):
+            raise ValueError("Row/column supervision requires plain JOINT-pos-TA")
         if not math.isfinite(self.pseudo_ruler_sigma) or self.pseudo_ruler_sigma <= 0:
             raise ValueError("pseudo_ruler_sigma must be finite and positive")
         if type(self.checkpoint_every) is not int or self.checkpoint_every < 0:
@@ -266,6 +276,10 @@ class ExperimentConfig:
         if self.pseudo_anchor == "none":
             # Configs written before F1 have no such key; keep them byte-identical.
             values.pop("pseudo_anchor")
+        if not self.row_column_weight:
+            # Configs written before 2026-12-24 have no such keys; keep them byte-identical.
+            values.pop("row_column_weight")
+            values.pop("row_column_mode")
         if self.disc_alignment == "none":
             for key in ("disc_alignment", "disc_targets", "disc_targets_sha256"):
                 values.pop(key)

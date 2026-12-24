@@ -186,6 +186,8 @@ class ReferenceContextUNet(ContextUNet):
         self.reference_teacher_sha256 = ""
         self.row_bundle = row_bundle
         self.row_bundle_sha256 = row_bundle_sha256
+        # Training only: a dict here receives the E3 residuals of the next decode.
+        self.residual_tap = None
         channels = [self.widths[k] for k in (3, 4)]
         if self.uses_case_reference:
             with torch.random.fork_rng(devices=[]):
@@ -345,6 +347,9 @@ class ReferenceContextUNet(ContextUNet):
                     value = value + routed(column_residual, bank[offset])
             if neighbor_bank is not None:
                 value = value + routed(neighbor_residual, neighbor_bank[offset])
+            if self.residual_tap is not None and offset == 0:
+                self.residual_tap.update(context=original - triplets[level][:, 1], position=value - original,
+                                         si=qsi, valid=qvalid)
             skips[level] = value
         return self.decode_features(skips)
 
