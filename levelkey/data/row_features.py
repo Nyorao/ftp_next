@@ -1,8 +1,10 @@
-"""Frozen BiomedCLIP response fields for K2. Inputs are verified images only.
+"""Frozen BiomedCLIP response fields for K2 and K2v2. Inputs are verified images only.
 
 Rows of probe arrays are SI. In the model, and in this disk cache, the axes
 are [channel, AP, SI]. Store two target fields on every slice, plus the wide
-name and aligned relationship fields on each selected reference.
+name field on each selected reference. A K2 bundle (version 1) also holds the
+projection fitted on labelled masks and adds its aligned relationship field;
+a K2v2 bundle (version 2) holds the frozen text vectors only.
 """
 from functools import lru_cache
 import hashlib
@@ -23,8 +25,9 @@ def read_bundle(path, digest):
     if not digest or file_hash(path) != digest:
         raise ValueError('K2 alignment bundle changed')
     pack = torch.load(path, map_location='cpu', weights_only=True)
-    if pack['version'] != 1 or pack['grid'] != 28 or pack['fields_mm'] != [12, 48, 96]:
-        raise ValueError('Incompatible K2 alignment bundle')
+    if (pack['version'] not in (1, 2) or ('projection' in pack) != (pack['version'] == 1)
+            or pack['grid'] != 28 or pack['fields_mm'] != [12, 48, 96]):
+        raise ValueError('Incompatible K2 bundle')
     return pack
 
 
@@ -39,6 +42,11 @@ def sample_grid(plane, spacing, grid, fov, device):
     for block in axes.split(32):
         x, y = torch.broadcast_tensors(block[:, 1, None, :], block[:, 0, :, None])
         yield torch.stack((x, y), -1)
+
+
+def stored_channels(pack, selected):
+    """Name 48 and attribute 12 on every slice, the wide name (and R96) on a reference."""
+    return (16 if 'projection' in pack else 12) if selected else 8
 
 
 class RowEncoder:
@@ -76,7 +84,7 @@ class RowEncoder:
         grid = self.pack['grid']
         low, high = np.percentile(image, (1,99))
         if not high > low:
-            return torch.full((16 if reference else 8, grid, grid), .25)
+            return torch.full((stored_channels(self.pack, reference), grid, grid), .25)
         source = torch.as_tensor(np.clip((image-low)/(high-low), 0, 1), device=self.device, dtype=torch.float32)
         scale = self.pack['scale']
         def prob(fov, name):
@@ -87,10 +95,11 @@ class RowEncoder:
         if reference:
             wide = self.vectors(source, spacing, 96)
             wide_name = (scale * (wide.double() @ self.pack['name'].T)).softmax(-1).float()
-            p = self.pack['projection']
-            residual = F.linear(wide - p['mean'], p['delta.weight'], p['delta.bias']) @ p['basis']
-            relation = (F.normalize(wide + residual, dim=-1) @ p['texts'][4:].T).softmax(-1)
-            fields.extend(((name + wide_name)/2, relation))
+            fields.append((name + wide_name)/2)
+            if 'projection' in self.pack:
+                p = self.pack['projection']
+                residual = F.linear(wide - p['mean'], p['delta.weight'], p['delta.bias']) @ p['basis']
+                fields.append((F.normalize(wide + residual, dim=-1) @ p['texts'][4:].T).softmax(-1))
         return torch.cat(fields, -1).view(grid, grid, -1).permute(2,1,0).contiguous()
 
 
@@ -100,10 +109,10 @@ def encoder(path, digest, device):
 
 
 def fields_for_model(value, reference):
-    """Query uses N48,A12. Key uses mean(N48,N96),A12,aligned R96."""
+    """Query uses N48,A12. Key uses mean(N48,N96),A12 and, in K2 only, aligned R96."""
     if not reference:
         return value[:8]
-    if value.shape[0] != 16:
+    if value.shape[0] not in (12, 16):
         raise ValueError('Missing 96 mm reference response')
     return torch.cat((value[8:12], value[4:8], value[12:16]))
 
@@ -112,8 +121,11 @@ class RowCache:
     def __init__(self, cfg, split, cache=None):
         self.path, self.digest = cfg.row_bundle, cfg.row_bundle_sha256
         pack = read_bundle(self.path, self.digest)
-        if sorted(cfg.labeled_cases) != pack['train_cases'] or cfg.seed != pack['seed']:
+        if (cfg.row_module == 'column') != (pack['version'] == 2):
+            raise ValueError('K2 needs the aligned bundle, K2v2 the frozen-text bundle')
+        if pack['version'] == 1 and (sorted(cfg.labeled_cases) != pack['train_cases'] or cfg.seed != pack['seed']):
             raise ValueError('K2 projection does not match the labelled cases or seed')
+        self.pack = pack
         if file_hash(cfg.context_geometry_manifest) != pack['geometry_sha256']:
             raise ValueError('K2 geometry changed')
         if cache is not None and (pack['teacher_sha256'] != cache.manifest['teacher_sha256']
@@ -160,17 +172,53 @@ class RowCache:
             array = extract(volume[index], spacing, selected).numpy()
             if not np.isfinite(array).all():
                 raise ValueError('Nonfinite row responses')
-            tmp = path.with_suffix(f'.{os.getpid()}.tmp')
-            with tmp.open('wb') as stream:
-                np.savez(stream, fields=array, digest=hashlib.sha256(tag.encode()+array.tobytes()).hexdigest())
-            tmp.replace(path)
+            save_fields(path, tag, array)
             self.created += 1
             self.seconds += time.monotonic()-start
             if self.created <= 2 or self.created % 25 == 0:
                 print(f'K2 {self.root.name} cached={self.created} last={name} seconds={self.seconds:.1f}', flush=True)
-        if array.shape != (16 if selected else 8, 28, 28) or array.dtype != np.float32:
+        if array.shape != (stored_channels(self.pack, selected), 28, 28) or array.dtype != np.float32:
             raise ValueError('Unexpected row feature shape or dtype')
         return fields_for_model(torch.from_numpy(array), reference)
+
+
+def reuse_responses(cache, old_path, old_digest, new_path, new_digest):
+    """Copy the frozen responses of a K2 cache for a K2v2 bundle, dropping the projected R96.
+
+    Only when both bundles hold the same text, encoder, images and reference
+    selection. Every array is checked against its digest. Returns the number of
+    files written, or None when the old cache does not apply.
+    """
+    old, new = read_bundle(old_path, old_digest), read_bundle(new_path, new_digest)
+    if any(old[k] != new[k] for k in ('model', 'scale', 'grid', 'fields_mm', 'teacher_sha256', 'cache_sha256',
+                                      'geometry_sha256')):
+        return None
+    if (any(old['vision'][k] != v for k, v in new['vision'].items() if k not in ('device', 'batch'))
+            or not all(torch.equal(old[k], new[k]) for k in ('name', 'attr'))):
+        return None
+    written = 0
+    folders = [Path(cache)/old_digest/split for split in ('train', 'valid')]
+    for source in sorted(f for folder in folders for f in folder.glob('*.npz')):
+        target = Path(cache)/new_digest/source.parent.name/source.name
+        if target.exists():
+            continue
+        tag = source.name[:-len('.npz')]
+        with np.load(source) as f:
+            array = f['fields']
+            if str(f['digest']) != hashlib.sha256(tag.encode()+array.tobytes()).hexdigest():
+                raise ValueError(f'Corrupt row features: {source}')
+        array = array[:stored_channels(new, tag.endswith('.ref'))]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        save_fields(target, tag, array)
+        written += 1
+    return written
+
+
+def save_fields(path, tag, array):
+    tmp = path.with_suffix(f'.{os.getpid()}.tmp')
+    with tmp.open('wb') as stream:
+        np.savez(stream, fields=array, digest=hashlib.sha256(tag.encode()+array.tobytes()).hexdigest())
+    tmp.replace(path)
 
 
 def warp_fields(fields, si, ap, shape):

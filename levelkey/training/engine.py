@@ -305,7 +305,9 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
             "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
             "test_content_accessed": False,
             "supervision": "confidence-masked hard pseudo labels" + (
-                " + train-only mask-aligned row relation projection" if cfg.row_bundle else "") + (
+                "" if not cfg.row_bundle else
+                " + frozen-text column attention" if cfg.row_module == "column" else
+                " + train-only mask-aligned row relation projection") + (
                 " + labeled same-row foreground ranking" if cfg.row_ranking_weight else "") + (
                 " + train-only disc grades (" + cfg.disc_alignment + ")" if alignment is not None else ""),
             "not_official_reproduction": True, "efficacy_verified": False})

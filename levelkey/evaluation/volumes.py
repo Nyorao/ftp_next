@@ -200,9 +200,8 @@ def evaluate_volumes(model, dataset, records, device, networks=("teacher1",), ba
             case_names = record["slice_names"]
             row_stats = {}
             if hasattr(dataset, 'row_cache') and 'teacher1' in networks:
-                from levelkey.models.row_semantics import RowRecorder
-                mixer = model.teachers[0].reference_adapters[0].row_mixer
-                mixer.recorder = RowRecorder(visualize=row_example is not None and not cases['teacher1'])
+                mixer = model.teachers[0].semantic_module
+                mixer.recorder = mixer.new_recorder(visualize=row_example is not None and not cases['teacher1'])
             context = dataset.slice_context != "none"
             if context:
                 probabilities = None

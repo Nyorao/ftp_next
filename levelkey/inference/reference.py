@@ -91,7 +91,7 @@ def iter_reference_logits(backbone, count, read_image, read_probability, device,
         if getattr(backbone, 'row_bundle', ''):
             q = torch.stack([read_row(i, False) for i in range(start,end)])
             local_bank[0]['row_query'] = backbone._pad(q.to(device))
-            recorder = backbone.reference_adapters[0].row_mixer.recorder
+            recorder = backbone.semantic_module.recorder
             if recorder is not None:
                 recorder.self_pairs = [i == reference_index for i in range(count)]
                 recorder.source = list(range(start,end))

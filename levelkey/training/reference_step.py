@@ -69,10 +69,9 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
     student = model.students[0]
     record = cfg.row_bundle and (step == 0 or (step+1) % cfg.log_every == 0)
     if cfg.row_bundle:
-        mixer = student.reference_adapters[0].row_mixer
+        mixer = student.semantic_module
     if record:
-        from levelkey.models.row_semantics import RowRecorder
-        mixer.recorder = RowRecorder(self_pairs=batch['reference_is_target'].tolist())
+        mixer.recorder = mixer.new_recorder(self_pairs=batch['reference_is_target'].tolist())
     if cfg.row_ranking_weight:
         captured = dict.fromkeys(batch['is_labeled'].nonzero().flatten().tolist())
         mixer.ranking_rows = captured
@@ -127,6 +126,8 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
     if record:
         metrics['row_semantics'] = mixer.recorder.summary()
         mixer.recorder = None
+    if cfg.row_module == 'column':
+        metrics['semantic_gate'] = float(mixer.gate.detach().tanh())
     metrics['reference_gates'] = [float(m.gate.detach().tanh()) for m in student.reference_adapters]
     if neighbors:
         metrics['reference_sources'] = cfg.reference_sources

@@ -132,6 +132,7 @@ levelkey/                    可导入的包（全部实现）
     unet.py                      U-Net 骨干、Mean Teacher 学生/教师
     slice_context.py             三片共享编码 + 中心残差融合（A）
     reference.py                 位置键参考分支（KV-pos / NB-pos / JOINT-pos / JOINT-pos-TA）
+    column_attention.py          K2v2：独立的 E3 语义分支，冻结图文响应决定同一高度内各列的注意力差
   training/
     engine.py                    训练循环、检查点、续训、源码快照
     losses.py                    监督损失与伪标签损失
@@ -156,6 +157,7 @@ scripts/                     命令行入口
   run_disc_alignment.py        按 B、O、O-shuffle 的配对结果决定是否启动医学短句及后续对照
   run_fixed_reference.py       K0 固定参考片对照
   run_row_semantics.py         K2 行内语义分割及与 K0 的配对评分
+  run_column_attention.py      K2v2、K2v2-A、K2v2-B：独立的同行列注意力分支（不用 R96 投影），及与 K0 的配对评分
   summarize_reference_joint.py 三种子汇总
 tools/                       实验分析、预检和辅助模型训练
   prepare_geometry_manifest.py 生成几何清单（data/ 里的清单由它产生）
@@ -175,6 +177,7 @@ tools/                       实验分析、预检和辅助模型训练
   e1_alignment_checks.py       E1 三组实验的训练轨迹、边界校准与伪标签诊断
   probe_disc_boundary_directions.py   Q21 椎间盘边界两侧的图文差分
   probe_row_semantics.py       行内组织方向判断与检索预检
+  probe_column_attention.py    K2v2 注意力去向：训练前按病例留出拟合，训练后读 last.pt 看验证集
   cache_row_alignment.py  train_row_alignment.py   缓存视觉特征并按病例留出训练空间关系投影
   edge_refiner.py              原生分辨率边缘带细化（冻结臂之后；train / evaluate，输出 score.py 格式的 <arm>+<name>[-cc]，并拆分改动体素和新增碎块）
   teacher_summary_gates.py     教师整卷层级摘要的零训练门槛：摘要准确率、掩码 argmax 上限、与 LevelKey 已读信息的冗余

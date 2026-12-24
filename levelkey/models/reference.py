@@ -8,6 +8,8 @@ their residuals are added to the same stride-8/16 CRF features.
 Spatial axes are (AP, SI). Coordinates are normalized *unaugmented* SI pixel
 centres, transported with the image, not row numbers in the augmented tensor.
 K2 optionally redistributes the case E3 attention within original SI bins.
+K2v2 leaves all position-key branches alone and adds a separate E3 residual
+that weights the AP columns of one height by frozen text responses.
 Values always come from the mask encoder.
 """
 import math
@@ -173,7 +175,7 @@ class ReferenceContextUNet(ContextUNet):
 
     def __init__(self, num_classes, base_channels, max_channels, mode="adaptive",
                  reference_windows=(2, 1), reference_sources="case", row_bundle="", row_bundle_sha256="",
-                 row_cross_match=False):
+                 row_cross_match=False, row_module="mixer"):
         super().__init__(num_classes, base_channels, max_channels, mode)
         if reference_sources not in REFERENCE_SOURCES:
             raise ValueError("Unknown reference_sources")
@@ -206,11 +208,21 @@ class ReferenceContextUNet(ContextUNet):
                 self.neighbor_mask_encoder = MaskEncoder(channels)
                 self.neighbor_adapters = nn.ModuleList(
                     RowWindowAttention(c, w) for c, w in zip(channels, reference_windows))
-        if row_bundle:
+        self.column_attention = None
+        if row_bundle and row_module == "column":
+            from levelkey.models.column_attention import ColumnAttention
+            with torch.random.fork_rng(devices=[]):
+                self.column_attention = ColumnAttention(channels[0], cross_match=row_cross_match)
+        elif row_bundle:
             from levelkey.models.row_semantics import RowMixer
             with torch.random.fork_rng(devices=[]):
                 self.reference_adapters[0].row_mixer = RowMixer(channels[0], reference_windows[0],
                                                                cross_match=row_cross_match)
+
+    @property
+    def semantic_module(self):
+        """The text-driven E3 module (K2v2 or K2) that holds the log and ranking taps."""
+        return self.reference_adapters[0].row_mixer if self.column_attention is None else self.column_attention
 
     def prepare_reference(self, image, probabilities, si, valid, encoded=None):
         if image.ndim != 4 or image.shape[1] != 1 or probabilities.shape != (len(image), 20, *image.shape[-2:]):
@@ -302,27 +314,35 @@ class ReferenceContextUNet(ContextUNet):
             qsi, qvalid = spatial_resize(query_si, shape), spatial_resize(query_valid, shape)
             def case_residual(reference, si, valid, active):
                 fields = None
-                if self.row_bundle and offset == 0:
+                if self.row_bundle and offset == 0 and self.column_attention is None:
                     fields = reference['row_query'], reference['row_key'], active.flatten(1)
                 return self.reference_adapters[offset](original, reference["key"], reference["value"],
                     si, reference["si"], valid, reference["valid"], fields)
+            def column_residual(reference, si, valid, active):
+                return self.column_attention(reference["value"], si, reference["si"], valid, reference["valid"],
+                                             reference["row_query"], reference["row_key"], active)
             def neighbor_residual(reference, si, valid, active):
                 return self.neighbor_adapters[offset](original, None, reference["value"],
                     si, reference["si"], valid, reference["valid"])
             def routed(residual, level_bank):
                 mixed = donor is not None and mix is not None and bool(mix.any())
                 mask = spatial_resize(mix, shape) if mixed else None
+                recorder = self.semantic_module.recorder if mixed and 'row_query' in level_bank else None
+                if recorder is not None:
+                    recorder.source = None
                 own = residual(level_bank, qsi, qvalid, 1-mask if mixed else qvalid)
                 if mixed:
                     other = {key: None if value is None else value[donor] for key, value in level_bank.items()}
-                    if 'row_query' in other and self.reference_adapters[0].row_mixer.recorder is not None:
-                        self.reference_adapters[0].row_mixer.recorder.source = donor.tolist()
+                    if recorder is not None:
+                        recorder.source = donor.tolist()
                     borrowed = residual(other, qsi[donor], qvalid[donor], mask)
                     own = own * (1 - mask) + borrowed * mask
                 return own
             value = original
             if bank is not None:
                 value = value + routed(case_residual, bank[offset])
+                if self.column_attention is not None and offset == 0:
+                    value = value + routed(column_residual, bank[offset])
             if neighbor_bank is not None:
                 value = value + routed(neighbor_residual, neighbor_bank[offset])
             skips[level] = value

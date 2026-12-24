@@ -27,6 +27,7 @@ def source_base(cfg):
     """The same data protocol with conditioning removed, as A was trained."""
     return replace(cfg, reference_condition='none', reference_sources='case', reference_sampling='random',
                    row_bundle='', row_bundle_sha256='', row_cache='', row_ranking_weight=0., row_cross_match=False,
+                   row_module='mixer',
                    reference_teacher='',
                    reference_teacher_sha256='', reference_cache='', pseudo_ruler='none',
                    pseudo_ruler_teacher='', pseudo_ruler_teacher_sha256='', pseudo_ruler_cache='',

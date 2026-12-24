@@ -60,6 +60,9 @@ class ExperimentConfig:
     row_bundle: str = ""
     row_bundle_sha256: str = ""
     row_cache: str = ""
+    # mixer = K2, reweights the rows of the case branch (needs the aligned R96 projection);
+    # column = K2v2, a separate E3 branch on frozen name/attribute responses only.
+    row_module: str = "mixer"
     # K2-A and K2-B share foreground ranking. Only B adds a scoring matrix.
     row_ranking_weight: float = 0.0
     row_cross_match: bool = False
@@ -169,6 +172,8 @@ class ExperimentConfig:
                 raise ValueError("K2 needs a pinned bundle, cache, fixed JOINT-pos-TA and num_workers=0")
         elif self.row_bundle_sha256 or self.row_cache:
             raise ValueError("Missing K2 row bundle")
+        if self.row_module not in ("mixer", "column") or (self.row_module == "column" and not self.row_bundle):
+            raise ValueError("row_module must be mixer, or column together with a row bundle")
         if (type(self.row_ranking_weight) not in (int, float) or not math.isfinite(self.row_ranking_weight)
                 or self.row_ranking_weight < 0 or type(self.row_cross_match) is not bool):
             raise ValueError("Expected a finite nonnegative row_ranking_weight and boolean row_cross_match")
@@ -252,6 +257,9 @@ class ExperimentConfig:
         if not self.row_bundle:
             for key in ("row_bundle", "row_bundle_sha256", "row_cache"):
                 values.pop(key)
+        if self.row_module == "mixer":
+            # K2 configs written before 2026-12-24 have no such key; keep them byte-identical.
+            values.pop("row_module")
         if not self.row_ranking_weight:
             values.pop("row_ranking_weight")
             values.pop("row_cross_match")
