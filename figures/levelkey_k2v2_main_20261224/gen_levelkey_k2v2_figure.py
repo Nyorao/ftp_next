@@ -1,19 +1,16 @@
-"""Editable SVG main figure for LevelKey-K2 (arm ID JOINT-pos-TA-K2), 2026-12-23.
+"""Editable SVG main figure for LevelKey-K2v2 (arms JOINT-pos-TA-K2v2 / -A / -B), 2026-12-24.
 
-K2 = K0 (JOINT-pos-TA with reference_sampling: fixed, i.e. the case slice r is
-the frozen-A max-canal slice in training too) + a RowMixer in the case branch
-at E3 (1/8). The position-key attention w0 of each head keeps its mass per SI
-row; inside each row a gate g moves part of that mass to AP positions whose
-frozen-BiomedCLIP tissue response matches the query (s = Q.K / 0.1). Query
-fields come from the target slice (zero-shot name 48 mm + attribute 12 mm),
-key fields from r (name 48/96 mm, attribute 12 mm, supervised-aligned
-relation 96 mm). No loss acts on w or g. E4 and the neighbour branch are
-unchanged.
+K2v2 = K0 (JOINT-pos-TA, reference_sampling: fixed) + a separate E3 branch
+(levelkey/models/column_attention.py). The position-keyed branches choose SI
+rows and weight the AP columns of a row equally; K2v2 adds only how columns at
+the same height differ: A = softmax_j(q_i.k_j/0.1 [+ u_i'Bv_j]),
+D = A - 1/n, residual = tanh(a) W_o sum_j D_ij W_v V_j. q/k mix frozen
+BiomedCLIP name/attribute responses (no relation text, no R96 projection);
+the mixing weights read the responses only. K2v2-A adds 0.1 L_row (same-row
+foreground ranking on labelled targets), K2v2-B also the 6x6 matrix B.
 
-Started from ../levelkey_main_20261214/gen_levelkey_figure.py: (a) adds the
-frozen BiomedCLIP row fields and the fixed r, (b) marks the E3 case block,
-(c) is the K2 mechanism, (d) adds BiomedCLIP to both lanes. Every block is
-drawn from the code paths in README.md. Standard library only.
+Replaces the 2026-12-23 K2 (RowMixer) figure, from whose generator it starts.
+Every block is drawn from the code paths in README.md. Standard library only.
 """
 from pathlib import Path
 import math
@@ -279,7 +276,7 @@ def network(y0, title, badge_label, badge_fill, dashed):
     split_box(905, yc - 29, 130, 58)
     text(970, yc, "Ref. attn", 20, "bold")
     if not dashed:
-        text(970, yc + 44, "both nets: + K2 at E3", 16, color="sem_l")
+        text(970, yc + 44, "both nets: + column branch at E3", 16, color="sem_l")
     module(1055, yc - 29, 109, 58, ["Decoder", "+ head"], "lav", size=20)
     for a, b in ((785, 805), (885, 905), (1035, 1055)):
         path([(a, yc), (b, yc)])
@@ -368,6 +365,9 @@ text(1740, 280, "*ŷ*_{u}", 23, anchor="start")
 path([(1336, 520), (1566, 520), (1566, 366), (1604, 366)])
 path([(1336, 602), (1604, 602)])
 module(1862, 579, 96, 46, "*y*_{l}", "grey", size=23)
+module(1604, 420, 230, 56, [("Row ranking (A/B)", 19, "normal"), ("E3 column scores", 17, "normal")], "rose",
+       dash="6 4", gap=22)
+path([(1910, 579), (1910, 448), (1834, 448)], dash="5 4")
 path([(1862, 602), (1834, 602)])
 
 # footer
@@ -375,7 +375,7 @@ rect(48, 672, 260, 36, "white", "panel", r=8)
 text(178, 690, "*M*: shared CutMix mask", 20, color="muted")
 rect(322, 672, 404, 36, "white", "panel", r=8)
 text(524, 690, "*τ*: tissue (bg / vertebra / canal / disc)", 20, color="muted")
-text(890, 690, "*L* = *L*_{sup} + *λ*(*t*) *L*_{u}", 26)
+text(880, 690, "*L* = *L*_{sup} + *λ*(*t*) *L*_{u}  [+ 0.1 *L*_{row}]", 24)
 for x0, fill, edge, label in ((1150, "apr2", "apr_e", "case branch  (*r*)"),
                               (1372, "gold2", "gold_e", "neighbor branch  (*x*_{i±1})"),
                               (1676, "teal2", "teal_e", "tissue anchor  (*x*_{i})")):
@@ -411,10 +411,7 @@ for k in range(3):
     path([(680, rows[k]), (900, rows[k])])
 for y in rows[3:]:
     split_box(708, y - bh / 2, 144, bh)
-    k2 = y == rows[3]
-    if k2:
-        rect(703, y - bh / 2 - 5, 154, bh + 10, "white", "sem_l", r=12, lw=2.2, opacity=0)
-    text(780, y, "Ref. attn + K2" if k2 else "Ref. attention", 18 if k2 else 19, "bold")
+    text(780, y, "Ref. attention", 19, "bold")
     path([(680, y), (708, y)])
 path([(852, rows[3]), (900, rows[3])])
 path([(852, rows[4]), (950, rows[4]), (950, rows[3] + bh / 2)])
@@ -443,78 +440,84 @@ path([(142, 948), (142, 916), (256, 916), (256, rows[0]), (280, rows[0])])
 text(142, 1092, "Shared weights", 20, color="muted")
 text(390, 1250, "Five feature scales", 20, color="muted")
 text(640, 1250, "CRF: center-residual fusion", 20, color="muted")
-text(960, 1250, "K2: E3 case branch only, see (c)", 20, color="sem_l")
+text(960, 1250, "K2v2: own E3 branch, see (c)", 20, color="sem_l")
+module(966, 1140, 184, 56, [("Column attention", 17, "bold"), ("V from case mask enc.", 15, "normal")], "sem",
+       edge="sem_l", gap=21)
+path([(985, 1140), (985, rows[3] + bh / 2)], "sem_l")
+text(993, 1122, "+", 20, anchor="start", color="sem_l")
 
 out.append("</g>")
 # ================================================================ panel (c)
-panel(1196, 740, 784, 580, "(c)  K2: row-semantic case attention", "E3 (1/8) only")
-out.append('<g transform="translate(0,36)">')
-C1, C2, C3, C4 = (1216, 1426), (1446, 1540), (1560, 1748), (1768, 1958)
-# band A: frozen BiomedCLIP fields -> beta mix -> Q_i, K_j -> semantic match
-module(C1[0], 782, C1[1] - C1[0], 56, [("Query fields, *x*_{i}", 17, "bold"), ("N48 + A12, zero-shot", 16, "normal")],
+panel(1196, 740, 784, 580, "(c)  K2v2: same-row column attention", "E3 (1/8)")
+out.append('<g transform="translate(0,14)">')
+C1, C2, C3, C4 = (1216, 1416), (1436, 1530), (1550, 1760), (1780, 1958)
+yQ0, yQ1, yK0, yK1 = 800, 856, 868, 924
+module(C1[0], yQ0, C1[1] - C1[0], yQ1 - yQ0, [("Query fields, *x*_{i}", 17, "bold"), ("N48 + A12, zero-shot", 16, "normal")],
        "sem", gap=22)
-module(C1[0], 850, C1[1] - C1[0], 72, [("Key fields, *r*", 17, "bold"), ("N48/96 + A12", 16, "normal"),
-                                       ("+ R96 (supervised-aligned)", 16, "normal")], "sem", gap=21)
-module(C2[0], 782, C2[1] - C2[0], 56, [("*β*-mix", 17, "normal"), ("→ *Q*_{i}", 17, "normal")], "sem2", gap=22)
-module(C2[0], 850, C2[1] - C2[0], 72, [("*β*-mix", 17, "normal"), ("→ *K*_{j}", 17, "normal")], "sem2", gap=22)
-path([(C1[1], 810), (C2[0], 810)], "sem_l")
-path([(C1[1], 886), (C2[0], 886)], "sem_l")
-module(C3[0], 782, C3[1] - C3[0], 140, [("Semantic match", 18, "bold"), ("*s*_{ij} = *Q*_{i} · *K*_{j} / 0.1", 17, "normal"),
-                                        ("*P*^{s}: softmax over AP", 16, "normal"), ("inside each SI row", 16, "normal")],
-       "sem", gap=27)
-path([(C2[1], 810), (C3[0], 810)], "sem_l")
-path([(C2[1], 886), (C3[0], 886)], "sem_l")
-# row redistribution (tall, right column)
-rect(C4[0], 782, C4[1] - C4[0], 274, "sem2", "sem_l", r=10, lw=2.0)
+module(C1[0], yK0, C1[1] - C1[0], yK1 - yK0, [("Key fields, *r*", 17, "bold"), ("N48/96 + A12, zero-shot", 16, "normal")],
+       "sem", gap=22)
+module(C2[0], yQ0, C2[1] - C2[0], yQ1 - yQ0, [("*β*-mix", 17, "normal"), ("→ *q*_{i}", 17, "normal")], "sem2", gap=22)
+module(C2[0], yK0, C2[1] - C2[0], yK1 - yK0, [("*β*-mix", 17, "normal"), ("→ *k*_{j}", 17, "normal")], "sem2", gap=22)
+for y in ((yQ0 + yQ1) / 2, (yK0 + yK1) / 2):
+    path([(C1[1], y), (C2[0], y)], "sem_l")
+    path([(C2[1], y), (C3[0], y)], "sem_l")
+module(C3[0], yQ0, C3[1] - C3[0], yK1 - yQ0, [("Column score", 18, "bold"), ("*q*_{i} · *k*_{j} / 0.1", 17, "normal"),
+                                              ("[B: + *u*_{i}^{T} B *v*_{j}]", 16, "normal"),
+                                              ("*A*: softmax over cells *j*", 16, "normal"),
+                                              ("at the same height", 16, "normal")], "sem", gap=23)
+rect(C4[0], yQ0, C4[1] - C4[0], yK1 - yQ0, "sem2", "sem_l", r=10, lw=2.0)
 cx4 = (C4[0] + C4[1]) / 2
-for k, (s, sz, wt) in enumerate((("Redistribute", 18, "bold"), ("within each row", 16, "normal"),
-                                 ("*w*_{ij} = *m*_{ir} [ (1−*g*_{ir}) *P*^{0}_{ij}", 15.5, "normal"),
-                                 ("+ *g*_{ir} *P*^{s}_{ij} ]", 15.5, "normal"))):
-    text(cx4, 836 + 28 * k, s, sz, wt)
-for k, s in enumerate(("row mass *m*_{ir} kept", "per head; *g* shared", "across the 4 heads")):
-    text(cx4, 966 + 24 * k, s, 15.5, color="muted")
-path([(C3[1], 851), (C4[0], 851)], "sem_l")
-# band B: E3 CRF features -> position attention (w0, m) and row gate g
-yB0, yB1 = 960, 1056
-yBc = (yB0 + yB1) / 2
-module(1216, yBc - 25, 74, 50, "*F*_{3}", "green", size=22)
-module(1310, yB0, 210, yB1 - yB0, [("Position attention", 17, "bold"), ("*K*: SI only, |Δ*s*| ≤ 2", 16, "normal"),
-                                   ("4 heads → *w*^{0}, *m*", 16, "normal")], "apr", gap=25)
-module(C3[0], yB0, C3[1] - C3[0], yB1 - yB0, [("Row gate *g*_{ir}", 17, "bold"),
-                                              ("σ(Lin[*F*, max *Q*]", 16, "normal"),
-                                              ("+ *γ* · log evidence)", 16, "normal")], "sem", gap=25)
-path([(1290, yBc), (1310, yBc)])
-path([(1253, yBc - 25), (1253, 940), (1600, 940), (1600, yB0)])
-path([(1700, 922), (1700, yB0)], "sem_l")
-text(1708, 941, "evidence", 15, anchor="start", color="sem_l")
-path([(C3[1], 1008), (C4[0], 1008)], "sem_l")
-path([(1415, yB1), (1415, 1074), (1800, 1074), (1800, 1056)], "apr_l")
-text(1520, 1090, "*w*^{0}, *m*", 16, color="apr_l")
-# output: unchanged value path of the case branch
-module(1838, 1096, 120, 52, [("Σ_{j} *w*_{ij} *V*_{j}", 17, "normal"), ("as in base", 14, "normal")], "white",
-       edge="apr_e", gap=21)
-path([(1898, 1056), (1898, 1096)])
+for k, (s, sz, wt) in enumerate((("Row difference", 18, "bold"), ("*D*_{ij} = *A*_{ij} − 1/*n*", 17, "normal"),
+                                 ("Σ_{j} *D*_{ij} = 0", 17, "normal"), ("equal columns → 0", 15.5, "normal"))):
+    text(cx4, yQ0 + 26 + 26 * k, s, sz, wt, color="muted" if k == 3 else "ink")
+path([(C3[1], 862), (C4[0], 862)], "sem_l")
+# band B: value path; band C: output and residual sum
+yV0, yV1 = 958, 1014
+module(C1[0], yV0, C1[1] - C1[0], yV1 - yV0, [("Case mask encoder", 17, "normal"), ("*r*, *P*_{r} (shared)", 16, "normal")],
+       "apr", gap=22)
+module(C2[0], yV0, C3[1] - C2[0], yV1 - yV0, [("Σ_{j} *D*_{ij} *W*_{v} *V*_{j}", 18, "normal")], "white", edge="sem_e")
+path([(C1[1], (yV0 + yV1) / 2), (C2[0], (yV0 + yV1) / 2)], "apr_l")
+text((C1[1] + C2[0]) / 2, yV0 - 8, "*V*", 16, color="apr_l")
+path([(cx4, yK1), (cx4, 986), (C3[1], 986)], "sem_l")
+yO0, yO1 = 1040, 1092
+module(C3[0], yO0, C3[1] - C3[0], yO1 - yO0, [("*W*_{o} (no bias)", 17, "normal"), ("× tanh(*a*), *a* = 0 at init", 16, "normal")],
+       "sem", gap=22)
+path([(1655, yV1), (1655, yO0)])
+yF = 1130
+module(1216, yF - 24, 74, 48, "*F*_{3}", "green", size=22)
+text(1420, yF - 16, "+ position branches (as K0)", 16, color="muted")
+path([(1290, yF), (1868, yF)])
+plus(1880, yF)
+path([(C3[1], (yO0 + yO1) / 2), (1880, (yO0 + yO1) / 2), (1880, yF - 12)], "sem_l")
+path([(1892, yF), (1960, yF)])
+text(1930, yF - 22, "*F*^{′}_{3}", 22)
 
-# schematic: one SI row of r through a disc; the query is a disc pixel
+# schematic: one row of r through a disc; the query is a disc pixel
 cells = ["bg", "disc", "disc", "disc", "canal", "bg", "bg"]
 fills = {"bg": "#FFFFFF", "disc": "#BFE1D2", "canal": "#9DBBE3"}
-before = [1] * 7
-after = [0.45, 2.2, 2.2, 2.2, 0.45, 0.45, 0.45]
-cw, base_y = 20, 1232
-for x0, heights, label, col in ((1232, before, "position only (K0)", "apr_e"),
-                                (1424, after, "K2, query in disc", "sem_e")):
-    text(x0 + 3.5 * cw, 1116, label, 16, color="muted")
-    for i, (cell, hgt) in enumerate(zip(cells, heights)):
-        x = x0 + i * cw
-        out.append(f'<rect x="{x + 3}" y="{base_y - 8 - 22 * hgt:.1f}" width="{cw - 6}" height="{22 * hgt:.1f}" '
-                   f'fill="{C[col]}" fill-opacity="0.75"/>')
-        out.append(f'<rect x="{x}" y="{base_y}" width="{cw}" height="{cw - 6}" fill="{fills[cell]}" '
-                   f'stroke="{C["grey_e"]}" stroke-width="0.9"/>')
-    text(x0 + 3.5 * cw, base_y + 32, "AP →  (same row mass)", 14, color="muted")
-for k, s in enumerate(("No loss on *w* or *g*", "*g* = σ(−1) ≈ 0.27 at init",
-                       "Gate tanh(*g*_{1}) = 0 at init", "E4 and neighbor branch unchanged",
-                       "*r* fixed in training and test")):
-    text(1612, 1122 + 26 * k, s, 17, anchor="start", color="muted")
+cw = 20
+x0 = 1232
+text(x0 + 3.5 * cw, 1176, "position branch", 16, color="muted")
+for i, cell in enumerate(cells):
+    x = x0 + i * cw
+    out.append(f'<rect x="{x + 3}" y="{1236 - 22:.1f}" width="{cw - 6}" height="22" fill="{C["apr_e"]}" fill-opacity="0.75"/>')
+    out.append(f'<rect x="{x}" y="1240" width="{cw}" height="14" fill="{fills[cell]}" stroke="{C["grey_e"]}" stroke-width="0.9"/>')
+text(x0 + 3.5 * cw, 1272, "equal over AP", 14, color="muted")
+x0, zero = 1424, 1218
+d = [-0.11, 0.21, 0.21, 0.21, -0.18, -0.17, -0.17]
+text(x0 + 3.5 * cw, 1176, "*D*, disc query", 16, color="muted")
+out.append(f'<path d="M{x0 - 4},{zero} H{x0 + 7 * cw + 4}" stroke="{C["muted"]}" stroke-width="1"/>')
+for i, (cell, v) in enumerate(zip(cells, d)):
+    x = x0 + i * cw
+    hgt = abs(v) * 110
+    y = zero - hgt if v > 0 else zero
+    out.append(f'<rect x="{x + 3}" y="{y:.1f}" width="{cw - 6}" height="{hgt:.1f}" fill="{C["sem_e"]}" fill-opacity="0.8"/>')
+    out.append(f'<rect x="{x}" y="1240" width="{cw}" height="14" fill="{fills[cell]}" stroke="{C["grey_e"]}" stroke-width="0.9"/>')
+text(x0 + 3.5 * cw, 1272, "sums to 0 (schematic)", 14, color="muted")
+for k, s in enumerate(("Step 1 = K0 (tanh *a* = 0)", "No R96 projection, no row gate",
+                       "A: + 0.1 *L*_{row} on labeled targets", "B: A + 6×6 B on fg contrasts",
+                       "*L*_{row} trains only the mix (+B)", "*r* fixed in training and test")):
+    text(1600, 1170 + 24 * k, s, 16, anchor="start", color="muted")
 
 out.append("</g>")
 # ================================================================ panel (d)
@@ -560,7 +563,7 @@ out.append(f'<path d="M48,1542 H1958" stroke="{C["panel"]}" stroke-width="1.4" s
 # lane 2: deployment (one volume)
 y2, h2 = 1580, 92
 c2 = y2 + h2 / 2
-text(48, 1562, "Deployment: frozen A and BiomedCLIP run once per volume, then LevelKey-K2 slice by slice; "
+text(48, 1562, "Deployment: frozen A and BiomedCLIP run once per volume, then LevelKey-K2v2 slice by slice; "
      "the edge refiner is optional", 20, "bold", anchor="start", color="muted")
 step(48, y2, 196, h2, "Native MHA", ["canonical", "(AP, SI) slices"], "grey")
 step(284, y2, 184, h2, "Each slice", ["gray8 → 224²", "z-score"], "blue")
@@ -570,7 +573,7 @@ split_box(738, y2, 226, h2, left=("apr", "apr_e"), right=("gold", "gold_e"))
 for k, (s, sz, wt) in enumerate((("Reference banks", 20, "bold"), ("*r* = max A canal area", 18, "normal"),
                                  ("*P*_{r}, *P*_{i±1}", 18, "normal"))):
     text(851, c2 - 24 + 24 * k, s, sz, wt)
-step(1004, y2, 186, h2, "LevelKey-K2", ["EMA teacher", "per slice, 224²"], "blue2")
+step(1004, y2, 186, h2, "LevelKey-K2v2", ["EMA teacher", "per slice, 224²"], "blue2")
 step(1230, y2, 236, h2, "To native grid (V7)", ["linear on softmax,", "then argmax"], "lav")
 step(1506, y2, 172, h2, "Label map", ["20 classes,", "native MHA"], "white", edge="blue_e")
 step(1718, y2, 240, h2, "Edge refiner", ["optional, post-hoc", "±2 mm band, tissue only"], "white",
@@ -592,5 +595,5 @@ out.append('</g>')
 svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" '
        f'font-family="{FONT}">\n<defs>{"".join(markers)}</defs>\n'
        f'<rect width="{W}" height="{H}" fill="#FFFFFF"/>\n' + "\n".join(out) + "\n</svg>\n")
-(OUT / "levelkey_k2_main.svg").write_text(svg, encoding="utf-8")
-print(f"wrote {OUT / 'levelkey_k2_main.svg'} ({len(svg)} bytes)")
+(OUT / "levelkey_k2v2_main.svg").write_text(svg, encoding="utf-8")
+print(f"wrote {OUT / 'levelkey_k2v2_main.svg'} ({len(svg)} bytes)")
