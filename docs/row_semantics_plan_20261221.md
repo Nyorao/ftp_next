@@ -1,5 +1,7 @@
 # LevelKey 行内组织语义匹配实验方案
 
+> **2026-12-25 已结项**　以下为历史方案，训练和探针入口已移除，复现代码见提交 `5ff4725`。K2 系列未超过 K0，后续消融与 Q27 已取消。[最终整卷结果](k2v2_rc_ds_20261225.md)
+
 2026-12-21 · SPIDER `for_next` · 10% 标注 · seed 42
 
 **研究问题**　给定目标片上的位置，能否用医学文本在同病例参考片的同一高度找到对应组织，同时保留 LevelKey 已学到的节段信息？
@@ -76,7 +78,7 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$GPU" "$PYTHON" -u "$PROBE" r
 
 按[已有组织映射](../levelkey/data/tissue_anchor.py#L19)固定四个通道。每个候选位置均计算所有组织的响应。对一行的每个组织分别发起查询，预先计算出的图文响应不读取 GT。这里的查询是指定组织名，真实目标切片生成的软 Query 留到阶段 3 验证。
 
-名称、属性、关系和合并描述共享前缀 `The center of this sagittal T2 MRI patch shows `，句末加句号。下表给出逐项内容，完整的 24 条提示由 [prompts()](../tools/probe_row_semantics.py) 生成并写入回执。
+名称、属性、关系和合并描述共享前缀 `The center of this sagittal T2 MRI patch shows `，句末加句号。下表给出逐项内容，完整的 24 条提示由 prompts()（`tools/probe_row_semantics.py`） 生成并写入回执。
 
 | 通道 | 标签 | 名称 N | 属性 A | 关系正句 R+ |
 |---|---|---|---|---|
@@ -222,13 +224,13 @@ M(病例) = [M(病例,椎骨) + M(病例,椎管) + M(病例,椎间盘)] / 3
 
 - 本机结果在 `outputs/row_semantics_s42_QNCUaV/run/`。补跑使用物理 GPU 1、进程内 `cuda:0`、批量 32、FP32，输入及权重摘要见 `protocol.json` 和 `vision.json`。早期尝试的 `row_semantics_s42_H3feUH/run.log` 已[归档](comparison_experiments.md#2026-12-22-清理记录)，该日志仅记录输出目录检查报错。
 - 两份逐病例表均有 17 例。用同目录上级的 `verify.py` 从原生 PNG 标注和 17 份响应文件复算七组全行与完整视野的 M，核对 119 个响应数组、方向和检索汇总、配对区间及推进判断。复算结果一致。
-- [零训练入口](../tools/probe_row_semantics.py)与[测试](../tests/test_probe_row_semantics.py)可复现本轮流程。命名沿用本文定义，与[边界方向实验](disc_boundary_directions_plan_20261217.md)的同名组分开。
+- 零训练入口（`tools/probe_row_semantics.py`）与测试（`tests/test_probe_row_semantics.py`）可复现本轮流程。命名沿用本文定义，与[边界方向实验](disc_boundary_directions_plan_20261217.md)的同名组分开。
 
 ## 7. 空间关系监督对齐
 
 2026-12-22 使用第 3.4 节的分支。冻结两塔和原提示。训练数据只用 17 张固定参考片在 96 mm 视野下的图像向量和相应标注。每次留出一个病例，其余 16 例用于训练和估计特征均值、类别权重。17 折全部结束并保存留出结果后，才用全部 17 例拟合供分割使用的投影。
 
-[投影实现](../tools/train_row_alignment.py)将居中后的 512 维图像向量线性映射到 7 个系数。四条名称向量和三个正反句差向量经 QR 分解形成基底，投影残差加回原图像向量后归一化。总计 3,591 个可训练参数，权重和偏置初始为零。每折固定 AdamW、学习率 0.001、权重衰减 0.01、100 步全批训练。留出病例不参与步数选择。三项损失等权相加，各项内部按训练折的类别频数平方根倒数加权。
+投影实现（`tools/train_row_alignment.py`）将居中后的 512 维图像向量线性映射到 7 个系数。四条名称向量和三个正反句差向量经 QR 分解形成基底，投影残差加回原图像向量后归一化。总计 3,591 个可训练参数，权重和偏置初始为零。每折固定 AdamW、学习率 0.001、权重衰减 0.01、100 步全批训练。留出病例不参与步数选择。三项损失等权相加，各项内部按训练折的类别频数平方根倒数加权。
 
 1. 用 E3 格内四类组织面积占比和名称向量计算软标签交叉熵。
 2. 仅当同一原生行上有单段椎管且方窗完整覆盖该段时，才建立关系目标。椎管中心还需在窗内见到其前方的骨标签。用匹配的组织关系通道计算交叉熵，背景通道 logit 为 0。
@@ -249,7 +251,7 @@ M(病例) = [M(病例,椎骨) + M(病例,椎管) + M(病例,椎间盘)] / 3
 
 M 从 T1 的 5.088% 提高到 7.963%。增益主要来自椎骨。与仅名称 T0 相比有 9 例升高、8 例下降。椎间盘增益和相对于 T0 的优势都仍不确定。固定参考片由同一冻结 A 选定，折间训练集重叠。结果衡量这套固定输入下投影的泛化，不能单独证明语言预训练的贡献。按 17 份留出权重复算关系响应，再按原生标签和 28 列候选复算 M，主差值与区间一致。
 
-本机产物位于 `outputs/row_alignment_s42_20261222_SoxCK0/`，含 `cache/manifest.json`、`run/folds.json`、`run/retrieval.csv`、`run/summary.json`、17 份留出权重和全量拟合的 `run/projection.pt`。训练 PID 223204，GPU 2。复现实验时在新的后台会话内使用独立目录。
+本机 `outputs/row_alignment_s42_20261222_SoxCK0/` 保留 `cache/manifest.json`、`run/folds.json`、`run/retrieval.csv` 和 `run/summary.json`。17 份留出权重、全量拟合的 `run/projection.pt` 及 K2 投影包已于 2026-12-25 删除。下列命令记录当时的实验流程。
 
 ```bash
 PYTHON=/home/zhp/.conda/envs/mamba/bin/python
@@ -275,10 +277,10 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2
 
 ### 实现与日志
 
-- [图文缓存](../levelkey/data/row_features.py)按需从已核验的原生 MHA 影像提取特征，缓存按投影包哈希、数据划分、图像摘要、切片和参考片角色隔离。每片的目标端保存 48 mm 名称、12 mm 属性，参考片另存宽视野融合名称和对齐后的 96 mm 关系。K2 首批的标注参考片与独立计算的对齐 T3 最大误差低于 0.000003。新切片首次编码耗时较长。复用缓存后只读取组织响应。新卷推理仍需本地 BiomedCLIP 视觉塔和对应的 `configs/JOINT-pos-TA-K2.pt`。
-- [行内语义分支](../levelkey/models/row_semantics.py)仅接入病例参考的 E3。跟随目标仿射和 CutMix 供体路由。按原 SI 坐标分箱，每头每行保留原始质量。查询、键的粒度融合系数分别从 2 项、3 项等权开始。温度为 0.1，门偏置初始化为 −1。相对 K0 新增 1,544 个分割训练参数。
+- 图文缓存（`levelkey/data/row_features.py`）按需从已核验的原生 MHA 影像提取特征，缓存按投影包哈希、数据划分、图像摘要、切片和参考片角色隔离。每片的目标端保存 48 mm 名称、12 mm 属性，参考片另存宽视野融合名称和对齐后的 96 mm 关系。K2 首批的标注参考片与独立计算的对齐 T3 最大误差低于 0.000003。新切片首次编码耗时较长。复用缓存后只读取组织响应。新卷推理仍需本地 BiomedCLIP 视觉塔和对应的 `configs/JOINT-pos-TA-K2.pt`。
+- 行内语义分支（`levelkey/models/row_semantics.py`）仅接入病例参考的 E3。跟随目标仿射和 CutMix 供体路由。按原 SI 坐标分箱，每头每行保留原始质量。查询、键的粒度融合系数分别从 2 项、3 项等权开始。温度为 0.1，门偏置初始化为 −1。相对 K0 新增 1,544 个分割训练参数。
 - 学生第 1 步和每 25 步的 `metrics.jsonl` 中，`row_semantics` 包含门控分布、行质量加权门值、各粒度系数、分头注意力总变差、熵、匹配分数和非自参考统计。首步 27,036 个有效门值均为 0.26894。行内权重已重排，原始输出残差门从零开始，K0 和 K2 首次前向损失同为 2.964563。初始门值不能说明已学到语义依赖。
-- 验证记录见 `valid_step_<步数>.json` 的 `teacher1.cases[].row_semantics`。同一步的 `row_step_<步数>.npz` 保留首个验证病例、首片中心查询的权重、候选索引、语义通道、粒度和门控图。末步两组均完成后，[K2 入口](../scripts/run_row_semantics.py)调用 `score.py` 比较 `last.pt`、`teacher1`、V7 和同一 21 例 valid。若 K0 尚未完成，两组完成后重跑 K2 入口可补评分。Q27 仍按第 5 节的条件单独决定。
+- 验证记录见 `valid_step_<步数>.json` 的 `teacher1.cases[].row_semantics`。同一步的 `row_step_<步数>.npz` 保留首个验证病例、首片中心查询的权重、候选索引、语义通道、粒度和门控图。末步两组均完成后，K2 入口（`scripts/run_row_semantics.py`）调用 `score.py` 比较 `last.pt`、`teacher1`、V7 和同一 21 例 valid。若 K0 尚未完成，两组完成后重跑 K2 入口可补评分。Q27 仍按第 5 节的条件单独决定。
 
 ### 续训与复核
 

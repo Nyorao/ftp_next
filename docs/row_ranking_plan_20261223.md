@@ -1,5 +1,7 @@
 # K2-A 与 K2-B 同行组织判别实验计划
 
+> **2026-12-25 已结项**　以下为历史方案，训练和探针入口已移除，复现代码见提交 `5ff4725`。K2 系列未超过 K0，后续消融与 Q27 已取消。[最终整卷结果](k2v2_rc_ds_20261225.md)
+
 2026-12-23 · SPIDER for_next · 10% 标注（17 例，344 片）· seed 42
 
 ## 1. 要验证的问题
@@ -49,7 +51,7 @@ K2-B 只新增 54 个可学习参数，修正项直接加到温度缩放后的�
 
 ## 4. 运行和复核
 
-[训练入口](../scripts/run_row_semantics.py)通过 `--arm K2-A`、`--arm K2-B` 指定实验臂，省略该参数时仍为原版 K2。已有 K2 投影包和缓存直接复用。新配置分别位于研究目录的 `pct10/configs/JOINT-pos-TA-K2-A.json` 与 `pct10/configs/JOINT-pos-TA-K2-B.json`。同名配置若参数不同，入口拒绝覆盖。
+训练入口（`scripts/run_row_semantics.py`）通过 `--arm K2-A`、`--arm K2-B` 指定实验臂，省略该参数时仍为原版 K2。已有 K2 投影包和缓存直接复用。新配置分别位于研究目录的 `pct10/configs/JOINT-pos-TA-K2-A.json` 与 `pct10/configs/JOINT-pos-TA-K2-B.json`。同名配置若参数不同，入口拒绝覆盖。
 
 从仓库根目录核对数据并生成配置，以下命令不会启动训练。
 
@@ -85,7 +87,7 @@ tmux -L ftp_row_s42 new-session -d -s "row_$ARM" -c "$PWD" \
 
 ### 末步同行诊断
 
-[诊断工具](../tools/probe_k2_row_attention.py)使用正常前向的实际打分，核对预测和行总量，在推理后读取标注评分。每个臂选独立新目录。旧采集数据仍可做原有注意力统计，新增打分差需要含 `same_tissue_logits` 的新采集数据。
+诊断工具（`tools/probe_k2_row_attention.py`）使用正常前向的实际打分，核对预测和行总量，在推理后读取标注评分。每个臂选独立新目录。旧采集数据仍可做原有注意力统计，新增打分差需要含 `same_tissue_logits` 的新采集数据。
 
 ```bash
 OUT="$STUDY/attention/$ARM"

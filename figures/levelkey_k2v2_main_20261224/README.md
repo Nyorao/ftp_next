@@ -2,7 +2,7 @@
 
 按 `claud_research` 上 e67c091 的代码画 K2v2 及其 A、B 两个变体（实验代号 JOINT-pos-TA-K2v2 / -K2v2-A / -K2v2-B，入口 `scripts/run_column_attention.py`）。替换 12-23 的旧 K2（RowMixer）图，旧图目录已删除。生成程序由 `../levelkey_main_20261214/` 一路改来。
 
-**结果状态**：K2v2 目前只在合成数据上核对过，没有真实数据训练结果。图只画结构。
+**结果状态**：已停止（2026-12-25）。K2v2-B 末步主 Dice 84.617%，低于 K0 的 85.954%。代码已从仓库移除，可从提交 `5ff4725` 取回。图只画结构。
 
 K2v2 = K0（JOINT-pos-TA + `reference_sampling: fixed`）+ E3 上一个独立的列注意力分支。位置分支（病例片、i±1）选 SI 行，并对同一行的所有 AP 列取等权；K2v2 只补“同一高度的列之间有什么差别”：
 
@@ -14,10 +14,7 @@ K2v2 = K0（JOINT-pos-TA + `reference_sampling: fixed`）+ E3 上一个独立的
 
 与 12-14 主图相比：(a) *r* 训练时也固定，加冻结 BiomedCLIP 和虚线的排序损失框；(b) E3 多一个独立的 “Column attention” 分支，和位置分支的残差一起加到 E3；(c) 换成 K2v2 机制；(d) 训练和部署都加上 BiomedCLIP。部署需要冻结 A、冻结 BiomedCLIP、LevelKey-K2v2 三个网络。
 
-```sh
-python3 figures/levelkey_k2v2_main_20261224/gen_levelkey_k2v2_figure.py
-node figures/levelkey_k2v2_main_20261224/render.js
-```
+本目录保留历史 SVG、PNG 和 PDF。绘图脚本见提交 `5ff4725`。[结项记录](../../docs/k2v2_rc_ds_20261225.md)列出 3D 评分，现用 JOINT-pos-TA 架构见[主图](../levelkey_main_20261214/README.md)。
 
 ## K2v2 相关图块与代码（e67c091）
 
