@@ -1,4 +1,4 @@
-# Run directories read by experiments/summarize_reference_joint.py.
+# Run directories read by scripts/summarize_reference_joint.py.
 # For each arm and seed the candidates are tried in order; the first one with
 # a completed valid_step_6000.json is used, and the report prints which one.
 # KV-pos prefers this study's rerun (same cache as NB/JOINT) and falls back to
