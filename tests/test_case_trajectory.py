@@ -78,6 +78,17 @@ def test_reading_between_the_thresholds_is_undecided():
     assert ct.verdict(row(20), row(0)) == "arm holds it"
 
 
+def test_run_elsewhere_and_missing_run(tmp_path):
+    write_run(tmp_path / "a/pct10/BASE", [{}] * 8)
+    write_run(tmp_path / "b/pct10/ARM", [{8: 0}] * 8)
+    run = subprocess.run([sys.executable, str(ROOT / "tools/case_trajectory.py"), "--study", str(tmp_path / "a"),
+                          "--pair", "BASE=ARM", "--pair", "BASE=GONE", "--watch", "SPIDER_160:8",
+                          "--run", f"ARM={tmp_path / 'b/pct10/ARM'}"], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert "| BASE -> ARM | SPIDER_160 T10 | held 0/4 | lost 4/4 | base holds it" in run.stdout
+    assert "SKIPPED GONE: no such folder" in run.stdout and "BASE -> GONE" not in run.stdout
+
+
 def test_class_without_ground_truth_is_refused(tmp_path):
     write_run(tmp_path / "pct10/BASE", [{}] * 8)
     write_run(tmp_path / "pct10/ARM", [{}] * 8)

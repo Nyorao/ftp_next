@@ -5,6 +5,9 @@
         --pair JOINT-pos-TA-K0=JOINT-pos-TA-K2v2-B --extra MT \
         --watch SPIDER_126:2,3,13 --watch SPIDER_160:8,18 --watch SPIDER_175:8,18
 
+A run that lives elsewhere is given as --run JOINT-pos-TA-RC=/other/study/pct10/JOINT-pos-TA-RC.
+Runs without validations are named in the report and skipped with their pairs.
+
 Reads the native 20x20 confusion of every valid case from each run's valid_step_*.json
 and, when present, score.py's results.json of last.pt. For every watched case and class
 it prints one character per validation:
@@ -83,8 +86,6 @@ def load_run(run, network):
         data = json.loads(path.read_text())[network]
         steps[int(path.stem.rsplit("_", 1)[1])] = {c["case"]: confusion_of(c) for c in data["cases"]}
         methods.add(data.get("upsample", "nearest"))
-    if not steps:
-        raise FileNotFoundError(f"{run}: no valid_step_*.json")
     return dict(sorted(steps.items())), "/".join(sorted(methods))
 
 
@@ -128,8 +129,9 @@ def flips_everywhere(run, steps, threshold):
     return out
 
 
-def scored_last(study, budget, name, evaluation):
-    path = study / "evaluation" / evaluation / f"pct{budget}" / name / "results.json"
+def scored_last(run, evaluation):
+    """run = <study>/pct<budget>/<name>; score.py writes next to it."""
+    path = run.parents[1] / "evaluation" / evaluation / run.parent.name / run.name / "results.json"
     if not path.exists():
         return None
     return {c["case"]: confusion_of(c) for c in json.loads(path.read_text())["cases"]}
@@ -146,17 +148,28 @@ def parse_watch(values):
 
 
 def report(args):
-    runs = {}
+    runs, missing = {}, {}
+    folders = {name: Path(path) for name, path in (value.split("=", 1) for value in args.run)}
     pairs = [tuple(p.split("=", 1)) for p in args.pair]
     for name in [n for pair in pairs for n in pair] + args.extra:
-        if name not in runs:
-            runs[name] = load_run(args.study / f"pct{args.budget}" / name, args.network)
+        if name not in runs and name not in missing:
+            folder = folders.setdefault(name, args.study / f"pct{args.budget}" / name).resolve()
+            folders[name] = folder
+            run, method = load_run(folder, args.network)
+            if run:
+                runs[name] = run, method
+            else:
+                missing[name] = "no valid_step_*.json in it" if folder.is_dir() else "no such folder"
+    pairs = [pair for pair in pairs if not set(pair) & set(missing)]
+    if not runs:
+        raise FileNotFoundError(f"No run could be read: {missing}")
     watch = parse_watch(args.watch)
     lines = [f"# Case trajectories (pct{args.budget}, {args.network}, lost = Dice < {args.lost:g})", "",
              "| run | validations | steps | second half | upsample |", "|---|---:|---|---:|---|"]
     for name, (run, method) in runs.items():
         steps = list(run)
         lines.append(f"| {name} | {len(steps)} | {steps[0]}..{steps[-1]} | {len(second_half(steps))} | {method} |")
+    lines += [f"\nSKIPPED {name}: {why} ({folders[name]})" for name, why in missing.items()]
     rows = []
     for case, classes in watch.items():
         for c in classes:
@@ -181,7 +194,7 @@ def report(args):
             for name, (run, _) in runs.items():
                 steps = second_half(list(run))
                 t = track(run, case, c, steps, args.lost)
-                final, source = scored_last(args.study, args.budget, name, args.evaluation), "score"
+                final, source = scored_last(folders[name], args.evaluation), "score"
                 if final is None:
                     final, source = run[steps[-1]], "training validation"
                 lines.append(f"| {name} | {t['state']} | {t['lost']}/{t['n']} | {t['low']:.1f}..{t['high']:.1f} | "
@@ -226,6 +239,7 @@ def main():
     parser.add_argument("--study", type=Path, required=True)
     parser.add_argument("--budget", type=int, default=10)
     parser.add_argument("--pair", action="append", required=True, help="BASE=ARM, run names under pct<budget>")
+    parser.add_argument("--run", action="append", default=[], help="NAME=folder of a run outside the study")
     parser.add_argument("--extra", nargs="*", default=[], help="further runs to show without a pair")
     parser.add_argument("--watch", action="append", required=True, help="CASE:class,class")
     parser.add_argument("--network", default="teacher1")
