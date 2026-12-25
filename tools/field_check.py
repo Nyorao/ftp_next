@@ -10,13 +10,27 @@ Rows per arm:
 
   base         the saved prediction
   field        the case field (what LevelField does at inference)
-  vote         control: same structures and same robust rule, but the other slices vote by
-               their label at the same pixel instead of through a fitted curve
+  majority     control for the curve: the field's rule with the same structures, override
+               strength and uncertainty; only the expected chain position differs. It is the most
+               frequent level of that tissue at the structure's pixels in the other slices,
+               instead of the fitted curve. Without any such vote the slice keeps its level.
+  vote         weak control, kept for comparison with earlier reports: changes a level only if
+               the other slices are almost unanimous, so it says nothing about the curve
   field_gt     upper bound: the other slices vote with their reference labels (not deployable)
 
 If field is not better than base, the inference half of the module has no value for that arm.
-If vote matches field, the curve is unnecessary. The reference is read only for scoring and
-for field_gt. Valid split only.
+
+Is the curve needed? Read field - majority, paired main Dice over cases (rule fixed on
+2026-12-25, before majority was run on real predictions; field itself was already known):
+
+  curve supported       95% CI above 0, and without the case that favours it most still
+                        above 0 with a mean of at least 0.10 points
+  rests on one case     95% CI above 0, but not the rest: repeat on another seed first
+  curve not needed      mean <= 0: a majority vote does the same
+  not shown             anything else: do not claim the curve
+
+The second table lists, per case, the levels that were corrected or broken. The reference is
+read only for scoring and for field_gt. Valid split only.
 """
 import argparse
 from concurrent.futures import ProcessPoolExecutor
@@ -35,7 +49,7 @@ sys.path.insert(0, str(ROOT))
 from levelfield.anatomy import CHAIN_CLASS, CHAIN_LENGTH, DISC, VERTEBRA, chain_mass  # noqa: E402
 from levelfield.config import load_config  # noqa: E402
 from levelfield.data.dataset import build_training_data  # noqa: E402
-from levelfield.data.volume import layout_from_reference, reconstruct, volume_metrics  # noqa: E402
+from levelfield.data.volume import CLASS_NAMES, layout_from_reference, reconstruct, volume_metrics  # noqa: E402
 from levelfield.evaluation.upsample import decide  # noqa: E402
 from levelfield.evaluation.numbering import numbering_metrics  # noqa: E402
 from levelfield.evaluation.scoring import CATASTROPHIC_PERCENT, bootstrap, mean, tissue_and_confusion  # noqa: E402
@@ -44,7 +58,9 @@ from levelfield.training.engine import fit_field_prior  # noqa: E402
 from levelfield.utils import write_json  # noqa: E402
 
 SIZE = 224
-MODES = ("base", "field", "vote", "field_gt")
+MODES = ("base", "field", "majority", "vote", "field_gt")
+SHOWN = 0.02          # share of a level's reference voxels that must change to be listed
+SMALLEST_GAIN = 0.10  # Dice points
 
 
 def to_slices(volume, axis, flip):
@@ -64,7 +80,7 @@ def votes_of(field, labels):
     return field.pool(chain_mass(hot))
 
 
-def renumber(field, labels, votes, use_vote=False):
+def renumber(field, labels, votes, rule="field"):
     """New labels for every slice from the votes of the other slices; tissue is unchanged."""
     count, output = len(labels), labels.copy()
     for i in range(count):
@@ -73,17 +89,64 @@ def renumber(field, labels, votes, use_vote=False):
             continue
         posterior = field.infer(votes[others][None], (others - i)[None])
         scores = log_one_hot(labels[i:i + 1])
-        if not use_vote:
+        if rule == "field":
             result = decide(field.number(scores, posterior)[0].exp(), True).numpy()
-        else:
+        elif rule == "vote":
             result = same_pixel_vote(field, labels, i, posterior)
+        else:
+            result = same_strength(field, labels, i, posterior, scores, majority_position)
         output[i] = result
     return output
 
 
+def chain_index():
+    index = np.full(20, -1)
+    index[list(CHAIN_CLASS)] = np.arange(CHAIN_LENGTH)
+    return index
+
+
+def majority_position(inside, parity, others, mean_field):
+    """Most frequent chain position of this tissue in the other slices at the same pixels."""
+    cast = others[:, inside]
+    cast = cast[(cast >= 0) & (cast % 2 == parity)]
+    return float(np.bincount(cast).argmax()) if len(cast) else None
+
+
+def curve_position(inside, parity, others, mean_field):
+    """What CaseField.number uses; tests check that same_strength then reproduces it exactly."""
+    return float(mean_field[inside].mean(dtype=np.float64))
+
+
+def same_strength(field, labels, i, posterior, scores, position_of):
+    """CaseField.number for one slice with the expected chain position given by position_of."""
+    result = labels[i].copy()
+    if float(posterior["mass"][0]) < 1:
+        return result
+    outlier = float(posterior["outlier"][0])
+    tissue = np.zeros(labels[i].shape, np.int64)
+    tissue[(labels[i] >= 1) & (labels[i] <= 9)], tissue[labels[i] >= 11] = VERTEBRA, DISC
+    mean_field, variance = (v[0].numpy() for v in field.coordinate(posterior, *labels[i].shape))
+    chain = chain_mass(scores.exp())[0].numpy().astype(np.float64)
+    others = np.delete(chain_index()[labels], i, 0)
+    for value, parity in ((VERTEBRA, 1), (DISC, 0)):
+        core, count = field.structures(tissue, mean_field)[value]
+        for part in range(1, count + 1):
+            inside = core == part
+            position = position_of(inside, parity, others, mean_field) if inside.any() else None
+            if position is None:
+                continue
+            own = chain[parity::2][:, inside]
+            own = (own / own.sum(0)).mean(1)
+            spread = np.array([variance[inside].mean(dtype=np.float64)])
+            positions = np.arange(parity, CHAIN_LENGTH, 2, dtype=np.float64)
+            score = field.evidence(positions, np.array([position]), spread)[0]
+            score = score + np.log((1 - outlier) * own + outlier / 9)
+            result[inside] = CHAIN_CLASS[2 * int(score.argmax()) + parity]
+    return result
+
+
 def same_pixel_vote(field, labels, i, posterior):
-    chain_of = np.full(20, -1)
-    chain_of[list(CHAIN_CLASS)] = np.arange(CHAIN_LENGTH)
+    chain_of = chain_index()
     outlier, result = float(posterior["outlier"][0]), labels[i].copy()
     tissue = np.zeros(labels[i].shape, np.int64)
     tissue[(labels[i] >= 1) & (labels[i] <= 9)], tissue[labels[i] >= 11] = VERTEBRA, DISC
@@ -108,6 +171,29 @@ def same_pixel_vote(field, labels, i, posterior):
     return result
 
 
+def level_changes(before, after, truth):
+    """Per reference level: slices the network misnumbers, and voxels corrected or broken."""
+    chain_of, rows = chain_index(), []
+    for value in CHAIN_CLASS:
+        inside = truth == value
+        total = int(inside.sum())
+        if not total:
+            continue
+        seen, wrong, confused = 0, 0, np.zeros(20, np.int64)
+        for plane, region in zip(before, inside):
+            found = plane[region]
+            found = found[(chain_of[found] >= 0) & (chain_of[found] % 2 == chain_of[value] % 2)]
+            if len(found):
+                level = int(np.bincount(found).argmax())
+                seen, wrong = seen + 1, wrong + (level != value)
+                confused[level] += level != value
+        rows.append(dict(level=CLASS_NAMES[value], slices=seen, wrong_slices=wrong,
+                         mostly_as=CLASS_NAMES[int(confused.argmax())] if wrong else None,
+                         corrected=float((inside & (before != value) & (after == value)).sum() / total),
+                         broken=float((inside & (before == value) & (after != value)).sum() / total)))
+    return rows
+
+
 def run_case(task):
     torch.set_num_threads(1)
     state, reference_path, predictions = task
@@ -117,7 +203,8 @@ def run_case(task):
     any_prediction = next(iter(predictions.values()))
     count = min(target.shape)
     axis, flip = layout_from_reference(target, count)
-    truth = votes_of(field, to_slices(target, axis, flip))
+    reference = to_slices(target, axis, flip)
+    truth = votes_of(field, reference)
     rows = []
     for arm, path in predictions.items():
         volume = sitk.GetArrayFromImage(sitk.ReadImage(str(path)))
@@ -126,7 +213,8 @@ def run_case(task):
         labels = to_slices(volume, axis, flip)
         votes = votes_of(field, labels)
         results = {"base": labels, "field": renumber(field, labels, votes),
-                   "vote": renumber(field, labels, votes, use_vote=True),
+                   "majority": renumber(field, labels, votes, "majority"),
+                   "vote": renumber(field, labels, votes, "vote"),
                    "field_gt": renumber(field, labels, truth)}
         for mode, value in results.items():
             restored = reconstruct([plane.T for plane in value], axis, flip, target.shape)
@@ -136,7 +224,8 @@ def run_case(task):
                              dice=mean(r["dice"] for r in classes),
                              dice_union_present=mean(r["dice_union_present"] for r in classes),
                              wrong_level=numbering_metrics(confusion)["conditional_wrong_level_percent"],
-                             tissue=tissue, changed=float((value != labels).sum() / max(1, (labels > 0).sum()))))
+                             tissue=tissue, levels=level_changes(labels, value, reference),
+                             changed=float((value != labels).sum() / max(1, (labels > 0).sum()))))
     return rows
 
 
@@ -162,6 +251,55 @@ def summarize(rows, arms):
                          f"{item['better']}/{item['worse']} | {item['dice_union_present']:.2f} | "
                          f"{item['wrong_level']:.3f} | {item['catastrophic']} | {item['relabelled']:.2f} |")
     return table, "\n".join(lines)
+
+
+def judge_curve(rows, arm):
+    """The rule of the module docstring: paired field - majority on main Dice."""
+    dice = {mode: {r["case"]: 100 * r["dice"] for r in rows if r["arm"] == arm and r["mode"] == mode}
+            for mode in ("field", "majority")}
+    cases = sorted(dice["field"])
+    delta = np.array([dice["field"][c] - dice["majority"][c] for c in cases])
+    low, high = bootstrap(delta)
+    best = int(delta.argmax())
+    rest = np.delete(delta, best)
+    rest_low, rest_high = bootstrap(rest) if len(rest) else (float("nan"),) * 2
+    if delta.mean() <= 0:
+        verdict = "curve not needed"
+    elif low > 0:
+        verdict = "curve supported" if rest_low > 0 and rest.mean() >= SMALLEST_GAIN else "rests on one case"
+    else:
+        verdict = "not shown"
+    return dict(arm=arm, delta=float(delta.mean()), ci95=[low, high], best_case=cases[best],
+                without_best=float(rest.mean()) if len(rest) else None, without_best_ci95=[rest_low, rest_high],
+                verdict=verdict)
+
+
+def curve_table(items):
+    lines = ["## Is the curve needed? field - majority, main Dice", "",
+             "| arm | Δ [95% CI] | without its best case [95% CI] | verdict |", "|---|---|---|---|"]
+    for item in items:
+        rest = ("n/a" if item["without_best"] is None else
+                "{:+.2f} [{:+.2f}, {:+.2f}] (without {})".format(
+                    item["without_best"], *item["without_best_ci95"], item["best_case"]))
+        lines.append("| {} | {:+.2f} [{:+.2f}, {:+.2f}] | {} | {} |".format(
+            item["arm"], item["delta"], *item["ci95"], rest, item["verdict"]))
+    return "\n".join(lines)
+
+
+def level_table(rows):
+    lines = [f"## Levels corrected or broken (at least {100 * SHOWN:.0f}% of the level's reference voxels)", "",
+             "wrong slices = slices in which the saved prediction gives this level another number.", "",
+             "| case | arm | level | wrong slices | mostly as | mode | corrected % | broken % |",
+             "|---|---|---|---:|---|---|---:|---:|"]
+    for row in rows:
+        if row["mode"] not in ("field", "majority"):
+            continue
+        for item in row["levels"]:
+            if max(item["corrected"], item["broken"]) >= SHOWN:
+                lines.append(f"| {row['case']} | {row['arm']} | {item['level']} | {item['wrong_slices']}/{item['slices']} | "
+                             f"{item['mostly_as'] or '-'} | {row['mode']} | {100 * item['corrected']:.1f} | "
+                             f"{100 * item['broken']:.1f} |")
+    return "\n".join(lines)
 
 
 def main(argv=None):
@@ -193,11 +331,13 @@ def main(argv=None):
             rows += part
             print(part[0]["case"], *(f"{r['arm']}:{r['mode']}={100 * r['dice']:.2f}" for r in part), flush=True)
     table, text = summarize(rows, args.arms)
+    curve = [judge_curve(rows, arm) for arm in args.arms]
+    text = "\n\n".join((text, curve_table(curve), level_table(rows)))
     header = (f"# Case field on saved predictions\n\nPrior: {prior['slices']} fits of {prior['cases']} labelled cases; "
               f"given its tissue, a slice's own fitted curve gives the true level for {100 * prior['polynomial_level_agreement']:.2f}% "
               "of its labelled pixels.\n\n")
     args.output.mkdir(parents=True, exist_ok=True)
-    write_json(args.output / "rows.json", dict(prior=prior, summary=table, rows=rows,
+    write_json(args.output / "rows.json", dict(prior=prior, summary=table, curve=curve, rows=rows,
                                                evaluation=str(args.evaluation.resolve())))
     (args.output / "report.md").write_text(header + text + "\n")
     print("\n" + header + text)

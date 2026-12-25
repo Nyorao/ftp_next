@@ -167,9 +167,51 @@ def test_field_check_runs_on_saved_predictions(study, tiny, monkeypatch):
     evaluation = study / "old/evaluation/last_valid_offset_linear"
     field_check.main(["--evaluation", str(evaluation), "--arms", "pct10/MT", "--output", str(study / "check"), "--workers", "2"])
     summary = read_json(study / "check/rows.json")["summary"]
-    assert [row["mode"] for row in summary] == ["base", "field", "vote", "field_gt"]
+    assert [row["mode"] for row in summary] == ["base", "field", "majority", "vote", "field_gt"]
+    report = (study / "check/report.md").read_text()
+    assert "Is the curve needed?" in report and "corrected %" in report
     scored = read_json(evaluation / "pct10/MT/results.json")["overall"]["dice"]
     assert summary[0]["dice"] == pytest.approx(100 * scored)
+
+
+def test_majority_control_differs_from_the_field_only_by_the_curve():
+    import sys
+    sys.path.insert(0, str(ROOT))
+    from levelfield.models.field import CaseField
+    from phantom import make_case
+    from tools import field_check
+    field, truth = CaseField(), make_case(3)[1]
+    wrong = truth.copy()
+    wrong[2] = np.where((truth[2] > 0) & (truth[2] != 10) & (truth[2] % 10 < 9), truth[2] + 1, truth[2])
+    votes = field_check.votes_of(field, wrong)
+    result = field_check.renumber(field, wrong, votes)
+    for i in range(len(wrong)):
+        others = torch.tensor([j for j in range(len(wrong)) if j != i])
+        posterior = field.infer(votes[others][None], (others - i)[None])
+        same = field_check.same_strength(field, wrong, i, posterior, field_check.log_one_hot(wrong[i:i + 1]),
+                                         field_check.curve_position)
+        assert np.array_equal(same, result[i])
+    majority = field_check.renumber(field, wrong, votes, "majority")
+    numbered = (truth[2] > 0) & (truth[2] != 10)
+    assert (wrong[2] != truth[2])[numbered].mean() > 0.9
+    assert (majority[2] == truth[2])[numbered].mean() > 0.95      # unlike the weak vote
+    levels = field_check.level_changes(wrong, majority, truth)
+    assert all(row["wrong_slices"] == (row["corrected"] > 0) for row in levels)
+
+
+def test_curve_rule():
+    import sys
+    sys.path.insert(0, str(ROOT))
+    from tools.field_check import judge_curve
+
+    def verdict(delta):
+        rows = [dict(case=str(i), arm="a", mode=mode, dice=0.8 + (d / 100 if mode == "field" else 0))
+                for i, d in enumerate(delta) for mode in ("field", "majority")]
+        return judge_curve(rows, "a")["verdict"]
+    assert verdict([1.0] * 10) == "curve supported"
+    assert verdict([0.01, 0.0, 0.02] * 3 + [-0.02, 0.02, 6.0]) == "rests on one case"
+    assert verdict([-1.0] * 10) == "curve not needed"
+    assert verdict([1.0, -0.9] * 5) == "not shown"
 
 
 def test_volume_inference_matches_png_validation(study, tmp_path):

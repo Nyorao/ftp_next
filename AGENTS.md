@@ -24,7 +24,7 @@ OLD=/home/zhp/ftp_next/outputs/jointpos_mt_long_200e_seed42_for_next_20261207
   --arms pct10/MT pct10/JOINT-pos-TA --output outputs/field_check_s42
 ```
 
-需要这些臂的 `predictions/*.mha`（`score.py` 不带 `--no-predictions` 时会写）。结果在 `report.md`：`field` 不高于 `base`，说明坐标场在推理时没有价值；`vote`（按同一像素投票）与 `field` 持平，说明不需要曲线；`field_gt` 是上限。
+需要这些臂的 `predictions/*.mha`（`score.py` 不带 `--no-predictions` 时会写）。结果在 `report.md`：`field` 不高于 `base`，说明坐标场在推理时没有价值；`majority` 与坐标场规则和改号强度相同，只把曲线换成其他片的多数票，曲线是否必要看 `field` 减 `majority`，判据写在脚本开头；`vote` 改号太弱，只为和旧报告对照；`field_gt` 是上限。报告末尾逐例列出改对和改坏的节段。
 
 ## 2. 训练
 
