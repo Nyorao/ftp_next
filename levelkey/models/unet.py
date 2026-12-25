@@ -206,8 +206,5 @@ def build_backbone(cfg: Any) -> nn.Module:
         from levelkey.models.reference import ReferenceContextUNet
         architecture = ReferenceContextUNet
         extra.update(reference_windows=cfg.reference_windows, reference_sources=cfg.reference_sources)
-        if cfg.row_bundle:
-            extra.update(row_bundle=cfg.row_bundle, row_bundle_sha256=cfg.row_bundle_sha256,
-                         row_cross_match=cfg.row_cross_match)
     return architecture(num_classes=int(cfg.num_classes), base_channels=int(cfg.base_channels),
                         max_channels=int(cfg.max_channels), **extra)

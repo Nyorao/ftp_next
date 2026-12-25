@@ -2,7 +2,7 @@
 
 JOINT-pos-TA 是 LevelKey 主方法。后续训练、数据路径及评估口径见 [AGENTS.md](../AGENTS.md)。
 
-[12 月 9 日至 22 日双周总结](experiment_summary_20261223.md)汇总了统一 V7 评分后的长程对照、边界细化、分级提示与行内语义实验，并补入 12 月 23 日上午的 K0 末步结果和 K2 进度。
+[12 月 9 日至 22 日双周总结](experiment_summary_20261223.md)汇总了统一 V7 评分后的长程对照、边界细化、分级提示与行内语义实验，并补入 12 月 23 日上午的 K0 末步结果和当时的 K2 进度。
 
 | 保留的对照 | 用途 | 入口 |
 | --- | --- | --- |
@@ -13,11 +13,11 @@ JOINT-pos-TA 是 LevelKey 主方法。后续训练、数据路径及评估口径
 
 整卷结果和配对区间由 [score.py](../scripts/score.py) 输出。解释后期退化时用 [jointpos_stability.py](../tools/jointpos_stability.py)，研究稀有节段与错号时用 [rare_level_audit.py](../tools/rare_level_audit.py) 和 [anchor_diagnostics.py](../tools/anchor_diagnostics.py)。真实标签的分辨率上限和仅改推理的对照分别用 [resolution_ceiling.py](../tools/resolution_ceiling.py) 和 [evaluate_upsampling.py](../tools/evaluate_upsampling.py)。
 
-[行内组织语义匹配实验](row_semantics_plan_20261221.md#7-空间关系监督对齐)先完成冻结 BiomedCLIP 的方向诊断和整行检索。17 例 T3 减 T1 的覆盖率差值在零训练时为 −0.310 个百分点，监督对齐后按病例留出评估为 +2.874 个百分点。分割阶段比较[固定参考片 K0](../scripts/run_fixed_reference.py)和[加入 E3 行内语义的 K2](../scripts/run_row_semantics.py)。
+[行内组织语义实验](row_semantics_plan_20261221.md#7-空间关系监督对齐)在 17 例训练病例中将 T3 相对 T1 的组织检索覆盖率差值从 −0.310 提高到 +2.874 个百分点。K2、K2-A、K2-B 的末步主 Dice 均低于[固定参考片 K0](../scripts/run_fixed_reference.py)。[结项记录](k2v2_rc_ds_20261225.md)汇总 K2 系列和 RC、DS 的配对评分。这些实验已于 2026-12-25 关闭。
 
 ## 实验产物
 
-- 当前 `for_next` 对照研究位于 `outputs/jointpos_mt_long_200e_seed42_for_next_20261207/`。原目录保留全部权重、冻结 A、10% 完整缓存、20% 验证缓存、训练曲线、评分和 `evaluation/for_next_checkpoint_metrics.xlsx`。20% 训练概率可由冻结 A [重新生成](#重建-20-训练缓存)。
+- 当前 `for_next` 对照研究位于 `outputs/jointpos_mt_long_200e_seed42_for_next_20261207/`。原目录保留在用对照的权重、冻结 A、10% 完整缓存、20% 验证缓存、训练曲线、评分和 `evaluation/for_next_checkpoint_metrics.xlsx`。20% 训练概率可由冻结 A [重新生成](#重建-20-训练缓存)。
 - 旧数据长程研究和三种子对照的 A、KV-pos、NB-pos、JOINT-pos、MERGE-pos 权重仍在原目录。保留原配置、训练日志和评分，供历史复核。
 - 原始 `for_next` 数据在 `/data/zhp/dataset_spine_for_next/spider/`。仓库 `data/` 保留旧数据复核、评分和推理所需的几何清单及审计记录。
 

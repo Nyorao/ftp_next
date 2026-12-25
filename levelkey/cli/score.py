@@ -139,8 +139,7 @@ def _network_outputs(model, dataset, indices, record, device, network, batch_siz
             from levelkey.inference.reference import iter_reference_logits
             cache = dataset.reference_cache
             iterator = iter_reference_logits(backbone, len(names), read, lambda i: cache.read(names[i]),
-                device, batch_size, reference_index=cache.selected[record["case"]],
-                read_row=lambda i, ref: dataset.row_cache.read(names[i], ref, device))
+                                             device, batch_size, reference_index=cache.selected[record["case"]])
         else:
             iterator = iter_cached_logits(backbone, len(names), read, device, batch_size)
         for start, logits in iterator:

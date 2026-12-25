@@ -25,8 +25,8 @@ RETIRED_SWITCHES = {
     "text_alignment_weight": 0.0, "training_split": "",
     "pseudo_dice_weight": 0.0, "region_weight": 0.0,
 }
-# K2v2 and RC/DS, removed on 2026-12-25. Their configs always carry the key; all others never do.
-STOPPED_ARMS = {"row_module": "K2v2", "row_column_weight": "RC/DS"}
+# Only the retired runs serialized these keys. Check the more specific K2v2 key first.
+STOPPED_ARMS = {"row_module": "K2v2", "row_column_weight": "RC/DS", "row_bundle": "K2/K2-A/K2-B"}
 RETIRED_PARAMETERS = frozenset({
     "prompt_cache", "prompt_weight", "prompt_route", "prompt_gate",
     "text_adapter_dim", "text_fusion_layout", "text_layer_mode", "text_feature_kind",
@@ -56,15 +56,8 @@ class ExperimentConfig:
     reference_sources: str = "case"
     # Case reference in training: random = one of the case's candidate slices per
     # sample (LevelKey); fixed = the slice inference uses (max frozen-A canal area,
-    # select_reference), also when it is the target itself. Row-semantics plan K0.
+    # select_reference), also when it is the target itself (K0).
     reference_sampling: str = "random"
-    # K2: fixed text/projection bundle and image-only response cache.
-    row_bundle: str = ""
-    row_bundle_sha256: str = ""
-    row_cache: str = ""
-    # K2-A and K2-B share foreground ranking. Only B adds a scoring matrix.
-    row_ranking_weight: float = 0.0
-    row_cross_match: bool = False
     # B1: rectify the EMA teacher's pseudo labels with a per-volume level ruler
     # from the frozen A cache (levelkey/data/level_ruler.py). anchor = A's anchor
     # slice, volume = row-wise majority over all slices of the case.
@@ -166,21 +159,6 @@ class ExperimentConfig:
         if self.reference_sampling == "fixed" and (self.reference_condition != "position"
                                                     or self.reference_sources == "neighbors"):
             raise ValueError("reference_sampling=fixed needs a case reference branch")
-        if self.row_bundle:
-            if (len(self.row_bundle_sha256) != 64 or not self.row_cache or self.num_workers != 0
-                    or self.reference_sampling != "fixed" or self.reference_sources != "case_neighbors"
-                    or self.pseudo_anchor != "tissue" or self.pseudo_ruler != "none"
-                    or self.disc_alignment != "none" or not self.labeled_cases):
-                raise ValueError("K2 needs a pinned bundle, cache, fixed JOINT-pos-TA and num_workers=0")
-        elif self.row_bundle_sha256 or self.row_cache:
-            raise ValueError("Missing K2 row bundle")
-        if (type(self.row_ranking_weight) not in (int, float) or not math.isfinite(self.row_ranking_weight)
-                or self.row_ranking_weight < 0 or type(self.row_cross_match) is not bool):
-            raise ValueError("Expected a finite nonnegative row_ranking_weight and boolean row_cross_match")
-        if self.row_ranking_weight and not self.row_bundle:
-            raise ValueError("Row ranking requires K2")
-        if self.row_cross_match and not self.row_ranking_weight:
-            raise ValueError("K2-B requires positive row_ranking_weight")
         if self.pseudo_ruler not in ("none", "anchor", "volume"):
             raise ValueError("pseudo_ruler must be none, anchor or volume")
         if self.pseudo_ruler != "none":
@@ -254,12 +232,6 @@ class ExperimentConfig:
         if self.reference_sampling == "random":
             # Configs written before 2026-12-21 have no such key; keep them byte-identical.
             values.pop("reference_sampling")
-        if not self.row_bundle:
-            for key in ("row_bundle", "row_bundle_sha256", "row_cache"):
-                values.pop(key)
-        if not self.row_ranking_weight:
-            values.pop("row_ranking_weight")
-            values.pop("row_cross_match")
         if self.pseudo_anchor == "none":
             # Configs written before F1 have no such key; keep them byte-identical.
             values.pop("pseudo_anchor")

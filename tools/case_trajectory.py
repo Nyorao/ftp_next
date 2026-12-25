@@ -1,11 +1,10 @@
 """Are single structures of a valid case stable over training, or do they come and go? No training, no GPU.
 
     python tools/case_trajectory.py --study <study> \
-        --pair JOINT-pos-TA=JOINT-pos-TA-RC --pair JOINT-pos-TA=JOINT-pos-TA-DS \
-        --pair JOINT-pos-TA-K0=JOINT-pos-TA-K2v2-B --extra MT \
+        --pair MT=JOINT-pos-TA --pair JOINT-pos-TA=JOINT-pos-TA-K0 \
         --watch SPIDER_126:2,3,13 --watch SPIDER_160:8,18 --watch SPIDER_175:8,18
 
-A run that lives elsewhere is given as --run JOINT-pos-TA-RC=/other/study/pct10/JOINT-pos-TA-RC.
+A run that lives elsewhere is given as --run MT=/other/study/pct10/MT.
 Runs without validations are named in the report and skipped with their pairs.
 
 Reads the native 20x20 confusion of every valid case from each run's valid_step_*.json

@@ -26,7 +26,6 @@ SPIDER_DIR=/data/zhp/dataset_spine_for_next/spider
 - [实验产物和清理记录](docs/comparison_experiments.md#2026-12-22-清理记录)列出已删除的 11 月旧权重、历史工具和归档位置。12 月 E1 的 B、O、O-shuffle 仍保留完整检查点，供轨迹分析和 Q21 使用。
 - 本机 `jointpos_mt_long_200e_seed42_for_next_20261207` 的 20% 训练概率已清理。补训该预算的参考臂、运行 B1 或读取训练概率前，若 `pct20/cache/train/` 缺失，先按[重建说明](docs/comparison_experiments.md#重建-20-训练缓存)用冻结 A 生成。整卷验证和 10% 实验不受影响。
 - 已约定方案中的本地零训练预检可直接启动，无需另行确认。先检查已有结果和运行中的进程，避免重复计算。需要 GPU 时先用 `nvidia-smi` 选择空闲卡，使用独立输出目录，保留日志。
-- [行内组织语义预检](docs/row_semantics_plan_20261221.md)的 `check` 只核对输入。前两阶段使用 `run`，结束后核对退出状态、`directions.json`、`summary.json` 和两份逐病例表。预检不自动启动训练或 Q27 干预。
 
 ## 正式训练
 
@@ -78,7 +77,7 @@ CONFIGS=configs/reference_joint/seed42
 # 只给仅有 JOINT-pos 的旧研究补训 JOINT-pos-TA，输出到 pct10/JOINT-pos-TA。for_next 研究直接重跑长程入口。
 "$PYTHON" scripts/run_pseudo_anchor.py --study "$STUDY" --budget 10 --checkpoint-every 1720
 
-# 行内语义方案的 K0：复制 JOINT-pos-TA 配置，仅把训练参考片改为推理同款固定片（reference_sampling: fixed），输出到 pct10/JOINT-pos-TA-K0。
+# K0 是 JOINT-pos-TA 的固定参考片对照，沿用相同网络。主方法训练继续随机选片。
 "$PYTHON" scripts/run_fixed_reference.py --study "$STUDY" --budget 10
 ```
 
@@ -142,12 +141,10 @@ CONFIGS=configs/reference_joint/seed42
 
 - [Q21 零训练验证计划](docs/disc_boundary_directions_plan_20261217.md)由 `tools/probe_disc_boundary_directions.py` 实现，依次运行 `text`、`gt`、`predict`、`score`，命令见脚本开头。冻结 BiomedCLIP 双塔，先用 17 例标注训练病例构造已知偏移，再从 B 的 21 例 valid 原始 V7 预测生成候选。先保存分数和位移，再读取 valid GT 评分。不读取无标注病例的隐藏标签、患者分级或 test。
 
-### K2 行内语义分割
+### 已关闭的实验
 
-- [对齐结果和分割命令](docs/row_semantics_plan_20261221.md#8-k0-与-k2-分割训练)对应 `for_next`、seed 42、10%。17 例空间关系监督对齐按病例留出，T3 减 T1 为 +2.874 个百分点。该数值衡量组织检索覆盖率，分割主比较仍用 K2 减 K0 的末步整卷验证 Dice。
-- 两臂使用 `tmux -L ftp_row_s42`。本次 K0 按记录的独立源码续训。K2 的 `scripts/run_row_semantics.py` 复用 `configs/JOINT-pos-TA-K2.pt` 与投影摘要，按需生成 `pct10/row_cache/`，第一次遇到每片时需要本地 BiomedCLIP 和额外计算时间。每步可查 `metrics.jsonl`，第 1 步和每 25 步的 `row_semantics` 记录语义门控及分头权重变化。
-- 两组完成后用 `last.pt`、`teacher1`、`offset_linear` 和同一 21 例 valid 配对评分。仅在 K2 主 Dice 严格高于 K0 时考虑 Q27。不要依据检索覆盖率、单次门值或最佳检查点启动干预。
-- [12 月 24 日集群实验计划](docs/cluster_experiments_20261224.md)列出多种子对照、文本方向和面积标签实验。其中第 3、4 节的 K2v2 系列已停止，不要再提交。原 K2 末步主 Dice 85.545%，低于 K0 的 85.954%，未触发 Q27。K2v2-B（末步 84.617%，低于 K0）与行列分工损失 RC、DS（84.290%、83.334%，低于 JOINT-pos-TA 的 85.768%）于 12 月 25 日停止，代码已移除，需要时从提交 `5ff4725` 取回。并行任务按计划第 7 节分别训练、统一评分，提交前先查在跑的臂。
+- [K2 系列与 RC、DS 结项记录](docs/k2v2_rc_ds_20261225.md)保存末步整卷结果和逐病例差值。K2、K2-A、K2-B、K2v2 及其衍生实验、RC、DS 均已停止，跳过[原计划](docs/cluster_experiments_20261224.md)里的相关任务与 Q27。旧实现见提交 `5ff4725`。
+- 正式训练与推理使用 JOINT-pos-TA。K0 仅保留为选片对照。已关闭组的检查点和 K2 投影权重已永久删除。历史训练和评分回执分别为 `result.archived.json` 和 `results.archived.json`，不再传给 `score.py --runs`。
 
 ### 单卷推理
 

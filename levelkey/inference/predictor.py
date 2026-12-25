@@ -188,18 +188,8 @@ def predict_volume(model, array_zyx, plan, image_size, device, batch_size=8, ref
                 probabilities, source_receipt = frozen_source_predictions(source, len(ordered), read_image,
                     device, expected, batch_size)
                 reference_stats = {}
-                read_row = None
-                if getattr(model.backbone, 'row_bundle', ''):
-                    from levelkey.data.row_features import encoder, fields_for_model
-                    extract = encoder(model.backbone.row_bundle, model.backbone.row_bundle_sha256,
-                                      torch.device(device))
-                    row_inputs = {}
-                    def read_row(index, reference):
-                        if index not in row_inputs:
-                            row_inputs[index] = extract(ordered[index], plan['canonical_spacing_mm'][1:], reference)
-                        return fields_for_model(row_inputs[index], reference)
                 iterator = iter_reference_logits(model.backbone, len(ordered), read_image,
-                    lambda index: probabilities[index], device, batch_size, stats=reference_stats, read_row=read_row)
+                    lambda index: probabilities[index], device, batch_size, stats=reference_stats)
                 model.reference_receipt = dict(source=source_receipt, target=reference_stats,
                     selection='maximum predicted canal area; middle-distance/index tie break',
                     sources=getattr(model.backbone, 'reference_sources', 'case'),

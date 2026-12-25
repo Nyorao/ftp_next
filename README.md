@@ -109,7 +109,7 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 
 - [ ] 目录重构只在 CPU 上核对过，CUDA 未核。
 - [x] 论文主图按 2b7f39d 的代码重画，新增数据与部署路径面板 (d)：`figures/levelkey_main_20261214/`（2026-12-14）。12-09 版留在 `figures/levelkey_main_20261209/`。
-- [x] K2v2 主图（独立的 E3 同行列注意力分支，含 A/B 变体）：`figures/levelkey_k2v2_main_20261224/`（2026-12-24，按 e67c091）。K2v2-B 末步低于 K0，这条线 2026-12-25 停止，代码已移除（提交 `5ff4725` 可取回）。无锚 JOINT-pos 的旧图留在 `figures/jointpos_main_20261201/`，那里的代码行号仍指向重构前的 `freqssl/`。
+- [x] K2 系列及 RC、DS 已于 2026-12-25 结项。主方法为 JOINT-pos-TA，K0 保留为固定参考片对照。[整卷结果及归档说明](docs/k2v2_rc_ds_20261225.md)列出各组差值。旧图保留在 `figures/levelkey_k2v2_main_20261224/` 和 `figures/jointpos_main_20261201/`。
 
 对照实验的入口、历史资料和训练产物的保留位置见 [对照实验索引](docs/comparison_experiments.md)。
 
@@ -155,7 +155,6 @@ scripts/                     命令行入口
   run_pseudo_anchor.py         给只有 JOINT-pos 的旧研究补训 JOINT-pos-TA，并写出两者的对比
   run_disc_alignment.py        按 B、O、O-shuffle 的配对结果决定是否启动医学短句及后续对照
   run_fixed_reference.py       K0 固定参考片对照
-  run_row_semantics.py         K2 行内语义分割及与 K0 的配对评分
   summarize_reference_joint.py 三种子汇总
 tools/                       实验分析、预检和辅助模型训练
   prepare_geometry_manifest.py 生成几何清单（data/ 里的清单由它产生）
@@ -175,8 +174,6 @@ tools/                       实验分析、预检和辅助模型训练
   prepare_disc_alignment.py    E1 辅助监督的距离矩阵、训练集分级与错排表、冻结检查点回放和历史梯度裁剪统计
   e1_alignment_checks.py       E1 三组实验的训练轨迹、边界校准与伪标签诊断
   probe_disc_boundary_directions.py   Q21 椎间盘边界两侧的图文差分
-  probe_row_semantics.py       行内组织方向判断与检索预检
-  cache_row_alignment.py  train_row_alignment.py   缓存视觉特征并按病例留出训练空间关系投影
   edge_refiner.py              原生分辨率边缘带细化（冻结臂之后；train / evaluate，输出 score.py 格式的 <arm>+<name>[-cc]，并拆分改动体素和新增碎块）
   teacher_summary_gates.py     教师整卷层级摘要的零训练门槛：摘要准确率、掩码 argmax 上限、与 LevelKey 已读信息的冗余
 configs/

@@ -152,9 +152,6 @@ class ReferenceTrainingDataset(Dataset):
     def __init__(self, base, cfg, cache):
         self.base, self.cfg, self.cache = base, cfg, cache
         self.lookup = {name: i for i, name in enumerate(base.names)}
-        if cfg.row_bundle:
-            from levelkey.data.row_features import RowCache
-            self.row_cache = RowCache(cfg, 'train', cache)
 
     def __len__(self):
         return len(self.base)
@@ -170,14 +167,6 @@ class ReferenceTrainingDataset(Dataset):
     def _image(self, name):
         image = _read_transposed(self.base.root / 'image' / name, torch.float32)[None, None]
         return F.interpolate(image, size=self.base.image_size, mode='bilinear', align_corners=False)[0]
-
-    def _ranking_label(self, name):
-        if name not in self.base.labeled_names:
-            raise ValueError(f'Row ranking requires a labeled reference: {name}')
-        label = _read_transposed(self.base.root / 'label' / name, torch.long)
-        if torch.any((label < 0) | (label >= 20)):
-            raise ValueError(f'Unexpected reference labels: {name}')
-        return F.interpolate(label[None, None].float(), size=self.base.image_size, mode='nearest')[0, 0].long()
 
     def __getitem__(self, index):
         sample = self.base[index]
@@ -199,19 +188,9 @@ class ReferenceTrainingDataset(Dataset):
         valid = torch.ones_like(si)
         parts = [probabilities, si, valid]
         channels = [('probabilities', 20), ('si', 1), ('valid', 1)]
-        if self.cfg.row_bundle:
-            parts.append(si.transpose(-1, -2))
-            channels.append(('ap', 1))
         image = torch.cat([self._image(reference_name)])
         auxiliary = torch.cat(parts)
-        ref_label = None
-        if self.cfg.row_ranking_weight and sample['is_labeled']:
-            ref_label = self._ranking_label(reference_name)
-        image, ref_label, auxiliary = self.base._geometry(image, ref_label, index, auxiliary, 'bilinear')
-        if self.cfg.row_ranking_weight:
-            # Loss-only field. Never place reference annotations in the model input.
-            sample['row_reference_label'] = (ref_label if ref_label is not None
-                                              else torch.full_like(sample['label'], -100))
+        image, _, auxiliary = self.base._geometry(image, None, index, auxiliary, 'bilinear')
         image = torch.cat([(v-v.mean())/v.std(unbiased=False).clamp_min(1e-6) for v in image.split(1)])
         cursor, fields = 0, {}
         for key, count in channels:
@@ -220,12 +199,6 @@ class ReferenceTrainingDataset(Dataset):
         for key in fields:
             if key != 'valid':
                 fields[key] = fields[key] / validity.clamp_min(1e-8)
-        if self.cfg.row_bundle:
-            from levelkey.data.row_features import warp_fields
-            raw = torch.cat((self.row_cache.read(name, False), self.row_cache.read(reference_name, True)))
-            size = tuple(s//8 for s in self.base.image_size)
-            warped = warp_fields(raw, fields['si'], fields.pop('ap'), size)
-            fields['row_query'], fields['row_key'] = warped.split((8, 12))
         sample.update({'reference_' + key: value for key, value in fields.items()})
         sample.update(reference_image=image, reference_name=reference_name,
                       reference_index=reference_index, reference_is_target=reference_name == name)

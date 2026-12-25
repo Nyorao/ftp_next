@@ -11,9 +11,8 @@ JOINT-pos-TA, so scripts/score.py pairs them:
 
     python scripts/score.py --output-dir <study> --runs pct10/JOINT-pos-TA pct10/JOINT-pos-TA-K0
 
-K0 is the control of the row-semantics plan (docs/row_semantics_plan_20261221.md,
-stage 3); K0 minus JOINT-pos-TA measures the change of reference selection
-alone. The training log's reference_self_pairs counts samples whose
+K0 minus JOINT-pos-TA measures the change of reference selection alone.
+The training log's reference_self_pairs counts samples whose
 reference is the target. Rerun the same command to resume from last.pt or to
 print the comparison of a finished run. Log: pct<budget>/logs/JOINT-pos-TA-K0.log.
 """
