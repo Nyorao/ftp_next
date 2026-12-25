@@ -21,7 +21,7 @@ from levelkey.training.row_ranking import ranking_loss
 NEIGHBOR_INTENSITY_OFFSETS = (800000011, 1000000007)
 
 
-def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=None, row_column=None):
+def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=None):
     model.train()
     image = batch['image'].to(device)
     label = batch['label'].to(device)
@@ -69,15 +69,14 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
     student = model.students[0]
     record = cfg.row_bundle and (step == 0 or (step+1) % cfg.log_every == 0)
     if cfg.row_bundle:
-        mixer = student.semantic_module
+        mixer = student.reference_adapters[0].row_mixer
     if record:
-        mixer.recorder = mixer.new_recorder(self_pairs=batch['reference_is_target'].tolist())
+        from levelkey.models.row_semantics import RowRecorder
+        mixer.recorder = RowRecorder(self_pairs=batch['reference_is_target'].tolist())
     if cfg.row_ranking_weight:
         captured = dict.fromkeys(batch['is_labeled'].nonzero().flatten().tolist())
         mixer.ranking_rows = captured
     aux_weight = alignment_weight(step) if alignment is not None else 0.
-    if row_column is not None:
-        student.residual_tap = {}
     try:
         if aux_weight:
             features, e1 = student.forward_features(strong, reference=condition, return_e1=True)
@@ -87,8 +86,6 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
     finally:
         if cfg.row_ranking_weight:
             mixer.ranking_rows = None
-        if row_column is not None:
-            tap, student.residual_tap = student.residual_tap, None
     supervised = segmentation_loss(logits[labeled], label[labeled])
     unsupervised, coverage = masked_pseudo_loss(logits[~labeled], target,
         cfg.confidence, cfg.background_confidence, cfg.background_weight, keep=keep)
@@ -108,10 +105,6 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
         parameters = chain(parameters, alignment.head.parameters())
         # This view only feeds the auxiliary loss. Measure its weighted E1 gradient.
         e1.retain_grad()
-    if row_column is not None:
-        split_loss, split_stats = row_column.loss(tap, label, labeled)
-        loss = loss + row_column.weight * split_loss
-        parameters = chain(parameters, row_column.heads.parameters())
     if not torch.isfinite(loss):
         raise FloatingPointError(f'Nonfinite reference loss at step {step}')
     loss.backward()
@@ -129,16 +122,11 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
         metrics["disc_alignment"] = dict(**stats, loss=float(aux.detach()), weight=aux_weight,
                                          e1_grad_norm=float(e1.grad.norm()))
     metrics.update(anchor_metrics)
-    if row_column is not None:
-        metrics['row_column'] = dict(loss=float(split_loss.detach()), weight=row_column.weight,
-                                     mode=row_column.mode, **split_stats)
     if cfg.row_ranking_weight:
         metrics['row_ranking'] = dict(weight=cfg.row_ranking_weight, **rank_stats)
     if record:
         metrics['row_semantics'] = mixer.recorder.summary()
         mixer.recorder = None
-    if cfg.row_module == 'column':
-        metrics['semantic_gate'] = float(mixer.gate.detach().tanh())
     metrics['reference_gates'] = [float(m.gate.detach().tanh()) for m in student.reference_adapters]
     if neighbors:
         metrics['reference_sources'] = cfg.reference_sources

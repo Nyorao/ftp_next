@@ -55,7 +55,7 @@ def make_optimizer(model, cfg):
                              weight_decay=cfg.weight_decay)
 
 
-def train_step(model, optimizer, batch, cfg, device, step, alignment=None, row_column=None):
+def train_step(model, optimizer, batch, cfg, device, step, alignment=None):
     """One Mean Teacher step (A, or supervised-only); reference arms have their own step.
 
     The EMA teacher labels the unlabeled half before intensity perturbation;
@@ -64,7 +64,7 @@ def train_step(model, optimizer, batch, cfg, device, step, alignment=None, row_c
     """
     if cfg.reference_condition != 'none':
         from levelkey.training.reference_step import train_reference_step
-        return train_reference_step(model, optimizer, batch, cfg, device, step, alignment, row_column)
+        return train_reference_step(model, optimizer, batch, cfg, device, step, alignment)
     model.train()
     images = batch["image"].to(device=device, dtype=torch.float32)
     labels = batch["label"].to(device=device, dtype=torch.long)
@@ -117,8 +117,7 @@ def train_step(model, optimizer, batch, cfg, device, step, alignment=None, row_c
     return metrics
 
 
-def save_checkpoint(path, model, optimizer, cfg, step, best_score, *, teacher_sha256="", alignment=None,
-                    row_column=None):
+def save_checkpoint(path, model, optimizer, cfg, step, best_score, *, teacher_sha256="", alignment=None):
     path = Path(path)
     if cfg.reference_condition != "none" and not teacher_sha256:
         teacher_sha256 = file_hash(cfg.reference_teacher)
@@ -130,8 +129,6 @@ def save_checkpoint(path, model, optimizer, cfg, step, best_score, *, teacher_sh
     if alignment is not None:
         payload["disc_head"] = alignment.head.state_dict()
         payload["disc_empty_steps"] = alignment.empty_steps
-    if row_column is not None:
-        payload["row_column_heads"] = row_column.heads.state_dict()
     torch.save(payload, temporary)
     temporary.replace(path)
 
@@ -262,11 +259,6 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
         optimizer.add_param_group({"params": alignment.head.parameters()})
         split_manifest["disc_alignment"] = dict(arm=cfg.disc_alignment, targets_sha256=cfg.disc_targets_sha256,
                                                 levels=[1, 2, 3, 4, 5], train_only=True)
-    row_column = None
-    if cfg.row_column_weight:
-        from levelkey.training.row_column import RowColumnSupervision
-        row_column = RowColumnSupervision(cfg, device)
-        optimizer.add_param_group({"params": row_column.heads.parameters()})
     step, best, last_validation = 0, -1.0, None
     initial_hash = state_hash(model.students[0])
     if resume is not None:
@@ -283,8 +275,6 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
         if alignment is not None:
             alignment.head.load_state_dict(checkpoint["disc_head"], strict=True)
             alignment.empty_steps = checkpoint["disc_empty_steps"]
-        if row_column is not None:
-            row_column.heads.load_state_dict(checkpoint["row_column_heads"], strict=True)
         optimizer.load_state_dict(checkpoint["optimizer"])
         torch.set_rng_state(checkpoint["torch_rng"].cpu())
         step, best = checkpoint["step"], checkpoint["best_score"]
@@ -315,16 +305,13 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
             "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
             "test_content_accessed": False,
             "supervision": "confidence-masked hard pseudo labels" + (
-                "" if not cfg.row_bundle else
-                " + frozen-text column attention" if cfg.row_module == "column" else
-                " + train-only mask-aligned row relation projection") + (
+                " + train-only mask-aligned row relation projection" if cfg.row_bundle else "") + (
                 " + labeled same-row foreground ranking" if cfg.row_ranking_weight else "") + (
-                " + train-only disc grades (" + cfg.disc_alignment + ")" if alignment is not None else "") + (
-                f" + labeled E3 row/column supervision ({cfg.row_column_mode})" if row_column is not None else ""),
+                " + train-only disc grades (" + cfg.disc_alignment + ")" if alignment is not None else ""),
             "not_official_reproduction": True, "efficacy_verified": False})
     def save(name):
         save_checkpoint(output / name, model, optimizer, cfg, step, best, teacher_sha256=teacher_sha256,
-                        alignment=alignment, row_column=row_column)
+                        alignment=alignment)
 
     end_step = min(cfg.max_steps, step + stop_after) if stop_after else cfg.max_steps
     if cfg.checkpoint_every and step and step % cfg.checkpoint_every == 0 and not (output / f"step_{step}.pt").exists():
@@ -348,7 +335,7 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
                     lr = cfg.base_lr * (1 - step / cfg.max_steps) ** 0.9
                     for group in optimizer.param_groups:
                         group["lr"] = lr
-                    metrics = train_step(model, optimizer, batch, cfg, device, step, alignment, row_column)
+                    metrics = train_step(model, optimizer, batch, cfg, device, step, alignment)
                     step += 1
                     log.write(json.dumps(dict(metrics, kind="train", step=step, epoch=step/len(sampler), lr=lr), allow_nan=False) + "\n")
                     if step == 1 or step % cfg.log_every == 0:

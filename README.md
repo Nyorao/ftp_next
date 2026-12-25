@@ -109,7 +109,7 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 
 - [ ] 目录重构只在 CPU 上核对过，CUDA 未核。
 - [x] 论文主图按 2b7f39d 的代码重画，新增数据与部署路径面板 (d)：`figures/levelkey_main_20261214/`（2026-12-14）。12-09 版留在 `figures/levelkey_main_20261209/`。
-- [x] K2v2 主图（独立的 E3 同行列注意力分支，含 A/B 变体）：`figures/levelkey_k2v2_main_20261224/`（2026-12-24，按 e67c091）。K2v2 还没有真实数据训练结果，图只画结构。无锚 JOINT-pos 的旧图留在 `figures/jointpos_main_20261201/`，那里的代码行号仍指向重构前的 `freqssl/`。
+- [x] K2v2 主图（独立的 E3 同行列注意力分支，含 A/B 变体）：`figures/levelkey_k2v2_main_20261224/`（2026-12-24，按 e67c091）。K2v2-B 末步低于 K0，这条线 2026-12-25 停止，代码已移除（提交 `5ff4725` 可取回）。无锚 JOINT-pos 的旧图留在 `figures/jointpos_main_20261201/`，那里的代码行号仍指向重构前的 `freqssl/`。
 
 对照实验的入口、历史资料和训练产物的保留位置见 [对照实验索引](docs/comparison_experiments.md)。
 
@@ -132,11 +132,9 @@ levelkey/                    可导入的包（全部实现）
     unet.py                      U-Net 骨干、Mean Teacher 学生/教师
     slice_context.py             三片共享编码 + 中心残差融合（A）
     reference.py                 位置键参考分支（KV-pos / NB-pos / JOINT-pos / JOINT-pos-TA）
-    column_attention.py          K2v2：独立的 E3 语义分支，冻结图文响应决定同一高度内各列的注意力差
   training/
     engine.py                    训练循环、检查点、续训、源码快照
     losses.py                    监督损失与伪标签损失
-    row_column.py                E3 残差的行列分工监督（只在训练时使用，默认关闭）
     augment.py                   强视图与 CutMix
     reference_step.py            参考组的一步训练（含 B1 标尺、组织锚定）
   inference/
@@ -158,14 +156,13 @@ scripts/                     命令行入口
   run_disc_alignment.py        按 B、O、O-shuffle 的配对结果决定是否启动医学短句及后续对照
   run_fixed_reference.py       K0 固定参考片对照
   run_row_semantics.py         K2 行内语义分割及与 K0 的配对评分
-  run_column_attention.py      K2v2、K2v2-A、K2v2-B：独立的同行列注意力分支（不用 R96 投影），及与 K0 的配对评分
-  run_row_column_loss.py       E3 残差的行列分工监督 RC 与不分工对照 DS，及与 JOINT-pos-TA 的配对评分
   summarize_reference_joint.py 三种子汇总
 tools/                       实验分析、预检和辅助模型训练
   prepare_geometry_manifest.py 生成几何清单（data/ 里的清单由它产生）
   resolution_ceiling.py  evaluate_upsampling.py   用真实标签计算分辨率上限，比较上采样方式（A1）
   anchor_diagnostics.py        参考片（锚定片）零训练诊断 Z0–Z5，含 B1 预检
   rare_level_audit.py          T9、T9/T10 稀有节段审计
+  case_trajectory.py           指定病例和结构在各次验证中的保持、丢失和去向，用来区分训练波动
   b1_breakdown.py  ruler_audit.py   B1 的配对拆解；B1 标尺与 GT 的对照
   jointpos_stability.py        JOINT-pos 后期崩溃诊断（history / inputs / probe）
   error_decomposition.py       把丢掉的 Dice 拆成错号、整块结构、远处、边界带，并按离参考片的距离分层
@@ -179,7 +176,6 @@ tools/                       实验分析、预检和辅助模型训练
   e1_alignment_checks.py       E1 三组实验的训练轨迹、边界校准与伪标签诊断
   probe_disc_boundary_directions.py   Q21 椎间盘边界两侧的图文差分
   probe_row_semantics.py       行内组织方向判断与检索预检
-  probe_column_attention.py    K2v2 注意力去向：训练前按病例留出拟合，训练后读 last.pt 看验证集
   cache_row_alignment.py  train_row_alignment.py   缓存视觉特征并按病例留出训练空间关系投影
   edge_refiner.py              原生分辨率边缘带细化（冻结臂之后；train / evaluate，输出 score.py 格式的 <arm>+<name>[-cc]，并拆分改动体素和新增碎块）
   teacher_summary_gates.py     教师整卷层级摘要的零训练门槛：摘要准确率、掩码 argmax 上限、与 LevelKey 已读信息的冗余

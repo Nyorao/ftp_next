@@ -2,7 +2,7 @@
 
 按 `claud_research` 上 e67c091 的代码画 K2v2 及其 A、B 两个变体（实验代号 JOINT-pos-TA-K2v2 / -K2v2-A / -K2v2-B，入口 `scripts/run_column_attention.py`）。替换 12-23 的旧 K2（RowMixer）图，旧图目录已删除。生成程序由 `../levelkey_main_20261214/` 一路改来。
 
-**结果状态**：K2v2 目前只在合成数据上核对过，没有真实数据训练结果。图只画结构。
+**结果状态**：已停止（2026-12-25）。K2v2-B 末步主 Dice 84.617%，低于 K0 的 85.954%。代码已从仓库移除，可从提交 `5ff4725` 取回。图只画结构。
 
 K2v2 = K0（JOINT-pos-TA + `reference_sampling: fixed`）+ E3 上一个独立的列注意力分支。位置分支（病例片、i±1）选 SI 行，并对同一行的所有 AP 列取等权；K2v2 只补“同一高度的列之间有什么差别”：
 

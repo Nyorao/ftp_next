@@ -225,7 +225,7 @@ class ReferenceTrainingDataset(Dataset):
             raw = torch.cat((self.row_cache.read(name, False), self.row_cache.read(reference_name, True)))
             size = tuple(s//8 for s in self.base.image_size)
             warped = warp_fields(raw, fields['si'], fields.pop('ap'), size)
-            fields['row_query'], fields['row_key'] = warped[:8], warped[8:]
+            fields['row_query'], fields['row_key'] = warped.split((8, 12))
         sample.update({'reference_' + key: value for key, value in fields.items()})
         sample.update(reference_image=image, reference_name=reference_name,
                       reference_index=reference_index, reference_is_target=reference_name == name)

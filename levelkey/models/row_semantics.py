@@ -61,9 +61,6 @@ class RowMixer(nn.Module):
         # Optional differentiable tap for labeled student examples. No GT in the model.
         self.ranking_rows = None
 
-    def new_recorder(self, **options):
-        return RowRecorder(**options)
-
     def prepare(self, query_image, key_image, fields):
         qfield, kfield, active = fields
         def fuse(x, image, layer):

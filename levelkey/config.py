@@ -25,6 +25,8 @@ RETIRED_SWITCHES = {
     "text_alignment_weight": 0.0, "training_split": "",
     "pseudo_dice_weight": 0.0, "region_weight": 0.0,
 }
+# K2v2 and RC/DS, removed on 2026-12-25. Their configs always carry the key; all others never do.
+STOPPED_ARMS = {"row_module": "K2v2", "row_column_weight": "RC/DS"}
 RETIRED_PARAMETERS = frozenset({
     "prompt_cache", "prompt_weight", "prompt_route", "prompt_gate",
     "text_adapter_dim", "text_fusion_layout", "text_layer_mode", "text_feature_kind",
@@ -60,9 +62,6 @@ class ExperimentConfig:
     row_bundle: str = ""
     row_bundle_sha256: str = ""
     row_cache: str = ""
-    # mixer = K2, reweights the rows of the case branch (needs the aligned R96 projection);
-    # column = K2v2, a separate E3 branch on frozen name/attribute responses only.
-    row_module: str = "mixer"
     # K2-A and K2-B share foreground ranking. Only B adds a scoring matrix.
     row_ranking_weight: float = 0.0
     row_cross_match: bool = False
@@ -84,10 +83,6 @@ class ExperimentConfig:
     disc_alignment: str = "none"
     disc_targets: str = ""
     disc_targets_sha256: str = ""
-    # Train-only row/column supervision of the E3 residuals (levelkey/training/row_column.py).
-    # split = reference branches learn row means, CRF learns the deviations; joint = control.
-    row_column_weight: float = 0.0
-    row_column_mode: str = "split"
     checkpoint_every: int = 0
     num_classes: int = 20
     image_size: int = 224
@@ -134,6 +129,9 @@ class ExperimentConfig:
     def from_dict(cls, values):
         """Build from a YAML mapping or a saved config, accepting retired keys at their off values."""
         values = dict(values)
+        for key, arm in STOPPED_ARMS.items():
+            if key in values:
+                raise ValueError(f"{key} belongs to {arm}, removed on 2026-12-25; use the code at commit 5ff4725")
         for key, off in RETIRED_SWITCHES.items():
             if key in values and values.pop(key) != off:
                 raise ValueError(f"{key} belongs to an experiment arm removed on 2026-12-02; "
@@ -176,8 +174,6 @@ class ExperimentConfig:
                 raise ValueError("K2 needs a pinned bundle, cache, fixed JOINT-pos-TA and num_workers=0")
         elif self.row_bundle_sha256 or self.row_cache:
             raise ValueError("Missing K2 row bundle")
-        if self.row_module not in ("mixer", "column") or (self.row_module == "column" and not self.row_bundle):
-            raise ValueError("row_module must be mixer, or column together with a row bundle")
         if (type(self.row_ranking_weight) not in (int, float) or not math.isfinite(self.row_ranking_weight)
                 or self.row_ranking_weight < 0 or type(self.row_cross_match) is not bool):
             raise ValueError("Expected a finite nonnegative row_ranking_weight and boolean row_cross_match")
@@ -208,12 +204,6 @@ class ExperimentConfig:
                 raise ValueError("Disc alignment requires a pinned train-only target file")
         elif self.disc_targets or self.disc_targets_sha256:
             raise ValueError("Disc targets supplied without an alignment arm")
-        if (type(self.row_column_weight) not in (int, float) or not math.isfinite(self.row_column_weight)
-                or self.row_column_weight < 0 or self.row_column_mode not in ("split", "joint")):
-            raise ValueError("Expected a finite nonnegative row_column_weight and mode split or joint")
-        if self.row_column_weight and (self.pseudo_anchor != "tissue" or self.reference_sources != "case_neighbors"
-                                       or self.row_bundle or self.disc_alignment != "none"):
-            raise ValueError("Row/column supervision requires plain JOINT-pos-TA")
         if not math.isfinite(self.pseudo_ruler_sigma) or self.pseudo_ruler_sigma <= 0:
             raise ValueError("pseudo_ruler_sigma must be finite and positive")
         if type(self.checkpoint_every) is not int or self.checkpoint_every < 0:
@@ -267,19 +257,12 @@ class ExperimentConfig:
         if not self.row_bundle:
             for key in ("row_bundle", "row_bundle_sha256", "row_cache"):
                 values.pop(key)
-        if self.row_module == "mixer":
-            # K2 configs written before 2026-12-24 have no such key; keep them byte-identical.
-            values.pop("row_module")
         if not self.row_ranking_weight:
             values.pop("row_ranking_weight")
             values.pop("row_cross_match")
         if self.pseudo_anchor == "none":
             # Configs written before F1 have no such key; keep them byte-identical.
             values.pop("pseudo_anchor")
-        if not self.row_column_weight:
-            # Configs written before 2026-12-24 have no such keys; keep them byte-identical.
-            values.pop("row_column_weight")
-            values.pop("row_column_mode")
         if self.disc_alignment == "none":
             for key in ("disc_alignment", "disc_targets", "disc_targets_sha256"):
                 values.pop(key)
