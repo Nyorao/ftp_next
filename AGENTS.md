@@ -91,6 +91,8 @@ CONFIGS=configs/reference_joint/seed42
 
 ## 评估
 
+所有分割指标都先按病例将完整的 2D 预测切片重组为原始网格上的 3D 体积，再与整卷 GT 比较。核对切片顺序、轴向、翻转和尺寸，距离指标使用几何清单核实的三轴间距。逐片算分后取均值不能替代整卷评估。历史片内轮廓指标只作单独诊断，不混入 3D 结果表。配对比较和 bootstrap 均以病例为单位。
+
 ### 单检查点整卷验证
 
 默认评估 `valid` 集。Mean Teacher 使用 `teacher1`。评估读取检查点保存的数据路径，测试集仅在用户要求时显式指定 `--split test`。
@@ -145,6 +147,7 @@ CONFIGS=configs/reference_joint/seed42
 - [对齐结果和分割命令](docs/row_semantics_plan_20261221.md#8-k0-与-k2-分割训练)对应 `for_next`、seed 42、10%。17 例空间关系监督对齐按病例留出，T3 减 T1 为 +2.874 个百分点。该数值衡量组织检索覆盖率，分割主比较仍用 K2 减 K0 的末步整卷验证 Dice。
 - 两臂使用 `tmux -L ftp_row_s42`。本次 K0 按记录的独立源码续训。K2 的 `scripts/run_row_semantics.py` 复用 `configs/JOINT-pos-TA-K2.pt` 与投影摘要，按需生成 `pct10/row_cache/`，第一次遇到每片时需要本地 BiomedCLIP 和额外计算时间。每步可查 `metrics.jsonl`，第 1 步和每 25 步的 `row_semantics` 记录语义门控及分头权重变化。
 - 两组完成后用 `last.pt`、`teacher1`、`offset_linear` 和同一 21 例 valid 配对评分。仅在 K2 主 Dice 严格高于 K0 时考虑 Q27。不要依据检索覆盖率、单次门值或最佳检查点启动干预。
+- [12 月 24 日集群实验计划](docs/cluster_experiments_20261224.md)列出多种子对照、K2v2 消融、文本方向和面积标签实验。原 K2 末步主 Dice 85.545%，低于 K0 的 85.954%，未触发 Q27。K2v2 是独立的 E3 列注意力分支，使用 `scripts/run_column_attention.py`，不使用原 K2 的 R96 投影。并行任务按计划第 7 节分别训练、统一评分，提交前先查在跑的臂。
 
 ### 单卷推理
 
