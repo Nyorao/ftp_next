@@ -167,9 +167,18 @@ def test_field_check_runs_on_saved_predictions(study, tiny, monkeypatch):
     evaluation = study / "old/evaluation/last_valid_offset_linear"
     field_check.main(["--evaluation", str(evaluation), "--arms", "pct10/MT", "--output", str(study / "check"), "--workers", "2"])
     summary = read_json(study / "check/rows.json")["summary"]
-    assert [row["mode"] for row in summary] == ["base", "field", "majority", "vote", "field_gt"]
+    same = ["--evaluation", str(evaluation), "--arms", "pct10/MT", "--workers", "2", "--votes", "pct10/MT"]
+    field_check.main([*same, "--output", str(study / "check_votes")])
+    assert read_json(study / "check_votes/rows.json")["summary"] == summary       # voting for itself, said explicitly
+    assert "Votes of the other slices: saved labels of pct10/MT." in (study / "check_votes/report.md").read_text()
+    assert [row["mode"] for row in summary] == ["base", "field", "field_seen", "majority", "vote", "field_gt"]
     report = (study / "check/report.md").read_text()
     assert "Is the curve needed?" in report and "corrected %" in report
+    assert "Relabels blocked by field_seen" in report and "| all | pct10/MT | number of levels |" in report
+    for row in read_json(study / "check/rows.json")["rows"]:         # union Dice counts exactly the listed levels
+        if row["dice_union_present"]:
+            extra = row["reference_classes"] * (row["dice"] / row["dice_union_present"] - 1)
+            assert extra == pytest.approx(len(row["absent_levels"]), abs=1e-6)
     scored = read_json(evaluation / "pct10/MT/results.json")["overall"]["dice"]
     assert summary[0]["dice"] == pytest.approx(100 * scored)
 
@@ -197,6 +206,47 @@ def test_majority_control_differs_from_the_field_only_by_the_curve():
     assert (majority[2] == truth[2])[numbered].mean() > 0.95      # unlike the weak vote
     levels = field_check.level_changes(wrong, majority, truth)
     assert all(row["wrong_slices"] == (row["corrected"] > 0) for row in levels)
+
+
+def test_field_seen_never_introduces_a_level_the_other_slices_lack():
+    import sys
+    sys.path.insert(0, str(ROOT))
+    from levelfield.models.field import CaseField
+    from phantom import make_case
+    from tools import field_check
+    field, full = CaseField(), make_case(3)[1]
+    top = int(full[full < 10].max())
+    truth = np.where((full == top) | (full == top + 10), 0, full)       # the reference stops one level lower
+    base = truth.copy()                                                # slice 4 segments it, one number too low
+    base[4] = np.where(full[4] == top, top - 1, np.where(full[4] == top + 10, top + 9, base[4]))
+    votes = field_check.votes_of(field, base)
+    free = field_check.renumber(field, base, votes)
+    limited = field_check.renumber(field, base, votes, "field_seen")
+    assert np.array_equal(free > 0, limited > 0)
+    assert [a["level"] for a in field_check.absent_levels(free, base, truth)]
+    assert field_check.absent_levels(limited, base, truth) == []
+    blocked = field_check.blocked_relabels(free, limited, truth)
+    assert blocked and {b["kind"] for b in blocked} == {"absent"}
+    assert {b["kind"] for b in field_check.blocked_relabels(free, limited, full)} == {"correct"}
+    changed = limited[4] != base[4]
+    assert set(np.unique(limited[4][changed])) <= set(np.unique(np.delete(base, 4, 0)))
+
+
+def test_votes_can_come_from_another_model():
+    import sys
+    sys.path.insert(0, str(ROOT))
+    from levelfield.models.field import CaseField
+    from phantom import make_case
+    from tools import field_check
+    field, truth = CaseField(), make_case(3)[1]
+    numbered = (truth > 0) & (truth != 10)
+    wrong = np.where(numbered & (truth % 10 < 9), truth + 1, truth)                # every slice one level off
+    own, other = field_check.votes_of(field, wrong), field_check.votes_of(field, truth)
+    for rule in ("field", "field_seen", "majority"):
+        alone = field_check.renumber(field, wrong, own, rule)
+        helped = field_check.renumber(field, wrong, other, rule, truth)
+        assert (alone == truth)[numbered].mean() < 0.2 < 0.9 < (helped == truth)[numbered].mean(), rule
+        assert np.array_equal(helped > 0, wrong > 0)
 
 
 def test_curve_rule():

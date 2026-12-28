@@ -10,6 +10,9 @@ Rows per arm:
 
   base         the saved prediction
   field        the case field (what LevelField does at inference)
+  field_seen   field, but a structure may not be given a level that no other slice of the case
+               predicts anywhere (its own most frequent level stays allowed); it then gets the
+               best level left. EXPLORATORY ON SEED 42, see below
   majority     control for the curve: the field's rule with the same structures, override
                strength and uncertainty; only the expected chain position differs. It is the most
                frequent level of that tissue at the structure's pixels in the other slices,
@@ -17,6 +20,13 @@ Rows per arm:
   vote         weak control, kept for comparison with earlier reports: changes a level only if
                the other slices are almost unanimous, so it says nothing about the curve
   field_gt     upper bound: the other slices vote with their reference labels (not deployable)
+
+--votes pct10/A lets the other slices vote with the saved predictions of that arm; the
+corrected prediction, its structures and its own level stay those of --arms. This stands in for
+training LevelKey with the case probabilities cached from its frozen A, with one difference:
+saved predictions are hard labels at native resolution (used as 0.98 sure), the cache holds
+soft probabilities on the network grid. Without --votes every arm votes for itself. Only
+field_gt never uses --votes. Compare arms and seeds only under the same vote source.
 
 If field is not better than base, the inference half of the module has no value for that arm.
 
@@ -29,8 +39,17 @@ Is the curve needed? Read field - majority, paired main Dice over cases (rule fi
   curve not needed      mean <= 0: a majority vote does the same
   not shown             anything else: do not claim the curve
 
-The second table lists, per case, the levels that were corrected or broken. The reference is
-read only for scoring and for field_gt. Valid split only.
+field_seen was added on 2026-12-28, after the seed 42 result (field above majority on main Dice,
+below it on union Dice) had been seen, and was designed on these 21 cases. Its seed 42 numbers
+are exploratory. Seeds 43 and 44 use the same 21 validation cases: they test training
+randomness, not whether anything holds for other patients. The rule above is unchanged and
+does not judge field_seen.
+
+Further tables: paired differences on main and union Dice; relabels that field_seen blocks;
+levels predicted although the reference of the case lacks them (main Dice ignores them, union
+Dice scores them 0; one can be a wrong number, a false structure, or a correctly named
+structure the reference leaves unlabelled); levels corrected or broken. The reference is read
+only for scoring and for field_gt. Valid split only.
 """
 import argparse
 from concurrent.futures import ProcessPoolExecutor
@@ -58,7 +77,8 @@ from levelfield.training.engine import fit_field_prior  # noqa: E402
 from levelfield.utils import write_json  # noqa: E402
 
 SIZE = 224
-MODES = ("base", "field", "majority", "vote", "field_gt")
+MODES = ("base", "field", "field_seen", "majority", "vote", "field_gt")
+PAIRS = (("field", "majority"), ("field_seen", "majority"), ("field_seen", "field"))
 SHOWN = 0.02          # share of a level's reference voxels that must change to be listed
 SMALLEST_GAIN = 0.10  # Dice points
 
@@ -80,8 +100,11 @@ def votes_of(field, labels):
     return field.pool(chain_mass(hot))
 
 
-def renumber(field, labels, votes, rule="field"):
-    """New labels for every slice from the votes of the other slices; tissue is unchanged."""
+def renumber(field, labels, votes, rule="field", source=None):
+    """New labels for every slice from the votes of the other slices; tissue is unchanged.
+
+    source: the labels [slices, AP, SI] that votes was made from, if not labels themselves."""
+    source = labels if source is None else source
     count, output = len(labels), labels.copy()
     for i in range(count):
         others = torch.tensor([j for j in range(count) if j != i], dtype=torch.long)
@@ -92,9 +115,11 @@ def renumber(field, labels, votes, rule="field"):
         if rule == "field":
             result = decide(field.number(scores, posterior)[0].exp(), True).numpy()
         elif rule == "vote":
-            result = same_pixel_vote(field, labels, i, posterior)
+            result = same_pixel_vote(field, labels, i, posterior, source)
         else:
-            result = same_strength(field, labels, i, posterior, scores, majority_position)
+            seen_only = rule == "field_seen"
+            result = same_strength(field, labels, i, posterior, scores,
+                                   curve_position if seen_only else majority_position, seen_only, source)
         output[i] = result
     return output
 
@@ -117,8 +142,11 @@ def curve_position(inside, parity, others, mean_field):
     return float(mean_field[inside].mean(dtype=np.float64))
 
 
-def same_strength(field, labels, i, posterior, scores, position_of):
-    """CaseField.number for one slice with the expected chain position given by position_of."""
+def same_strength(field, labels, i, posterior, scores, position_of, seen_only=False, source=None):
+    """CaseField.number for one slice with the expected chain position given by position_of.
+
+    seen_only: a structure keeps its own most frequent level or takes one that the other
+    slices predict somewhere."""
     result = labels[i].copy()
     if float(posterior["mass"][0]) < 1:
         return result
@@ -127,7 +155,8 @@ def same_strength(field, labels, i, posterior, scores, position_of):
     tissue[(labels[i] >= 1) & (labels[i] <= 9)], tissue[labels[i] >= 11] = VERTEBRA, DISC
     mean_field, variance = (v[0].numpy() for v in field.coordinate(posterior, *labels[i].shape))
     chain = chain_mass(scores.exp())[0].numpy().astype(np.float64)
-    others = np.delete(chain_index()[labels], i, 0)
+    others = np.delete(chain_index()[labels if source is None else source], i, 0)
+    seen = np.isin(np.arange(CHAIN_LENGTH), others)
     for value, parity in ((VERTEBRA, 1), (DISC, 0)):
         core, count = field.structures(tissue, mean_field)[value]
         for part in range(1, count + 1):
@@ -141,18 +170,22 @@ def same_strength(field, labels, i, posterior, scores, position_of):
             positions = np.arange(parity, CHAIN_LENGTH, 2, dtype=np.float64)
             score = field.evidence(positions, np.array([position]), spread)[0]
             score = score + np.log((1 - outlier) * own + outlier / 9)
+            if seen_only:
+                allowed = seen[parity::2].copy()
+                allowed[own.argmax()] = True
+                score = np.where(allowed, score, -np.inf)
             result[inside] = CHAIN_CLASS[2 * int(score.argmax()) + parity]
     return result
 
 
-def same_pixel_vote(field, labels, i, posterior):
+def same_pixel_vote(field, labels, i, posterior, source):
     chain_of = chain_index()
     outlier, result = float(posterior["outlier"][0]), labels[i].copy()
     tissue = np.zeros(labels[i].shape, np.int64)
     tissue[(labels[i] >= 1) & (labels[i] <= 9)], tissue[labels[i] >= 11] = VERTEBRA, DISC
     mean_field, _ = field.coordinate(posterior, *labels[i].shape)
     parts = field.structures(tissue, mean_field[0].numpy())
-    others = np.delete(chain_of[labels], i, 0)
+    others = np.delete(chain_of[source], i, 0)
     for value, parity in ((VERTEBRA, 1), (DISC, 0)):
         core, count = parts[value]
         for part in range(1, count + 1):
@@ -194,9 +227,35 @@ def level_changes(before, after, truth):
     return rows
 
 
+def absent_levels(labels, base, truth):
+    """Classes predicted in a case whose reference does not contain them."""
+    rows = []
+    for value in sorted(set(np.unique(labels)) - set(np.unique(truth)) - {0}):
+        inside = labels == value
+        rows.append(dict(level=CLASS_NAMES[int(value)], voxels=int(inside.sum()),
+                         slices=int(inside.any((1, 2)).sum()), in_base=bool((base == value).any())))
+    return rows
+
+
+def blocked_relabels(free, limited, truth):
+    """What field_seen prevented: one entry per slice and level that field gave there.
+
+    correct = most of those voxels carry that level in the reference; absent = the reference of
+    the case lacks the level; the rest would have been wrong numbers or lie on background."""
+    rows, known = [], set(np.unique(truth))
+    for index in range(len(free)):
+        differs = free[index] != limited[index]
+        for value in np.unique(free[index][differs]):
+            region = differs & (free[index] == value)
+            hit = float((truth[index][region] == value).mean())
+            rows.append(dict(slice=index, level=CLASS_NAMES[int(value)], voxels=int(region.sum()),
+                             kind="correct" if hit > 0.5 else "absent" if value not in known else "wrong"))
+    return rows
+
+
 def run_case(task):
     torch.set_num_threads(1)
-    state, reference_path, predictions = task
+    state, reference_path, predictions, voter = task
     field = CaseField()
     field.load_state_dict(state)
     target = sitk.GetArrayFromImage(sitk.ReadImage(str(reference_path)))
@@ -206,16 +265,21 @@ def run_case(task):
     reference = to_slices(target, axis, flip)
     truth = votes_of(field, reference)
     rows = []
-    for arm, path in predictions.items():
+    def load(path):
         volume = sitk.GetArrayFromImage(sitk.ReadImage(str(path)))
         if volume.shape != target.shape:
             raise ValueError(f"{path}: shape differs from the reference")
-        labels = to_slices(volume, axis, flip)
-        votes = votes_of(field, labels)
-        results = {"base": labels, "field": renumber(field, labels, votes),
-                   "majority": renumber(field, labels, votes, "majority"),
-                   "vote": renumber(field, labels, votes, "vote"),
-                   "field_gt": renumber(field, labels, truth)}
+        return to_slices(volume, axis, flip)
+
+    shared = load(voter) if voter else None
+    for arm, path in predictions.items():
+        labels = load(path)
+        source = labels if shared is None else shared
+        votes = votes_of(field, source)
+        results = {"base": labels}
+        results.update((rule, renumber(field, labels, votes, rule, source))
+                       for rule in ("field", "field_seen", "majority", "vote"))
+        results["field_gt"] = renumber(field, labels, truth)
         for mode, value in results.items():
             restored = reconstruct([plane.T for plane in value], axis, flip, target.shape)
             classes = volume_metrics(restored, target, (1.0, 1.0, 1.0), surfaces=False)
@@ -225,7 +289,11 @@ def run_case(task):
                              dice_union_present=mean(r["dice_union_present"] for r in classes),
                              wrong_level=numbering_metrics(confusion)["conditional_wrong_level_percent"],
                              tissue=tissue, levels=level_changes(labels, value, reference),
+                             reference_classes=len(set(np.unique(reference)) - {0}),
+                             absent_levels=absent_levels(value, labels, reference),
                              changed=float((value != labels).sum() / max(1, (labels > 0).sum()))))
+            if mode == "field_seen":
+                rows[-1]["blocked"] = blocked_relabels(results["field"], value, reference)
     return rows
 
 
@@ -286,13 +354,66 @@ def curve_table(items):
     return "\n".join(lines)
 
 
+def paired_differences(rows, arms):
+    items = []
+    for arm in arms:
+        own = {(r["mode"], r["case"]): r for r in rows if r["arm"] == arm}
+        cases = sorted({case for _, case in own})
+        for first, second in PAIRS:
+            for metric in ("dice", "dice_union_present"):
+                delta = [100 * (own[first, c][metric] - own[second, c][metric]) for c in cases]
+                items.append(dict(arm=arm, first=first, second=second, metric=metric, delta=float(np.mean(delta)),
+                                  ci95=list(bootstrap(delta)), better=sum(d > 0 for d in delta),
+                                  worse=sum(d < 0 for d in delta)))
+    return items
+
+
+def paired_table(items):
+    lines = ["## Paired differences over cases", "", "| arm | difference | metric | Δ [95% CI] | better/worse |",
+             "|---|---|---|---|---|"]
+    for item in items:
+        metric = "union Dice" if item["metric"] == "dice_union_present" else "Dice"
+        lines.append("| {} | {} - {} | {} | {:+.3f} [{:+.3f}, {:+.3f}] | {}/{} |".format(
+            item["arm"], item["first"], item["second"], metric, item["delta"], *item["ci95"],
+            item["better"], item["worse"]))
+    return "\n".join(lines)
+
+
+def blocked_table(rows, arms):
+    lines = ["## Relabels blocked by field_seen (one per slice and level)", "",
+             "| arm | blocked | correct | level absent from the reference | wrong | correct ones |", "|---|---:|---:|---:|---:|---|"]
+    for arm in arms:
+        found = [(r["case"], b) for r in rows if r["arm"] == arm and r["mode"] == "field_seen" for b in r["blocked"]]
+        count = {kind: sum(b["kind"] == kind for _, b in found) for kind in ("correct", "absent", "wrong")}
+        names = sorted({f"{case} {b['level']}" for case, b in found if b["kind"] == "correct"})
+        lines.append(f"| {arm} | {len(found)} | {count['correct']} | {count['absent']} | {count['wrong']} | "
+                     f"{', '.join(names) or '-'} |")
+    return "\n".join(lines)
+
+
+def absent_table(rows, arms):
+    lines = ["## Predicted levels that the reference of the case lacks", "",
+             "Voxels in slices per mode; - = not predicted.", "",
+             "| case | arm | level | " + " | ".join(MODES) + " |", "|---|---|---|" + "---:|" * len(MODES)]
+    cells = {(r["case"], r["arm"], a["level"], r["mode"]): f"{a['voxels']} in {a['slices']}"
+             for r in rows for a in r["absent_levels"]}
+    for case, arm, level in sorted({key[:3] for key in cells}, key=lambda k: (arms.index(k[1]), k[0], k[2])):
+        lines.append(f"| {case} | {arm} | {level} | "
+                     + " | ".join(cells.get((case, arm, level, mode), "-") for mode in MODES) + " |")
+    totals = [str(sum(key[1] == arm and key[3] == mode for key in cells)) for arm in arms for mode in MODES]
+    for index, arm in enumerate(arms):
+        lines.append(f"| all | {arm} | number of levels | "
+                     + " | ".join(totals[index * len(MODES):(index + 1) * len(MODES)]) + " |")
+    return "\n".join(lines)
+
+
 def level_table(rows):
     lines = [f"## Levels corrected or broken (at least {100 * SHOWN:.0f}% of the level's reference voxels)", "",
              "wrong slices = slices in which the saved prediction gives this level another number.", "",
              "| case | arm | level | wrong slices | mostly as | mode | corrected % | broken % |",
              "|---|---|---|---:|---|---|---:|---:|"]
     for row in rows:
-        if row["mode"] not in ("field", "majority"):
+        if row["mode"] not in ("field", "field_seen", "majority"):
             continue
         for item in row["levels"]:
             if max(item["corrected"], item["broken"]) >= SHOWN:
@@ -307,6 +428,7 @@ def main(argv=None):
     parser.add_argument("--evaluation", type=Path, required=True)
     parser.add_argument("--arms", nargs="+", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--votes", metavar="ARM", help="arm whose saved predictions vote for all --arms (default: each its own)")
     parser.add_argument("--config", type=Path, default=ROOT / "configs/levelfield.yaml")
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args(argv)
@@ -319,12 +441,15 @@ def main(argv=None):
     if not prior["fitted"]:
         raise RuntimeError("Too few labelled slices to fit the field prior")
     found = {arm: {p.stem: p for p in (args.evaluation / arm / "predictions").glob("*.mha")} for arm in args.arms}
+    voters = {p.stem: p for p in (args.evaluation / args.votes / "predictions").glob("*.mha")} if args.votes else {}
     cases = sorted(found[args.arms[0]])
     if not cases or any(sorted(paths) != cases for paths in found.values()):
         raise FileNotFoundError("Every arm needs saved predictions of the same cases (score.py without --no-predictions)")
+    if args.votes and sorted(voters) != cases:
+        raise FileNotFoundError(f"{args.votes} needs saved predictions of the same cases (score.py without --no-predictions)")
     labels = Path(cfg.root_path).parent / "mha" / "valid" / "label"
     state = {key: value.clone() for key, value in field.state_dict().items()}
-    tasks = [(state, labels / f"{case}.mha", {arm: found[arm][case] for arm in args.arms}) for case in cases]
+    tasks = [(state, labels / f"{case}.mha", {arm: found[arm][case] for arm in args.arms}, voters.get(case)) for case in cases]
     rows = []
     with ProcessPoolExecutor(args.workers, mp_context=multiprocessing.get_context("spawn")) as pool:
         for part in pool.map(run_case, tasks):
@@ -332,13 +457,18 @@ def main(argv=None):
             print(part[0]["case"], *(f"{r['arm']}:{r['mode']}={100 * r['dice']:.2f}" for r in part), flush=True)
     table, text = summarize(rows, args.arms)
     curve = [judge_curve(rows, arm) for arm in args.arms]
-    text = "\n\n".join((text, curve_table(curve), level_table(rows)))
+    paired = paired_differences(rows, args.arms)
+    text = "\n\n".join((text, curve_table(curve), paired_table(paired), blocked_table(rows, args.arms),
+                        absent_table(rows, args.arms), level_table(rows)))
     header = (f"# Case field on saved predictions\n\nPrior: {prior['slices']} fits of {prior['cases']} labelled cases; "
               f"given its tissue, a slice's own fitted curve gives the true level for {100 * prior['polynomial_level_agreement']:.2f}% "
-              "of its labelled pixels.\n\n")
+              "of its labelled pixels.\n\n"
+              f"Votes of the other slices: {f'saved labels of {args.votes}' if args.votes else 'saved labels of the corrected arm itself'}.\n\n"
+              "field_seen was designed after the seed 42 result on these cases: exploratory on seed 42. "
+              "Seeds 43 and 44 share the same validation cases.\n\n")
     args.output.mkdir(parents=True, exist_ok=True)
-    write_json(args.output / "rows.json", dict(prior=prior, summary=table, curve=curve, rows=rows,
-                                               evaluation=str(args.evaluation.resolve())))
+    write_json(args.output / "rows.json", dict(prior=prior, summary=table, curve=curve, paired=paired, rows=rows,
+                                               votes=args.votes, evaluation=str(args.evaluation.resolve())))
     (args.output / "report.md").write_text(header + text + "\n")
     print("\n" + header + text)
 

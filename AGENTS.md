@@ -24,7 +24,7 @@ OLD=/home/zhp/ftp_next/outputs/jointpos_mt_long_200e_seed42_for_next_20261207
   --arms pct10/MT pct10/JOINT-pos-TA --output outputs/field_check_s42
 ```
 
-需要这些臂的 `predictions/*.mha`（`score.py` 不带 `--no-predictions` 时会写）。结果在 `report.md`：`field` 不高于 `base`，说明坐标场在推理时没有价值；`majority` 与坐标场规则和改号强度相同，只把曲线换成其他片的多数票，曲线是否必要看 `field` 减 `majority`，判据写在脚本开头；`vote` 改号太弱，只为和旧报告对照；`field_gt` 是上限。报告末尾逐例列出改对和改坏的节段。
+需要这些臂的 `predictions/*.mha`（`score.py` 不带 `--no-predictions` 时会写）。结果在 `report.md`：`field` 不高于 `base`，说明坐标场在推理时没有价值；`majority` 与坐标场规则和改号强度相同，只把曲线换成其他片的多数票，曲线是否必要看 `field` 减 `majority`，判据写在脚本开头；`vote` 改号太弱，只为和旧报告对照；`field_gt` 是上限。`field_seen` 不允许改成同病例其他片都没预测过的节段，它是看过 seed 42 结果后加的，在 seed 42 上只算探索。加 `--votes pct10/A` 可改用另一个臂已保存的预测投票（同样需要它的 `predictions/*.mha`；存的是硬标签，不是训练缓存里的概率）。报告还列出参考里没有的节段、被挡掉的改号，以及逐例改对和改坏的节段。
 
 ## 2. 训练
 
