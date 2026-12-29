@@ -163,6 +163,7 @@ tools/                       实验分析、预检和辅助模型训练
   rare_level_audit.py          T9、T9/T10 稀有节段审计
   case_trajectory.py           指定病例和结构在各次验证中的保持、丢失和去向，用来区分训练波动
   seed_variance.py             跨种子标准差拆到病例和结构，并按预先写定的规则比较 K0 与 JOINT-pos-TA 的种子差异
+  cross_source.py              学生种子 × 冻结 A 种子的交叉推理（不训练），区分差异来自推理时的 A 还是学生已学到的内容
   b1_breakdown.py  ruler_audit.py   B1 的配对拆解；B1 标尺与 GT 的对照
   jointpos_stability.py        JOINT-pos 后期崩溃诊断（history / inputs / probe）
   error_decomposition.py       把丢掉的 Dice 拆成错号、整块结构、远处、边界带，并按离参考片的距离分层
