@@ -20,6 +20,11 @@ Rows per arm:
                instead of the fitted curve. Without any such vote the slice keeps its level.
   vote         weak control, kept for comparison with earlier reports: changes a level only if
                the other slices are almost unanimous, so it says nothing about the curve
+  count        field, but the votes are renumbered first by counting the anterior structures of
+               each slice from the caudal end (tools/case_count.py): no level twice, none left
+               out; the start is read from the network's numbers of the four lowest structures.
+               Equals field wherever counting confirms the network
+  count_end    the same with the start fixed: the lowest structure is L5/S1 or L5
   field_gt     upper bound: the other slices vote with their reference labels (not deployable)
 
 --votes pct10/A lets the other slices vote with the saved predictions of that arm; the
@@ -45,6 +50,19 @@ below it on union Dice) had been seen, and was designed on these 21 cases. Its s
 are exploratory. Seeds 43 and 44 use the same 21 validation cases: they test training
 randomness, not whether anything holds for other patients. The rule above is unchanged and
 does not judge field_seen.
+
+Does counting help? Rule fixed on 2026-12-29, before count was run on real predictions, for
+JOINT-pos-TA voting for itself. In each of the seeds 42, 43 and 44:
+
+  1. mean main Dice of count above field
+  2. mean union Dice of count not below base
+  3. at most one case more than 1 point of main Dice below base
+
+All three seeds pass all three: counting is worth a training experiment. Anything else: it is
+not. count_end is descriptive and cannot replace count. Counting was designed after the errors of
+seeds 42 and 44 on these 21 cases had been seen, so a pass is exploratory until it holds on
+patients not used so far. An earlier audit (tools/ruler_audit.py) already counted on the frozen
+A's anchor slice; new here is counting LevelKey's own predictions in every slice.
 
 Further tables: paired differences on main and union Dice; relabels that field_seen blocks;
 levels predicted although the reference of the case lacks them (main Dice ignores them, union
@@ -73,6 +91,7 @@ from levelkey.evaluation.numbering import numbering_metrics  # noqa: E402
 from levelkey.evaluation.scoring import CATASTROPHIC_PERCENT, bootstrap, mean, tissue_and_confusion  # noqa: E402
 from levelkey.paths import expand  # noqa: E402
 from levelkey.utils import write_json  # noqa: E402
+from tools.case_count import count_audit, count_case  # noqa: E402
 from tools.case_field import (  # noqa: E402
     CHAIN_CLASS, CHAIN_LENGTH, DISC, VERTEBRA, CaseField, chain_mass, decide, fit_field_prior,
 )
@@ -80,8 +99,11 @@ from tools.case_field import (  # noqa: E402
 SIZE = 224
 PNG_ROOT = "${SPIDER_PNG_ROOT:-/data/zhp/dataset_spine_for_next/spider/slice_png_order}"
 PRIOR_SEED = 42       # augmentation draws of the prior; the same for every training seed
-MODES = ("base", "field", "field_seen", "majority", "vote", "field_gt")
-PAIRS = (("field", "majority"), ("field_seen", "majority"), ("field_seen", "field"))
+MODES = ("base", "field", "field_seen", "majority", "vote", "count", "count_end", "field_gt")
+PAIRS = (("field", "majority"), ("field_seen", "majority"), ("field_seen", "field"),
+         ("count", "field"), ("count", "base"), ("count_end", "count"))
+STARTS = (("count", "network"), ("count_end", "end"))
+LARGEST_LOSS = 1.0    # Dice points
 SHOWN = 0.02          # share of a level's reference voxels that must change to be listed
 SMALLEST_GAIN = 0.10  # Dice points
 
@@ -261,12 +283,15 @@ def run_case(task):
     state, reference_path, predictions, voter = task
     field = CaseField()
     field.load_state_dict(state)
-    target = sitk.GetArrayFromImage(sitk.ReadImage(str(reference_path)))
+    image = sitk.ReadImage(str(reference_path))
+    target = sitk.GetArrayFromImage(image)
     any_prediction = next(iter(predictions.values()))
     count = min(target.shape)
     axis, flip = layout_from_reference(target, count)
     reference = to_slices(target, axis, flip)
     truth = votes_of(field, reference)
+    spacing = np.delete(image.GetSpacing()[::-1], axis)                  # (SI, AP) in mm
+    on_reference = {mode: count_audit(count_case(reference, spacing, start)[1], reference) for mode, start in STARTS}
     rows = []
     def load(path):
         volume = sitk.GetArrayFromImage(sitk.ReadImage(str(path)))
@@ -282,6 +307,11 @@ def run_case(task):
         results = {"base": labels}
         results.update((rule, renumber(field, labels, votes, rule, source))
                        for rule in ("field", "field_seen", "majority", "vote"))
+        counting = {}
+        for mode, start in STARTS:
+            counted, found = count_case(source, spacing, start)
+            counting[mode] = count_audit(found, reference)
+            results[mode] = renumber(field, labels, votes_of(field, counted), "field", counted)
         results["field_gt"] = renumber(field, labels, truth)
         for mode, value in results.items():
             restored = reconstruct([plane.T for plane in value], axis, flip, target.shape)
@@ -295,6 +325,8 @@ def run_case(task):
                              reference_classes=len(set(np.unique(reference)) - {0}),
                              absent_levels=absent_levels(value, labels, reference),
                              changed=float((value != labels).sum() / max(1, (labels > 0).sum()))))
+            if mode in counting:
+                rows[-1].update(counting=counting[mode], counting_reference=on_reference[mode])
             if mode == "field_seen":
                 rows[-1]["blocked"] = blocked_relabels(results["field"], value, reference)
     return rows
@@ -357,6 +389,41 @@ def curve_table(items):
     return "\n".join(lines)
 
 
+def judge_count(rows, arm):
+    """The counting rule of the module docstring for one arm and one seed."""
+    of = {(r["mode"], r["case"]): r for r in rows if r["arm"] == arm}
+    cases = sorted({case for _, case in of})
+    gap = lambda a, b, key: np.array([100 * (of[a, c][key] - of[b, c][key]) for c in cases])
+    against_field, union = gap("count", "field", "dice").mean(), gap("count", "base", "dice_union_present").mean()
+    losses = [c for c, d in zip(cases, gap("count", "base", "dice")) if d < -LARGEST_LOSS]
+    return dict(arm=arm, count_minus_field=float(against_field), union_minus_base=float(union), losses=losses,
+                passed=bool(against_field > 0 and union >= 0 and len(losses) <= 1))
+
+
+def count_table(items, rows, arms):
+    lines = ["## Does counting help? (rule for JOINT-pos-TA; needed on seeds 42, 43 and 44)", "",
+             "| arm | count - field, Dice | count - base, union Dice | cases losing more than 1 point | this seed |",
+             "|---|---:|---:|---|---|"]
+    lines += ["| {} | {:+.3f} | {:+.3f} | {} | {} |".format(
+        i["arm"], i["count_minus_field"], i["union_minus_base"], ", ".join(i["losses"]) or "-",
+        "pass" if i["passed"] else "fail") for i in items]
+    lines += ["", "Dice per case, and structures (one per slice) numbered right. The two reference columns count on the",
+              "reference itself: below 100% the counting rule, not the network, is at fault.", "",
+              "| case | arm | base | field | count | count_end | field_gt | right: network | right: count | right: count_end "
+              "| reference: count | reference: count_end |", "|---|---|" + "---:|" * 10]
+    share = lambda part, key: f"{100 * part[key] / part['structures']:.1f}" if part["structures"] else "n/a"
+    for arm in arms:
+        of = {(r["mode"], r["case"]): r for r in rows if r["arm"] == arm}
+        cases = sorted({case for _, case in of}, key=lambda c: of["base", c]["dice"])
+        for case in cases:
+            a, b = of["count", case], of["count_end", case]
+            dice = [f"{100 * of[m, case]['dice']:.1f}" for m in ("base", "field", "count", "count_end", "field_gt")]
+            right = [share(a["counting"], "own"), share(a["counting"], "counted"), share(b["counting"], "counted"),
+                     share(a["counting_reference"], "counted"), share(b["counting_reference"], "counted")]
+            lines.append(f"| {case} | {arm} | " + " | ".join(dice + right) + " |")
+    return "\n".join(lines)
+
+
 def paired_differences(rows, arms):
     items = []
     for arm in arms:
@@ -416,7 +483,7 @@ def level_table(rows):
              "| case | arm | level | wrong slices | mostly as | mode | corrected % | broken % |",
              "|---|---|---|---:|---|---|---:|---:|"]
     for row in rows:
-        if row["mode"] not in ("field", "field_seen", "majority"):
+        if row["mode"] not in ("field", "field_seen", "majority", "count"):
             continue
         for item in row["levels"]:
             if max(item["corrected"], item["broken"]) >= SHOWN:
@@ -472,7 +539,8 @@ def main(argv=None):
     table, text = summarize(rows, args.arms)
     curve = [judge_curve(rows, arm) for arm in args.arms]
     paired = paired_differences(rows, args.arms)
-    text = "\n\n".join((text, curve_table(curve), paired_table(paired), blocked_table(rows, args.arms),
+    counting = [judge_count(rows, arm) for arm in args.arms]
+    text = "\n\n".join((text, count_table(counting, rows, args.arms), curve_table(curve), paired_table(paired), blocked_table(rows, args.arms),
                         absent_table(rows, args.arms), level_table(rows)))
     header = (f"# Case field on saved predictions\n\nPrior: {prior['slices']} fits of {prior['cases']} labelled cases; "
               f"given its tissue, a slice's own fitted curve gives the true level for {100 * prior['polynomial_level_agreement']:.2f}% "
@@ -481,7 +549,7 @@ def main(argv=None):
               "field_seen was designed after the seed 42 result on these cases: exploratory on seed 42. "
               "Seeds 43 and 44 share the same validation cases.\n\n")
     args.output.mkdir(parents=True, exist_ok=True)
-    write_json(args.output / "rows.json", dict(prior=prior, summary=table, curve=curve, paired=paired, rows=rows,
+    write_json(args.output / "rows.json", dict(prior=prior, summary=table, curve=curve, counting=counting, paired=paired, rows=rows,
                                                votes=args.votes, evaluation=str(args.evaluation.resolve())))
     (args.output / "report.md").write_text(header + text + "\n")
     print("\n" + header + text)

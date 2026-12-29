@@ -10,6 +10,7 @@ from torch.nn import functional as F
 
 from levelkey.utils import write_json
 from tools import field_check
+from tools.case_count import POSITION, count_audit, count_case
 from tools.case_field import (
     CANAL_CLASS, CHAIN_CLASS, CLASS_TISSUE, CaseField, chain_mass, compose, decide, decompose, tissue_mass,
 )
@@ -275,7 +276,8 @@ def test_check_runs_on_saved_predictions(tmp_path):
         extra = row["reference_classes"] * (row["dice"] / row["dice_union_present"] - 1)
         assert extra == pytest.approx(len(row["absent_levels"]), abs=1e-6)
     report = (tmp_path / "own/report.md").read_text()
-    for heading in ("Is the curve needed?", "Paired differences", "blocked by field_seen", "reference of the case lacks"):
+    for heading in ("Is the curve needed?", "Paired differences", "blocked by field_seen", "reference of the case lacks",
+                    "Does counting help?"):
         assert heading in report
     assert "Votes of the other slices: saved labels of pct10/A." in (tmp_path / "votes/report.md").read_text()
     with pytest.raises(SystemExit):                               # never overwrites a report
@@ -287,3 +289,88 @@ def test_prior_needs_the_matching_label_budget(tmp_path):
     write_json(tmp_path / "other.json", dict(labeled_cases=["SPIDER_001"], labeled_files=["SPIDER_001_0_9.png"]))
     with pytest.raises(ValueError, match="does not match"):
         field_check.labelled_slices(png, tmp_path / "other.json")
+
+
+# ---------------------------------------------------------- case_count.py ---
+
+def moved(label, chosen, steps):
+    """Labels whose chain positions selected by chosen(position) move by whole levels."""
+    position = POSITION[label]
+    target = np.clip(position + 2 * steps, position % 2, 16 + position % 2)
+    return np.where((position >= 0) & chosen(position), np.array(CHAIN_CLASS)[target], label)
+
+
+def network_layout(seed):
+    return make_case(seed)[1].transpose(0, 2, 1)                 # [slices, AP, SI] as to_slices returns
+
+
+ERRORS = {
+    "none": lambda t: t,
+    "level repeated, the rest one too low (as in 170)": lambda t: moved(t, lambda p: p >= 7, -1),
+    "one vertebra three levels off (as in 126)": lambda t: moved(t, lambda p: p == 5, 3),
+    "repeated level and the disc between is missed": lambda t: np.where(t == 14, 0, moved(t, lambda p: p >= 7, -1)),
+    "two touching vertebrae with one number": lambda t: np.where(t == 14, 3, moved(t, lambda p: p >= 7, -1)),
+    "a missed vertebra": lambda t: np.where(t == 4, 0, t),
+    "the lowest disc is missed": lambda t: np.where(t == 11, 0, t),
+}
+
+
+@pytest.mark.parametrize("error", ERRORS)
+@pytest.mark.parametrize("start", ["network", "end"])
+def test_counting_recovers_the_chain(error, start):
+    for seed in (0, 1, 4, 8):
+        truth = network_layout(seed)
+        audit = count_audit(count_case(ERRORS[error](truth), (1.0, 1.0), start)[1], truth)
+        assert audit["counted"] == audit["structures"] > 80, seed
+
+
+def test_counting_leaves_consistent_labels_alone():
+    truth = network_layout(4)
+    counted, _ = count_case(truth, (1.0, 1.0))
+    assert np.array_equal(counted, np.where(truth == 10, 0, truth))
+    counted, _ = count_case(moved(truth, lambda p: p >= 7, -1), (1.0, 1.0))
+    assert np.isin(counted[counted != truth], [0]).mean() > 0.95  # no vote rather than a wrong one
+
+
+def test_counting_limits():
+    truth = network_layout(1)
+    whole = moved(truth, lambda p: p >= 0, 1)                    # every slice one level off, start included
+    network, end = (count_audit(count_case(whole, (1.0, 1.0), s)[1], truth) for s in ("network", "end"))
+    assert network["counted"] == 0 and end["counted"] == end["structures"]
+    extra = truth.copy()                                         # a false vertebra below L5/S1
+    for plane in extra:
+        ap, si = np.nonzero(plane == 11)
+        plane[int(ap.mean()) - 6:int(ap.mean()) + 6, si.max() + 1:si.max() + 8] = 1
+    network, end = (count_audit(count_case(extra, (1.0, 1.0), s)[1], truth) for s in ("network", "end"))
+    assert network["counted"] == network["structures"] and end["counted"] < 0.2 * end["structures"]
+
+
+def test_counting_uses_millimetres_and_survives_empty_predictions():
+    truth = network_layout(4)
+    stretched = truth.repeat(2, axis=2)                          # SI voxels half as large
+    audit = count_audit(count_case(stretched, (0.5, 1.0))[1], stretched)
+    assert audit["counted"] == audit["structures"]
+    for empty in (np.zeros_like(truth), np.where(truth == 10, 10, 0), np.where(truth == 3, 3, 0)):
+        counted, _ = count_case(empty, (1.0, 1.0))
+        assert not counted[empty == 0].any()
+
+
+def test_count_mode_fixes_a_repeated_level_that_the_field_keeps(field):
+    truth = network_layout(4)
+    wrong = moved(truth, lambda p: p >= 7, -1)
+    numbered = POSITION[truth] >= 0
+    follow = field_check.renumber(field, wrong, field_check.votes_of(field, wrong))
+    counted, _ = count_case(wrong, (1.0, 1.0))
+    result = field_check.renumber(field, wrong, field_check.votes_of(field, counted), "field", counted)
+    assert np.array_equal(result > 0, wrong > 0)
+    assert (follow == truth)[numbered].mean() < 0.6 < 0.9 < (result == truth)[numbered].mean()
+
+
+def test_count_rule():
+    def passed(count, union=0.0):
+        rows = [dict(case=str(i), arm="a", mode=mode, dice=0.8 + (d / 100 if mode == "count" else 0),
+                     dice_union_present=0.7 + (union / 100 if mode == "count" else 0))
+                for i, d in enumerate(count) for mode in ("base", "field", "count")]
+        return field_check.judge_count(rows, "a")["passed"]
+    assert passed([5.0, 0.1, -2.0]) and not passed([5.0, -2.0, -2.0]) and not passed([0.5, -0.9, 0.1])
+    assert not passed([5.0, 0.1, 0.1], union=-0.1)
