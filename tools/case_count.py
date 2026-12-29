@@ -30,6 +30,11 @@ from tools.case_field import CANAL_CLASS, CHAIN_CLASS, CHAIN_LENGTH
 
 START = 4             # lowest structures that vote for the start: L5/S1, L5, L4/L5, L4
 BODY = 0.75           # height of a vertebral body / pitch
+# The rule as first run on real predictions (2026-12-29). tools/count_audit.py compares others.
+#   split  a vertebra is cut in two once it is this many pitches longer than a body (None: never)
+#   small  structures below this share of the slice's median size for their tissue are not counted
+#   canal  only slices that show the canal are counted; the others give no votes
+RULE = dict(split=0.5, small=0.0, canal=False)
 POSITION = np.full(20, -1)
 POSITION[list(CHAIN_CLASS)] = np.arange(CHAIN_LENGTH)
 
@@ -91,7 +96,12 @@ def case_pitch(slices):
     return float(np.median(gaps)) if gaps else None
 
 
-def split_long(structures, plane, spacing, pitch):
+def drop_small(structures, share):
+    usual = {t: np.median([len(s["rows"]) for s in structures if s["tissue"] == t] or [0]) for t in (0, 1)}
+    return [s for s in structures if len(s["rows"]) >= share * usual[s["tissue"]]]
+
+
+def split_long(structures, plane, spacing, pitch, need=0.5):
     """Cut vertebrae that are as long and as large as two or more into equal parts.
 
     Both conditions: a tilted body (L5) is tall in rows but not large."""
@@ -101,7 +111,7 @@ def split_long(structures, plane, spacing, pitch):
     for item in structures:
         parts = 1
         if item["tissue"]:
-            parts = max(1, min(1 + int(np.round(item["height"] / pitch - BODY)), int(np.round(len(item["rows"]) / usual))))
+            parts = max(1, min(1 + int(np.floor(item["height"] / pitch - BODY + 1 - need)), int(np.round(len(item["rows"]) / usual))))
         edges = np.linspace(item["rows"].min(), item["rows"].max() + 1, parts + 1)
         for low, high in zip(edges, edges[1:]):
             inside = (item["rows"] >= low) & (item["rows"] < high)
@@ -140,29 +150,46 @@ def keep_agreeing(plane, target):
     target[rest] = plane[rest]
 
 
-def count_case(labels, spacing, start="network"):
-    """Labels [slices, AP, SI] (cranial first) -> the same array with counted numbers and nothing else.
-
-    Structures below size or without a level, and posterior parts: see keep_agreeing.
-
-    spacing: (SI, AP) in mm. Also returns, per slice, the structures with position and own number."""
+def case_structures(labels, spacing):
+    """Labels [slices, AP, SI] -> (the same as [slices, SI, AP], structures of every slice)."""
     cleaned = main_canal(labels).transpose(0, 2, 1)
     front = anterior_mask(cleaned)
     if front is None:
         front = np.ones(cleaned.shape[1:], bool)
     smallest = min_pixels(np.sqrt(front.size) / 224)
-    slices = [find_structures(plane, front, spacing, smallest) for plane in cleaned]
-    pitch = case_pitch(slices)
-    output, audit = np.zeros_like(cleaned), []
-    for plane, target, structures in zip(cleaned, output, slices):
-        if pitch:
-            structures = split_long(structures, plane, spacing, pitch)
+    return cleaned, [find_structures(plane, front, spacing, smallest) for plane in cleaned]
+
+
+def number_structures(cleaned, slices, spacing, start="network", rule=RULE):
+    """Per slice, the structures that count with their chain position and own number."""
+    if rule["small"]:
+        slices = [drop_small(structures, rule["small"]) for structures in slices]
+    if rule["canal"]:
+        slices = [found if (plane == CANAL_CLASS).any() else [] for plane, found in zip(cleaned, slices)]
+    pitch, audit = case_pitch(slices), []
+    for plane, structures in zip(cleaned, slices):
+        if pitch and rule["split"] is not None:
+            structures = split_long(structures, plane, spacing, pitch, rule["split"])
         positions = count_up(structures, pitch or 1.0, start)
-        for item, position in zip(structures, positions):
-            if 0 <= position < CHAIN_LENGTH:
-                target[item["rows"], item["cols"]] = CHAIN_CLASS[position]
-        keep_agreeing(plane, target)
         audit.append([dict(item, position=int(p)) for item, p in zip(structures, positions)])
+    return audit, pitch
+
+
+def count_case(labels, spacing, start="network", rule=RULE):
+    """Labels [slices, AP, SI] (cranial first) -> the same array with counted numbers and nothing else.
+
+    Structures below size or without a level, and posterior parts: see keep_agreeing.
+
+    spacing: (SI, AP) in mm. Also returns, per slice, the structures with position and own number."""
+    cleaned, slices = case_structures(labels, spacing)
+    audit, _ = number_structures(cleaned, slices, spacing, start, rule)
+    output = np.zeros_like(cleaned)
+    for plane, target, structures in zip(cleaned, output, audit):
+        for item in structures:
+            if 0 <= item["position"] < CHAIN_LENGTH:
+                target[item["rows"], item["cols"]] = CHAIN_CLASS[item["position"]]
+        if structures or not rule["canal"]:
+            keep_agreeing(plane, target)
     return output.transpose(0, 2, 1), audit
 
 
