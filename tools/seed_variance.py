@@ -66,7 +66,7 @@ def sd(values):
 
 def load(studies, group, arms, checkpoint, split="valid"):
     """{arm: {seed: results.json}} plus notes on what is missing."""
-    runs, notes = {arm: {} for arm in arms}, []
+    runs, notes, sampling = {arm: {} for arm in arms}, [], {arm: {} for arm in arms}
     for seed, study in studies.items():
         for arm in arms:
             directory = study / "evaluation" / f"{checkpoint}_{split}_offset_linear"
@@ -84,6 +84,13 @@ def load(studies, group, arms, checkpoint, split="valid"):
             if recorded is not None and str(recorded) != seed:
                 raise ValueError(f"{path}: trained with seed {recorded}, given as {seed}")
             runs[arm][seed] = result
+            # JOINT-pos-TA is random in studies before 2026-12-29 and fixed in newer ones.
+            config = study / group / arm / "config.json"
+            if config.is_file():
+                sampling[arm].setdefault(read(config).get("reference_sampling", "random"), []).append(seed)
+    for arm, rules in sampling.items():
+        if len(rules) > 1:
+            raise ValueError(f"{arm} mixes reference_sampling rules between the seeds: {rules}")
     runs = {arm: by_seed for arm, by_seed in runs.items() if by_seed}
     cases = {tuple(sorted(r["case"] for r in result["per_case"]))
              for by_seed in runs.values() for result in by_seed.values()}

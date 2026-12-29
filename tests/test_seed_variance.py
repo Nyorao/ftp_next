@@ -129,3 +129,13 @@ def test_split_test_reads_its_own_directory(tmp_path):
     run = run_tool(tmp_path, "--split", "test")
     assert run.returncode == 0, run.stderr
     assert "| Dice % | MT | 60.00 | 60.00 | 60.00 |" in run.stdout and "| Dice % | JOINT" not in run.stdout
+
+
+def test_same_arm_name_with_another_reference_rule_is_refused(tmp_path):
+    build(tmp_path)
+    for seed in (42, 43, 44):  # configs without the key are random
+        (tmp_path / f"s{seed}/pct10/JOINT-pos-TA/config.json").write_text("{}")
+    assert run_tool(tmp_path).returncode == 0
+    (tmp_path / "s44/pct10/JOINT-pos-TA/config.json").write_text(json.dumps(dict(reference_sampling="fixed")))
+    run = run_tool(tmp_path)
+    assert run.returncode != 0 and "JOINT-pos-TA mixes reference_sampling" in run.stderr
