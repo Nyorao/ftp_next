@@ -54,7 +54,7 @@ tail -n 20 "$STUDY/queue.log"
 ```
 
 - 长程入口依次跑各预算的 MT、冻结 A、缓存和主方法 JOINT-pos-TA（LevelKey = JOINT-pos + F1 组织锚定，每 20 epoch 存一个检查点），训练日志在 `$STUDY/pct*/logs/`。只跑一个预算时用 `--budgets 10` 或 `--budgets 20`。用 `--seed` 切换种子时另建研究目录。需要无锚消融 JOINT-pos 时加 `--with-no-anchor`（在 JOINT-pos-TA 之后训练）。需要 200 epoch 的 A 对照时加 `--with-a200`。`--with-anchor` 已删除，传入会报错。
-- 已有 JOINT-pos 和 JOINT-pos-TA 的旧研究目录可直接用同一命令重跑：两者的配置与旧入口写出的逐字一致，入口只补训缺的阶段。
+- 新研究的 JOINT-pos-TA、JOINT-pos 和单臂 KV-pos 默认 `reference_sampling: fixed`。每个病例在训练和推理都使用冻结 A 预测椎管面积最大的片，允许自参考。已有预算沿用历史采样设置，配置中缺少该字段时按随机片处理。要复现随机片长程实验，在新目录使用 `--reference-sampling random`。
 - 启动后检查实际训练日志出现步数，并核对对应 run 的 `status.json` 和 PID。记录种子、预算、GPU、PID 或作业 ID，以及日志路径。确认训练能在结束 Codex 会话后继续运行，即可结束启动任务。仅在用户明确要求时持续监控或等待完成。
 
 ### 单个实验臂与派生训练
@@ -77,7 +77,7 @@ CONFIGS=configs/reference_joint/seed42
 # 只给仅有 JOINT-pos 的旧研究补训 JOINT-pos-TA，输出到 pct10/JOINT-pos-TA。for_next 研究直接重跑长程入口。
 "$PYTHON" scripts/run_pseudo_anchor.py --study "$STUDY" --budget 10 --checkpoint-every 1720
 
-# K0 是 JOINT-pos-TA 的固定参考片对照，沿用相同网络。主方法训练继续随机选片。
+# 仅给已有随机片 JOINT-pos-TA 的旧研究补训固定片 K0。新研究默认已使用固定片。
 "$PYTHON" scripts/run_fixed_reference.py --study "$STUDY" --budget 10
 ```
 
@@ -144,7 +144,7 @@ CONFIGS=configs/reference_joint/seed42
 ### 已关闭的实验
 
 - [K2 系列与 RC、DS 结项记录](docs/k2v2_rc_ds_20261225.md)保存末步整卷结果和逐病例差值。K2、K2-A、K2-B、K2v2 及其衍生实验、RC、DS 均已停止，跳过[原计划](docs/cluster_experiments_20261224.md)里的相关任务与 Q27。旧实现见提交 `5ff4725`。
-- 正式训练与推理使用 JOINT-pos-TA。K0 仅保留为选片对照。已关闭组的检查点和 K2 投影权重已永久删除。历史训练和评分回执分别为 `result.archived.json` 和 `results.archived.json`，不再传给 `score.py --runs`。
+- 正式训练与推理使用固定片 JOINT-pos-TA，对应旧研究的 `JOINT-pos-TA-K0`。已关闭组的检查点和 K2 投影权重已永久删除。历史训练和评分回执分别为 `result.archived.json` 和 `results.archived.json`，不再传给 `score.py --runs`。
 
 ### 单卷推理
 

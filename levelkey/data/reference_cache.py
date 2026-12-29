@@ -144,10 +144,10 @@ def build_prediction_cache(checkpoint, dataset, destination, device='cpu', batch
 class ReferenceTrainingDataset(Dataset):
     """Wrap the original target path so target geometry/randomness are unchanged.
 
-    The case reference is drawn per sample from the case's candidate slices
-    (foreground area >= 10% of the case maximum, the target excluded when
-    possible) with its own random stream; the frozen-A probabilities come from
-    the cache. NB-pos/JOINT-pos also attach slices i-1 and i+1.
+    Fixed training uses the same cached maximum-canal slice as inference.
+    Legacy random training samples candidate slices on a separate random
+    stream and avoids the target when possible. NB-pos/JOINT-pos also attach
+    slices i-1 and i+1.
     """
     def __init__(self, base, cfg, cache):
         self.base, self.cfg, self.cache = base, cfg, cache

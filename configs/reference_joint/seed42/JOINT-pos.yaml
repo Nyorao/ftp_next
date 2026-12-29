@@ -15,6 +15,7 @@ reference_windows:
 - 2
 - 1
 reference_sources: case_neighbors
+reference_sampling: fixed
 checkpoint_every: 0
 num_classes: 20
 image_size: 224

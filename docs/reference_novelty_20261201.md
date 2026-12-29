@@ -2,6 +2,8 @@
 
 2026-12-01。对象是 `claud_research` 上 e73565a 恢复的 JOINT-pos（`reference_sources: case_neighbors`）。本文只做文献对比和写作建议，没有新实验。“没检到”只说明在第 6 节列出的检索范围内没找到，不等于不存在。
 
+> 2026-12-28 补记。后续检索找到 [PromptFix（ICME 2026）](https://github.com/kamenrideer/PromptFix)，已在 SPIDER 上研究半监督细粒度分割。下文保留原检索记录。引用时请参照[新调研中的提示来源与划分核查](comparison_models_20261228.md#promptfix--icme-2026)。
+
 ## 0. 结论（先说缺陷）
 
 | 候选创新点 | 最近的已有工作 | 判定 |

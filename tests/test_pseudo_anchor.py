@@ -267,6 +267,7 @@ def test_long_study_trains_the_main_arm_by_default(with_no_anchor, tmp_path, mon
         assert a200 is None and (ablation is not None) == with_no_anchor
         epoch = slices // 4
         assert main.pseudo_anchor == "tissue" and main.checkpoint_every == 20 * epoch
+        assert main.reference_sampling == "fixed"
         assert main.max_steps == mt.max_steps == 200 * epoch and main.seed == teacher.seed == 43
         assert main.reference_teacher == str(directory / "A/last.pt")
         if with_no_anchor:
@@ -274,6 +275,22 @@ def test_long_study_trains_the_main_arm_by_default(with_no_anchor, tmp_path, mon
             assert {k for k in values if values[k] != base.get(k)} == {"output_dir", "pseudo_anchor",
                                                                        "checkpoint_every"}
             assert ablation.checkpoint_every == 0
+
+
+def test_long_study_keeps_random_protocol_when_extending_old_budget(tmp_path, monkeypatch):
+    driver = load_long_study_driver()
+    data = fake_long_study(tmp_path, driver, monkeypatch)
+    study = tmp_path / "study"
+    driver.prepare(study, data, budgets=(10,), reference_sampling="random")
+    config = study / "pct10/configs/JOINT-pos-TA.json"
+    before = config.read_bytes()
+    assert "reference_sampling" not in json.loads(before)
+    old, new = driver.prepare(study, data, with_no_anchor=True)
+    assert old[4].reference_sampling == old[5].reference_sampling == "random"
+    assert new[4].reference_sampling == new[5].reference_sampling == "fixed"
+    with pytest.raises(ValueError, match="Conflicting reference sampling"):
+        driver.prepare(study, data, reference_sampling="fixed")
+    assert config.read_bytes() == before
 
 
 def test_long_study_main_arm_matches_run_pseudo_anchor(tmp_path, monkeypatch):

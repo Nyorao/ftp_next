@@ -6,3 +6,4 @@ outputs/
 *.zip
 *.egg-info/
 build/
+/comparison_models

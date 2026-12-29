@@ -1,4 +1,4 @@
-"""K0 arm on top of a finished long study: LevelKey with the inference reference in training.
+"""Add K0 to a historical random-reference study. New LevelKey studies already use fixed references.
 
     python scripts/run_fixed_reference.py --study outputs/<study> --budget 10
 
@@ -35,6 +35,8 @@ NAME = "JOINT-pos-TA-K0"
 def prepare(args):
     directory = args.study.resolve() / f"pct{args.budget}"
     base = load_config(directory / "configs" / "JOINT-pos-TA.json")
+    if base.reference_sampling == "fixed":
+        raise ValueError("JOINT-pos-TA already uses fixed references. K0 is only for a random main arm.")
     if (base.reference_sampling != "random" or base.reference_sources != "case_neighbors"
             or base.pseudo_anchor != "tissue" or base.pseudo_ruler != "none" or base.disc_alignment != "none"):
         raise ValueError("The base protocol is not the LevelKey main arm JOINT-pos-TA")

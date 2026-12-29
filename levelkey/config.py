@@ -54,9 +54,8 @@ class ExperimentConfig:
     reference_windows: tuple[int, int] = (2, 1)
     # case = KV-pos, neighbors = NB-pos, case_neighbors = JOINT-pos.
     reference_sources: str = "case"
-    # Case reference in training: random = one of the case's candidate slices per
-    # sample (LevelKey); fixed = the slice inference uses (max frozen-A canal area,
-    # select_reference), also when it is the target itself (K0).
+    # Shipped case-reference protocols explicitly set fixed (the inference slice,
+    # even for self-pairs). Missing keys must still mean random for old checkpoints.
     reference_sampling: str = "random"
     # B1: rectify the EMA teacher's pseudo labels with a per-volume level ruler
     # from the frozen A cache (levelkey/data/level_ruler.py). anchor = A's anchor

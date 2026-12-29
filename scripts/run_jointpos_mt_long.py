@@ -17,10 +17,9 @@ that the reference arms read is not changed.
 labelled cases, data and schedule are unchanged. Use a new --output-dir per seed.
 --budgets 10 runs only the 10% budget.
 
-Studies started before F1 became the main arm keep their configs: JOINT-pos and JOINT-pos-TA
-are written exactly as before (JOINT-pos-TA = what scripts/run_pseudo_anchor.py
---checkpoint-every <20 epochs of steps> writes), so rerunning on such a study trains only
-the arms that are missing.
+New studies use a fixed case reference in both JOINT arms. Use --reference-sampling random
+in a new directory to reproduce the previous protocol. Existing studies keep their saved
+sampling rule, including when adding a missing arm.
 """
 import argparse
 from dataclasses import replace
@@ -47,7 +46,21 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20), with_no_anchor=False):
+def study_sampling(directory, requested, default):
+    """Both JOINT arms must use the same rule, including when extending old studies."""
+    modes = {read(path).get("reference_sampling", "random")
+             for arm in ("JOINT-pos-TA", "JOINT-pos")
+             for path in (directory / "configs" / f"{arm}.json", directory / arm / "config.json")
+             if path.is_file()}
+    if requested is not None:
+        modes.add(requested)
+    if len(modes) > 1:
+        raise ValueError(f"Conflicting reference sampling at {directory}. Use a new study for a different rule.")
+    return next(iter(modes), default)
+
+
+def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20), with_no_anchor=False,
+            reference_sampling=None):
     base = ROOT / "configs/reference_joint/seed42"
     teacher_base = load_config(base / "A.yaml")
     main_base = load_config(base / "JOINT-pos-TA.yaml")
@@ -66,6 +79,7 @@ def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20)
         if percent not in budgets:
             continue
         directory = output / f"pct{percent}"
+        sampling = study_sampling(directory, reference_sampling, main_base.reference_sampling)
         inventory = read(spider / "splits" / f"pct{percent}.json")
         data_options = dict(root_path=str(root_path), context_geometry_manifest=str(geometry),
                             labeled_cases=inventory["labeled_cases"])
@@ -82,6 +96,7 @@ def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20)
         settings = dict(max_steps=200 * len(sampler), eval_every=5 * len(sampler), max_seconds=7 * 86400)
         mt = replace(teacher, slice_context="none", output_dir=str(directory / "MT"), **settings)
         levelkey = replace(main_base, output_dir=str(directory / "JOINT-pos-TA"), seed=seed,
+                           reference_sampling=sampling,
                            labelnum=slices, reference_teacher=str(directory / "A/last.pt"),
                            reference_teacher_sha256="", reference_cache=str(directory / "cache"),
                            checkpoint_every=20 * len(sampler), **data_options, **settings)
@@ -95,9 +110,10 @@ def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20)
             values = cfg.validate().to_dict()
             if path.exists() and read(path) != values:
                 raise ValueError(f"Existing protocol differs at {path}")
-            write_json(path, values)
+            if not path.exists():
+                write_json(path, values)
         print(f"{percent}%: {cases} cases, {slices} slices, {len(sampler)} steps/epoch, "
-              f"{mt.max_steps} main steps", flush=True)
+              f"{mt.max_steps} main steps, reference_sampling={sampling}", flush=True)
         jobs.append((directory, split, mt, teacher, levelkey, ablation, a200))
     return jobs
 
@@ -154,6 +170,7 @@ def run_budget(directory, split, mt, teacher, levelkey, ablation=None, a200=None
     a200_scores = train(directory, a200, split) if a200 is not None else None
     timings = [json.loads(line) for line in (directory / "timings.jsonl").read_text().splitlines()]
     row = dict(labeled_cases=len(split["labeled_cases"]), labeled_slices=mt.labelnum,
+               reference_sampling=levelkey.reference_sampling,
                epochs=200, steps=mt.max_steps, teacher_sha256=source["teacher_sha256"],
                extra_seconds={stage: sum(t["seconds"] for t in timings if t["stage"] == stage)
                               for stage in ("A", "cache")})
@@ -184,6 +201,8 @@ def main():
     parser.add_argument("--with-a200", action="store_true",
                         help="also train the control A-200e (triplet CRF, no reference, 200-epoch schedule)")
     parser.add_argument("--seed", type=int, default=42, help="seed of every arm, frozen A included")
+    parser.add_argument("--reference-sampling", choices=("fixed", "random"),
+                        help="case reference rule (new studies: fixed, existing studies: saved rule)")
     parser.add_argument("--with-no-anchor", action="store_true",
                         help="also train the ablation JOINT-pos (JOINT-pos-TA without the tissue anchor)")
     parser.add_argument("--with-anchor", action="store_true", help=argparse.SUPPRESS)
@@ -197,7 +216,8 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     with (output / "queue.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        jobs = prepare(output, dataset, args.with_a200, args.seed, tuple(args.budgets), args.with_no_anchor)
+        jobs = prepare(output, dataset, args.with_a200, args.seed, tuple(args.budgets), args.with_no_anchor,
+                       args.reference_sampling)
         if args.prepare_only:
             return
         summary = {}

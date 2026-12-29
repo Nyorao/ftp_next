@@ -18,7 +18,7 @@
 | JOINT-pos | A + 两个分支，不带组织锚定（消融） |
 | JOINT-pos-TA（LevelKey） | JOINT-pos + 组织锚定 |
 
-长程研究（`for_next` 划分，种子 42，10% 标注，200 轮，valid 21 例，最后一轮 teacher1）：单片 MT 76.08，JOINT-pos 60.69（第 35 轮最好 79.61，后期椎管和 L5 向背景泛滥），JOINT-pos-TA 79.26（最好 79.63，最好到最后只降 0.37）。20% 标注下 JOINT-pos 也从 81.91 降到 77.78，JOINT-pos-TA 尚未训练。这些都是单种子 valid 结果，没有读 test。
+新研究的 **JOINT-pos-TA 默认固定病例参考片**，对应旧研究目录里的 `JOINT-pos-TA-K0`。旧目录中的 `JOINT-pos-TA` 使用随机片，复现时按保存的配置区分。种子 42、43、44 在 `for_next` 10% 标注、21 例 valid 上的 3D Dice 为固定片 85.01 ± 0.90%、随机片 84.55 ± 1.27%、单片 MT 83.54 ± 0.53%（均值 ± 样本标准差）。这里统一评估 `best.pt` 的 teacher1 和 V7，选模用同一验证集，结果偏乐观。[冻结 A 交叉推理](docs/fixed_reference_frozen_a_20261229.md)给出固定片下替换 A 的影响。
 
 加入组织锚定之前、旧数据划分上的结果（开发验证集 21 例，种子 42/43/44，第 6000 步 EMA 教师）：
 
@@ -56,7 +56,7 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 
 **参考分支**（[`levelkey/models/reference.py`](levelkey/models/reference.py)）。加在 CRF 之后的 stride 8 和 stride 16 特征上，每个分支 4 头、128 维，窗口为 stride 8 上 ±2 行、stride 16 上 ±1 行。门零初始化，所以训练开始时输出与 A 相同。
 
-- **病例参考片。** 训练时，从“冻结 A 预测的前景面积 > 0 且不小于本病例最大值 10%”的片中随机抽一张，尽量不抽目标片。评估和部署时，取冻结 A 预测椎管面积最大的片，并列时取靠近中点的。
+- **病例参考片。** JOINT-pos-TA、JOINT-pos 和 KV-pos 训练、评估和部署统一取冻结 A 预测椎管面积最大的片。并列时优先靠近中点，再取较小索引。全卷没有预测椎管时取中间片。目标片恰好是参考片时仍使用它。不同病例各自选片，不同种子仍各自训练冻结 A。
 - **前后片。** 取 i−1 和 i+1，按 AP 方向拼成一个 key 集合，共用一个 softmax。病例两端缺失的一侧有效性为 0。
 - **V** 由各分支自己的 `MaskEncoder` 从“参考原图 + 冻结 A 的 20 类概率”得到。概率在训练和验证时来自缓存，部署时现场预测。
 - **K 只有 SI 坐标的正弦位置编码**，不读参考片外观。因此同一 SI 高度上所有 AP 位置的权重相同，分支实际上是“按 SI 高度汇总参考掩膜特征”。病例分支保留了 `key(key_norm(·)) * 0 + PE` 的写法，`key`、`key_norm` 两层（每分支 66,560 个参数）不影响输出，但删掉会改变初始化随机流和检查点键名，所以保留。
@@ -109,7 +109,7 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 
 - [ ] 目录重构只在 CPU 上核对过，CUDA 未核。
 - [x] 论文主图按 2b7f39d 的代码重画，新增数据与部署路径面板 (d)：`figures/levelkey_main_20261214/`（2026-12-14）。12-09 版留在 `figures/levelkey_main_20261209/`。
-- [x] K2 系列及 RC、DS 已于 2026-12-25 结项。主方法为 JOINT-pos-TA，K0 保留为固定参考片对照。[整卷结果及归档说明](docs/k2v2_rc_ds_20261225.md)列出各组差值。旧图保留在 `figures/levelkey_k2v2_main_20261224/` 和 `figures/jointpos_main_20261201/`。
+- [x] K2 系列及 RC、DS 已于 2026-12-25 结项。主方法 JOINT-pos-TA 已采用 K0 的选片规则。[整卷结果及归档说明](docs/k2v2_rc_ds_20261225.md)列出各组差值。旧图保留在 `figures/levelkey_k2v2_main_20261224/` 和 `figures/jointpos_main_20261201/`。
 
 对照实验的入口、历史资料和训练产物的保留位置见 [对照实验索引](docs/comparison_experiments.md)。
 
@@ -154,7 +154,7 @@ scripts/                     命令行入口
   run_pseudo_ruler.py          在长程研究上加跑 B1 臂（A-B1 / JOINT-pos-B1）
   run_pseudo_anchor.py         给只有 JOINT-pos 的旧研究补训 JOINT-pos-TA，并写出两者的对比
   run_disc_alignment.py        按 B、O、O-shuffle 的配对结果决定是否启动医学短句及后续对照
-  run_fixed_reference.py       K0 固定参考片对照
+  run_fixed_reference.py       为历史随机片研究补训固定片 K0
   summarize_reference_joint.py 三种子汇总
 tools/                       实验分析、预检和辅助模型训练
   prepare_geometry_manifest.py 生成几何清单（data/ 里的清单由它产生）
@@ -226,6 +226,8 @@ python scripts/train.py --resume outputs/reference_joint_for_next/training/seed4
 
 # 10%/20% 标注的长程研究（依次跑 MT、A、缓存、JOINT-pos-TA；重跑同一命令即续训）
 # --with-no-anchor 再加无锚 JOINT-pos 消融，--with-a200 再加 200 轮的 A 对照
+# 新目录默认固定片。复现随机片时在新目录加 --reference-sampling random。
+# 已有预算沿用保存的选片设置，缺少 reference_sampling 的旧配置仍按 random 读取。
 python scripts/run_jointpos_mt_long.py --output-dir outputs/jointpos_mt_long_200e_seed42_for_next
 
 # B1（实验性，未叠加到主方法）：在长程研究上加跑标尺校正伪标签的臂（复用该预算的 A/last.pt 与 cache，与同预算的 A / JOINT-pos 配对比较）

@@ -2,6 +2,8 @@
 
 JOINT-pos-TA 是 LevelKey 主方法。后续训练、数据路径及评估口径见 [AGENTS.md](../AGENTS.md)。
 
+[外部对比模型调研](comparison_models_20261228.md)列出首轮复现建议、PromptFix 的提示来源、SSHSNet 的划分调整和 10% 标注下三种子末步结果。
+
 [12 月 9 日至 22 日双周总结](experiment_summary_20261223.md)汇总了统一 V7 评分后的长程对照、边界细化、分级提示与行内语义实验，并补入 12 月 23 日上午的 K0 末步结果和当时的 K2 进度。
 
 | 保留的对照 | 用途 | 入口 |

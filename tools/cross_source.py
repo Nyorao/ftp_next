@@ -14,7 +14,7 @@ A at deployment and makes seeds share a teacher, so it is an upper-bound check, 
 
 report.md:
 
-1. Dice, union Dice, HD95, ASSD and wrong level for every student (row) x source (column).
+1. Dice, IoU, union Dice, HD95, ASSD and wrong level for every student (row) x source (column).
 2. Two-way split of the 3x3 table without "mean": the share of the sum of squares that belongs
    to the source, to the student and to their interaction (own A versus foreign A included).
    Rule fixed before the first run (2026-12-29), for Dice and HD95 separately: a share of at
@@ -40,7 +40,8 @@ from levelkey.evaluation.scoring import aggregate, bootstrap, case_rows, tissue_
 from levelkey.evaluation.upsample import DEFAULT_UPSAMPLE  # noqa: E402
 from levelkey.utils import file_hash, read_json, resolve_device, write_json  # noqa: E402
 
-METRICS = {"dice": ("Dice %", 100), "dice_union_present": ("union Dice %", 100), "hd95_mm": ("HD95 mm", 1),
+METRICS = {"dice": ("Dice %", 100), "iou": ("IoU %", 100),
+           "dice_union_present": ("union Dice %", 100), "hd95_mm": ("HD95 mm", 1),
            "assd_mm": ("ASSD mm", 1), "conditional_wrong_level_percent": ("wrong level %", 1)}
 RULE_METRICS, DRIVER_SHARE = ("dice", "hd95_mm"), 50
 CASES = ("SPIDER_126", "SPIDER_170", "SPIDER_179", "SPIDER_186")
@@ -87,8 +88,9 @@ def check_protocol(runs):
             raise ValueError(f"{runs[seed]} was trained with seed {cfg['seed']}, given as {seed}")
         if cfg.get("reference_condition", "none") == "none":
             raise ValueError(f"{runs[seed]} reads no frozen A")
+        cfg.setdefault("reference_sampling", "random")  # historical configs omit random
     first = next(iter(configs.values()))
-    for key in (*keys, "labeled_cases"):
+    for key in (*keys, "labeled_cases", "reference_sampling"):
         if any(cfg.get(key) != first.get(key) for cfg in configs.values()):
             raise ValueError(f"{key} differs between the seeds")
 
@@ -132,6 +134,8 @@ def compute(runs, args):
     device, manifest = resolve_device(args.device), read_json(args.geometry_manifest)
     cells, notes, sources, dataset, records = {}, [], None, None, None
     for student, run in runs.items():
+        if args.only_student is not None and student != args.only_student:
+            continue
         checkpoint = run / f"{args.checkpoint}.pt"
         digest = file_hash(checkpoint)
         model, cfg, _ = load_model(checkpoint, device)
@@ -140,6 +144,8 @@ def compute(runs, args):
         if dataset is None:
             dataset, records = prepare_validation(cfg, split="valid")
             sources = load_sources(runs, dataset)
+        if cfg.reference_teacher_sha256 != sources[student].manifest["teacher_sha256"]:
+            raise ValueError(f"{checkpoint} and its own frozen A cache disagree")
         for name, source in sources.items():
             path = args.output_dir / "cells" / f"student{student}_A{name}.json"
             identity = dict(checkpoint_sha256=digest, source=source.manifest_hash, **scoring_metadata(manifest))
@@ -252,6 +258,7 @@ def main(argv=None):
     parser.add_argument("--study", type=study_argument, action="append", required=True, metavar="SEED=DIRECTORY")
     parser.add_argument("--group", default="pct10")
     parser.add_argument("--arm", default="JOINT-pos-TA")
+    parser.add_argument("--only-student", help="Compute one row. Rerun without this flag to combine cached rows.")
     parser.add_argument("--checkpoint", choices=("last", "best"), default="last")
     parser.add_argument("--cases", nargs="*", default=list(CASES))
     parser.add_argument("--geometry-manifest", type=Path, required=True)
@@ -261,13 +268,20 @@ def main(argv=None):
     studies = dict(args.study)
     if len(studies) != len(args.study) or len(studies) < 2:
         parser.error("give at least two different seeds")
+    if args.only_student is not None and args.only_student not in studies:
+        parser.error("--only-student must be one of the supplied study seeds")
     runs = {seed: study / args.group / args.arm for seed, study in studies.items()}
     for run in runs.values():
         if not (run / "result.json").is_file() or read_json(run / "result.json")["status"] != "completed":
             parser.error(f"{run} has not completed training")
     check_protocol(runs)
     cells, notes = compute(runs, args)
-    text = report(cells, list(runs), notes, args.cases)
+    if args.only_student is not None:
+        print(*notes, sep="\n")
+        return
+    protocol = (f"{args.group} / {args.arm} / {args.checkpoint}.pt / teacher1 / valid / {DEFAULT_UPSAMPLE}. "
+                "Student denotes the downstream training seed. Only the inference cache changes within a row.")
+    text = report(cells, list(runs), [protocol, *notes], args.cases)
     (args.output_dir / "report.md").write_text(text)
     print("\n" + text)
     print(f"Files: {args.output_dir}")

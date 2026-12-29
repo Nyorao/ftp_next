@@ -58,11 +58,15 @@ def test_cross_inference_end_to_end(tmp_path, monkeypatch, spider_data, two_cpu_
                             "--geometry-manifest", str(manifest)])
         command = ["--study", f"42={tmp_path / 's42'}", "--study", f"43={tmp_path / 's43'}", "--device", "cpu",
                    "--geometry-manifest", str(manifest), "--output-dir", str(tmp_path / "out"), "--cases", "SPIDER_003"]
+        cs.main([*command, "--only-student", "43"])
+        assert len(list((tmp_path / "out/cells").glob("student43_*.json"))) == 3
+        assert not (tmp_path / "out/report.md").exists()
         cs.main(command)
         text = (tmp_path / "out/report.md").read_text()
         assert "student 42 with its own A: identical to its saved scores" in text
         assert "student 43 with its own A: NOT compared" in text
         assert "## SPIDER_003" in text and "| Dice % | 42 | mean |" in text
+        assert "| IoU % | 42 |" in text
         cells = {p.name: json.loads(p.read_text()) for p in (tmp_path / "out/cells").iterdir()}
         assert len(cells) == 6 and len({c["identity"]["source"] for c in cells.values()}) == 3
         # A finished cell is reused, a tampered score file is noticed.

@@ -10,16 +10,17 @@ from test_smoke import CONFIG_DIR, prepare_assets, shrink, start_and_resume, wor
 MAIN = CONFIG_DIR / "reference_joint/seed42/JOINT-pos-TA.yaml"
 
 
-def test_random_is_default_and_keeps_old_configs_byte_identical():
-    cfg = load_config(MAIN)
-    assert cfg.reference_sampling == "random"
-    assert "reference_sampling" not in cfg.to_dict()
-    # Configs written before 2026-12-02 carried the key at "random"; they still load.
-    old = dict(cfg.to_dict(), reference_sampling="random")
-    assert ExperimentConfig.from_dict(old).validate().to_dict() == cfg.to_dict()
-    fixed = replace(cfg, reference_sampling="fixed").validate()
+@pytest.mark.parametrize("seed", [42, 43, 44])
+@pytest.mark.parametrize("arm", ["JOINT-pos-TA", "JOINT-pos", "KV-pos"])
+def test_case_protocols_are_fixed_and_old_configs_stay_random(seed, arm):
+    fixed = load_config(MAIN.parents[1] / f"seed{seed}/{arm}.yaml")
     assert fixed.to_dict()["reference_sampling"] == "fixed"
     assert ExperimentConfig.from_dict(fixed.to_dict()).validate() == fixed
+    old = fixed.to_dict()
+    old.pop("reference_sampling")
+    random = ExperimentConfig.from_dict(old).validate()
+    assert random.reference_sampling == "random" and random.to_dict() == old
+    assert ExperimentConfig.from_dict(dict(old, reference_sampling="random")) == random
 
 
 @pytest.mark.parametrize("change", [dict(reference_sampling="middle"),
@@ -41,7 +42,6 @@ def test_fixed_training_reads_the_selected_slice(workspace, monkeypatch):  # noq
     from levelkey.data.reference_cache import group_names, select_reference
     tmp, data = workspace
     cfg = prepare_assets(shrink(load_config(MAIN), data, tmp / "run"), tmp)
-    cfg = replace(cfg, reference_sampling="fixed").validate()
     start_and_resume(cfg, tmp, monkeypatch)
     manifest = json.loads((tmp / "cache/train/manifest.json").read_text())
     groups = group_names(list(manifest["slices"]))
@@ -68,7 +68,7 @@ def test_driver_copies_the_main_arm_and_only_fixes_the_reference(tmp_path):
     cache = tmp_path / "cache"
     cache.mkdir()
     write_json(cache / "receipt.json", dict(teacher_sha256=file_hash(teacher)))
-    base = replace(load_config(MAIN), reference_teacher=str(teacher), reference_cache=str(cache),
+    base = replace(load_config(MAIN), reference_sampling="random", reference_teacher=str(teacher), reference_cache=str(cache),
                    output_dir=str(tmp_path / "pct10/JOINT-pos-TA")).validate()
     (tmp_path / "pct10/configs").mkdir(parents=True)
     write_json(tmp_path / "pct10/configs/JOINT-pos-TA.json", base.to_dict())
@@ -77,6 +77,9 @@ def test_driver_copies_the_main_arm_and_only_fixes_the_reference(tmp_path):
     assert changed == {"reference_sampling", "output_dir"}
     assert cfg.output_dir.endswith("pct10/JOINT-pos-TA-K0") and config.is_file()
     driver.prepare(Namespace(study=tmp_path, budget=10))  # rerun with the same protocol
+    write_json(tmp_path / "pct10/configs/JOINT-pos-TA.json", replace(base, reference_sampling="fixed").to_dict())
+    with pytest.raises(ValueError, match="already uses fixed"):
+        driver.prepare(Namespace(study=tmp_path, budget=10))
     write_json(tmp_path / "pct10/configs/JOINT-pos-TA.json", replace(base, pseudo_anchor="none").to_dict())
     with pytest.raises(ValueError, match="main arm"):
         driver.prepare(Namespace(study=tmp_path, budget=10))
