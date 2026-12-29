@@ -463,17 +463,21 @@ def relabel(labels, refined_tissue, band, sampling, rule="nearest"):
     return out
 
 
-def refine_tissue(model, payload, labels, maps, images, sampling, device):
-    """Refined tissue [H, W] and the arm's edge band [H, W] (labels: arm argmax; maps: [4, H, W] on device)."""
-    settings = payload["settings"]
-    size = grid_size(labels.shape, sampling, settings["grid_mm"])
+def tissue_logits(model, payload, maps, images, sampling, device):
+    """Refined tissue logits [4, H, W] on the native grid (maps: [4, H, W] on device)."""
+    shape = tuple(maps.shape[1:])
+    size = grid_size(shape, sampling, payload["settings"]["grid_mm"])
     stack = torch.from_numpy(np.stack([normalise(i) for i in images])).to(device)
     coarse = resample(maps / maps.sum(0, keepdim=True).clamp_min(1e-6), size)
     coarse = coarse / coarse.sum(0, keepdim=True).clamp_min(1e-6)
     delta = model(resample(stack, size)[None], coarse[None])[0]
-    logits = torch.log(maps.clamp_min(1e-4)) + resample(delta, labels.shape)
-    refined = logits.argmax(0).cpu().numpy()
-    return refined, edge_band(FAMILY[labels], sampling, settings["band_mm"])
+    return torch.log(maps.clamp_min(1e-4)) + resample(delta, shape)
+
+
+def refine_tissue(model, payload, labels, maps, images, sampling, device):
+    """Refined tissue [H, W] and the arm's edge band [H, W] (labels: arm argmax; maps: [4, H, W] on device)."""
+    refined = tissue_logits(model, payload, maps, images, sampling, device).argmax(0).cpu().numpy()
+    return refined, edge_band(FAMILY[labels], sampling, payload["settings"]["band_mm"])
 
 
 def refine_slice(model, payload, labels, maps, images, sampling, device, rule="nearest"):
