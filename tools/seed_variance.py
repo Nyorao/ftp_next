@@ -11,7 +11,9 @@ Reads <study>/evaluation/<checkpoint>_valid_offset_linear/<group>/<arm>/results.
 run's valid_step_*.json. An arm that a seed lacks is reported and left out for that seed;
 differences between two arms use their common seeds only.
 
-report.md holds five tables:
+--split test reads the scores of score.py --split test instead (one look, design fixed before).
+
+report.md holds six tables:
 
 1. Scores of every seed, mean, sample SD (n - 1), SD ratio to MT and the one-sided F-test p
    (normal, independent seeds). With three seeds the F test needs an SD ratio above 4.4 for
@@ -30,8 +32,12 @@ report.md holds five tables:
    most half of the base's in both Dice and HD95, and a mean Dice at most 0.3 points lower.
    Two arms with the same true spread and independent seeds pass the SD half for one metric
    in 20 % of the cases, so passing is support, not proof.
+6. The same differences case by case. Every case is first averaged over the common seeds; the
+   bootstrap interval then resamples cases with these seeds held fixed, the t interval uses the
+   seed means only (n = seeds). A claim about new patients needs the first, one about new
+   seeds the second.
 
-Limits: valid cases only, seeds are few, and a case share says where the spread appears, not
+Limits: valid cases are also used to choose designs, seeds are few, and a case share says where the spread appears, not
 what causes it. Every seed has its own frozen A, so the spread of JOINT-pos-TA includes A's.
 """
 import argparse
@@ -40,12 +46,13 @@ import json
 from pathlib import Path
 
 import numpy as np
-from scipy.stats import f as f_distribution
+from scipy.stats import f as f_distribution, t as t_distribution
 
 METRICS = {"dice": ("Dice %", 100), "iou": ("IoU %", 100), "dice_union_present": ("union Dice %", 100),
            "hd95_mm": ("HD95 mm", 1), "assd_mm": ("ASSD mm", 1),
-           "conditional_wrong_level_percent": ("wrong level %", 1)}
+           "conditional_wrong_level_percent": ("wrong level %", 1), "catastrophic_cases": ("cases > 5% wrong", 1)}
 SPLIT_METRICS = ("dice", "hd95_mm")
+CASE_METRICS = tuple(m for m in METRICS if m != "catastrophic_cases")
 MAX_SD_RATIO, MAX_DICE_LOSS = 0.5, 0.3
 
 
@@ -57,12 +64,12 @@ def sd(values):
     return float(np.std(values, ddof=1)) if len(values) > 1 else float("nan")
 
 
-def load(studies, group, arms, checkpoint):
+def load(studies, group, arms, checkpoint, split="valid"):
     """{arm: {seed: results.json}} plus notes on what is missing."""
     runs, notes = {arm: {} for arm in arms}, []
     for seed, study in studies.items():
         for arm in arms:
-            directory = study / "evaluation" / f"{checkpoint}_valid_offset_linear"
+            directory = study / "evaluation" / f"{checkpoint}_{split}_offset_linear"
             # score.py appends _teacher1 when older student scores occupy the plain directory.
             renamed = directory.with_name(directory.name + "_teacher1")
             path = (renamed if renamed.is_dir() else directory) / group / arm / "results.json"
@@ -71,8 +78,8 @@ def load(studies, group, arms, checkpoint):
                 continue
             result = read(path)
             if (result["checkpoint_kind"] != checkpoint or result.get("upsample") != "offset_linear"
-                    or result["network"] != "teacher1"):
-                raise ValueError(f"{path}: other checkpoint, network or upsampling method")
+                    or result["network"] != "teacher1" or result.get("split", "valid") != split):
+                raise ValueError(f"{path}: other checkpoint, split, network or upsampling method")
             recorded = result.get("comparison_protocol", {}).get("seed")
             if recorded is not None and str(recorded) != seed:
                 raise ValueError(f"{path}: trained with seed {recorded}, given as {seed}")
@@ -81,7 +88,7 @@ def load(studies, group, arms, checkpoint):
     cases = {tuple(sorted(r["case"] for r in result["per_case"]))
              for by_seed in runs.values() for result in by_seed.values()}
     if len(cases) != 1:
-        raise ValueError("No scores found" if not cases else "Validation cases differ between the runs")
+        raise ValueError("No scores found" if not cases else "Scored cases differ between the runs")
     protocols = {json.dumps({k: v for k, v in result["comparison_protocol"].items() if k in ("labelnum", "split_sha256")},
                             sort_keys=True)
                  for by_seed in runs.values() for result in by_seed.values() if "comparison_protocol" in result}
@@ -91,7 +98,7 @@ def load(studies, group, arms, checkpoint):
 
 
 def overall(result, metric):
-    value = result["overall"][metric]
+    value = result["overall"].get(metric)
     return None if value is None else METRICS[metric][1] * value
 
 
@@ -152,6 +159,28 @@ def verdict(base, candidate):
     text += f", mean Dice {-loss:+.2f}"
     passed = all(r <= MAX_SD_RATIO for r in ratios.values()) and loss <= MAX_DICE_LOSS
     return ("spread reduced: " if passed else "NOT shown to reduce the spread: ") + text
+
+
+def bootstrap(values, draws=10000, seed=0):
+    """Same resampling as levelkey.evaluation.scoring.bootstrap; copied so that the tool needs no torch."""
+    values, rng = np.asarray(values, dtype=float), np.random.default_rng(seed)
+    means = values[rng.integers(0, len(values), (draws, len(values)))].mean(1)
+    return np.percentile(means, [2.5, 97.5])
+
+
+def paired_cases(first, second, metric):
+    """Case differences first - second averaged over the common seeds; seeds: {seed: results.json}."""
+    common = [s for s in first if s in second]
+    a, names, dropped = case_matrix({s: first[s] for s in common}, metric)
+    b, other, more = case_matrix({s: second[s] for s in common}, metric)
+    keep = [n for n in names if n in other]
+    delta = a[:, [names.index(n) for n in keep]] - b[:, [other.index(n) for n in keep]]
+    seed_means = delta.mean(1)
+    half = (float(t_distribution.ppf(0.975, len(common) - 1)) * sd(seed_means) / len(common) ** 0.5
+            if len(common) > 1 else float("nan"))
+    return dict(cases=keep, delta=delta.mean(0), dropped=sorted(set(dropped + more)), seeds=common,
+                mean=float(seed_means.mean()), over_cases=bootstrap(delta.mean(0)),
+                over_seeds=(float(seed_means.mean() - half), float(seed_means.mean() + half)))
 
 
 def number(value, digits=2, sign=False):
@@ -228,7 +257,8 @@ def report(runs, notes, studies, group, reference, base, candidate, top):
 
     lines += ["## 5. Differences within a seed", ""]
     rows = []
-    for first, second in ((base, reference), (candidate, base)):
+    pairs_of_arms = ((base, reference), (candidate, reference), (candidate, base))
+    for first, second in pairs_of_arms:
         common = [s for s in seeds if s in runs.get(first, {}) and s in runs.get(second, {})]
         if not common:
             continue
@@ -239,6 +269,27 @@ def report(runs, notes, studies, group, reference, base, candidate, top):
             rows.append([f"{first} - {second}", METRICS[metric][0], *(number(values.get(s), sign=True) for s in seeds),
                          number(np.mean(known) if known else None, sign=True), number(sd(known))])
     lines += table(["difference", "metric", *(f"seed {s}" for s in seeds), "mean", "SD"], rows)
+    paired, moved = [], []
+    for first, second in pairs_of_arms:
+        if not set(runs.get(first, {})) & set(runs.get(second, {})):
+            continue
+        for metric in CASE_METRICS:
+            result = paired_cases(runs[first], runs[second], metric)
+            interval = lambda pair: f"[{number(pair[0], sign=True)}, {number(pair[1], sign=True)}]"
+            order = np.argsort(-np.abs(result["delta"]))
+            paired.append([f"{first} - {second}", METRICS[metric][0], number(result["mean"], sign=True),
+                           interval(result["over_cases"]), interval(result["over_seeds"]),
+                           f"{(result['delta'] > 0).sum()}/{(result['delta'] < 0).sum()}",
+                           number(np.median(result["delta"]), sign=True), str(len(result["cases"])),
+                           ", ".join(result["dropped"]) or "-"])
+            if metric in SPLIT_METRICS:
+                moved.append([f"{first} - {second}", METRICS[metric][0],
+                              "; ".join(f"{result['cases'][i]} {number(result['delta'][i], sign=True)}"
+                                        for i in order[:top + 2])])
+    lines += ["## 6. Paired over cases, averaged over the common seeds", ""]
+    lines += table(["difference", "metric", "mean", "95% over cases", "95% over seeds (t)", "cases up/down",
+                    "median case", "cases", "left out (undefined)"], paired)
+    lines += table(["difference", "metric", "largest case differences"], moved)
     common = [s for s in seeds if s in runs.get(candidate, {}) and s in runs.get(base, {})]
     if common:
         picked = [{m: [overall(runs[arm][s], m) for s in common] for m in SPLIT_METRICS} for arm in (base, candidate)]
@@ -262,13 +313,14 @@ def main():
     parser.add_argument("--base", default="JOINT-pos-TA")
     parser.add_argument("--candidate", default="JOINT-pos-TA-K0")
     parser.add_argument("--checkpoint", choices=("last", "best"), default="last")
+    parser.add_argument("--split", choices=("valid", "test"), default="valid")
     parser.add_argument("--top", type=int, default=4, help="cases listed per arm in table 2")
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     studies = dict(args.study)
     if len(studies) != len(args.study) or len(set(studies.values())) != len(studies):
         parser.error("every seed needs its own --study directory")
-    runs, notes = load(studies, args.group, args.arms, args.checkpoint)
+    runs, notes = load(studies, args.group, args.arms, args.checkpoint, args.split)
     text, rows = report(runs, notes, studies, args.group, args.reference, args.base, args.candidate, args.top)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / "report.md").write_text(text)

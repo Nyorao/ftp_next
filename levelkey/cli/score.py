@@ -1,4 +1,4 @@
-"""Score finished runs on native validation volumes (overlap, surface, detection, numbering).
+"""Score finished runs on native validation (or test) volumes (overlap, surface, detection, numbering).
 
     python scripts/score.py --output-dir outputs/jointpos_mt_long_200e_seed42                    # last.pt
     python scripts/score.py --output-dir outputs/jointpos_mt_long_200e_seed42 --checkpoint best  # valid-selected
@@ -26,7 +26,12 @@ same network-grid round trip: the best any perfect network output can score), an
 overall.csv, per_group.csv, per_class.csv, per_case.csv, paired.csv, policy.json.
 Student scores use a separate directory with suffix _student1. Cache hits also require
 matching network, validation geometry, scoring protocol and requested prediction files.
-Valid split only; ``--checkpoint best`` was chosen on these same 21 cases.
+``--checkpoint best`` was chosen on these same 21 valid cases.
+
+``--split test`` scores the independent test cases with identical metrics, into
+``<checkpoint>_test[_offset_linear]/``. Use it only on explicit request and with a design already
+fixed on valid. Without a cache/test folder the reference probabilities come from the run's own
+frozen A in memory, one case at a time, and are never written to the training cache.
 """
 import argparse
 import csv
@@ -63,24 +68,25 @@ def comparison_protocol(run):
             "split_sha256": _digest({key: sorted(split[key]) for key in SPLIT_FIELDS})}
 
 
-def scoring_metadata(manifest):
+def scoring_metadata(manifest, split="valid"):
     # Ignore unrelated train/test rows and absolute paths after a dataset remount.
     rows = [{key: row.get(key) for key in ("case", "verified_geometry", "converted_image_array_sha256",
                                            "metadata_fields_requiring_correction")}
-            for row in manifest["records"] if row["split"] == "valid"]
-    return {"score_version": SCORE_VERSION, "validation_geometry_sha256": _digest(sorted(rows, key=lambda r: r["case"]))}
+            for row in manifest["records"] if row["split"] == split]
+    key = "validation_geometry_sha256" if split == "valid" else f"{split}_geometry_sha256"
+    return {"score_version": SCORE_VERSION, key: _digest(sorted(rows, key=lambda r: r["case"]))}
 
 
-def check_scoring_metadata(path, result, manifest, upsample):
-    if result.get("split") != "valid" or result.get("upsample", "nearest") != upsample:
+def check_scoring_metadata(path, result, manifest, upsample, split="valid"):
+    if result.get("split") != split or result.get("upsample", "nearest") != upsample:
         raise ValueError(f"{path}: incompatible split or upsampling method")
-    metadata = scoring_metadata(manifest)
+    metadata = scoring_metadata(manifest, split)
     if "score_version" in result:
         if any(result.get(key) != value for key, value in metadata.items()):
-            raise ValueError(f"{path}: scoring version or validation geometry changed")
+            raise ValueError(f"{path}: scoring version or {'validation' if split == 'valid' else split} geometry changed")
     else:
         # Historical runs and refiners did not record a geometry digest.
-        valid = {r["case"]: r["verified_geometry"] for r in manifest["records"] if r["split"] == "valid"}
+        valid = {r["case"]: r["verified_geometry"] for r in manifest["records"] if r["split"] == split}
         for case in result["cases"]:
             geometry = valid.get(case["case"])
             if geometry is None or ("spacing_zyx_mm" in case and
@@ -95,9 +101,9 @@ def check_scoring_metadata(path, result, manifest, upsample):
             raise ValueError(f"{path}: scoring policy changed ({key})")
 
 
-def evaluation_directory(study, checkpoint, upsample, network):
+def evaluation_directory(study, checkpoint, upsample, network, split="valid"):
     suffix = "" if upsample == "nearest" else f"_{upsample}"
-    directory = study / "evaluation" / f"{checkpoint}_valid{suffix}"
+    directory = study / "evaluation" / f"{checkpoint}_{split}{suffix}"
     if network == "student1":
         return directory.with_name(directory.name + "_student1")
     # Preserve any legacy student scores that occupied the unsuffixed directory.
@@ -117,6 +123,28 @@ def _predictions_complete(directory, result):
 
 
 # ------------------------------------------------------------- inference ---
+
+class OnlineReference:
+    """The frozen A of a run as an in-memory reference cache that holds one case (test split only)."""
+
+    def __init__(self, dataset, indices, device, batch_size):
+        from levelkey.inference.reference import load_frozen_source
+        self.source, _ = load_frozen_source(dataset.test_source[0], device, dataset.test_source[1])
+        self.dataset, self.indices, self.device, self.batch_size = dataset, indices, device, batch_size
+        self.selected, self.probabilities = {}, {}
+
+    def load(self, record):
+        from levelkey.data.reference_cache import probability_statistics, select_reference
+        from levelkey.inference.reference import source_probabilities
+        names = record["slice_names"]
+        values = source_probabilities(self.source, len(names), lambda i: self.dataset.read_image(self.indices[names[i]]),
+                                      self.device, self.batch_size)
+        self.probabilities = dict(zip(names, values, strict=True))
+        self.selected = {record["case"]: select_reference([probability_statistics(v) for v in values])}
+
+    def read(self, name):
+        return self.probabilities[name]
+
 
 def _network_outputs(model, dataset, indices, record, device, network, batch_size):
     """Yield (scores [C,h,w], transposed native shape, scores_are_logits) per slice, in order.
@@ -193,9 +221,10 @@ def ceiling_case(dataset, record, image_size, upsample=DEFAULT_UPSAMPLE):
 
 def verified_spacing(record, manifest, target_image):
     """zyx spacing from the verified manifest; header must agree unless the manifest corrects it."""
-    rows = [r for r in manifest["records"] if r["case"] == record["case"] and r["split"] == "valid"]
+    split = record.get("split", "valid")
+    rows = [r for r in manifest["records"] if r["case"] == record["case"] and r["split"] == split]
     if len(rows) != 1:
-        raise ValueError(f"{record['case']}: need exactly one valid record in the geometry manifest")
+        raise ValueError(f"{record['case']}: need exactly one {split} record in the geometry manifest")
     geometry, row = rows[0]["verified_geometry"], rows[0]
     if list(target_image.GetSize()) != geometry["size_xyz"]:
         raise ValueError(f"{record['case']}: label size differs from the verified geometry")
@@ -206,7 +235,7 @@ def verified_spacing(record, manifest, target_image):
 
 
 def score_run(run, checkpoint_name, network, device, manifest, target_dir, save_predictions, ceiling_dir,
-              upsample=DEFAULT_UPSAMPLE):
+              upsample=DEFAULT_UPSAMPLE, split="valid"):
     import torch
     from levelkey.training.engine import load_model
     from levelkey.utils import seed_everything
@@ -222,16 +251,18 @@ def score_run(run, checkpoint_name, network, device, manifest, target_dir, save_
     protocol = comparison_protocol(run)
     ceiling_path = ceiling_dir / "results.json"
     if ceiling_path.exists():
-        check_scoring_metadata(ceiling_path, read_json(ceiling_path), manifest, upsample)
+        check_scoring_metadata(ceiling_path, read_json(ceiling_path), manifest, upsample, split)
     if results_path.exists():
         previous = read_json(results_path)
         if (previous["checkpoint_sha256"] != digest or previous["checkpoint_kind"] != checkpoint_name
                 or previous["network"] != network or previous.get("comparison_protocol", protocol) != protocol):
             raise FileExistsError(f"{results_path} scores a different checkpoint, network or data split")
-        check_scoring_metadata(results_path, previous, manifest, upsample)
+        check_scoring_metadata(results_path, previous, manifest, upsample, split)
         cases = [c["case"] for c in previous["cases"]]
-        if sorted(cases) != sorted(read_json(run / "split.json")["validation_cases"]):
-            raise ValueError(f"{results_path}: cached validation cases differ from training")
+        inventory = read_json(run / "split.json")
+        expected = inventory["validation_cases"] if split == "valid" else inventory["split_cases"][split]
+        if sorted(cases) != sorted(expected):
+            raise ValueError(f"{results_path}: cached {split} cases differ from the run's split.json")
         missing = save_predictions and not _predictions_complete(target_dir, previous)
         if not missing and ceiling_path.exists():
             print(f"skip {run} (already scored)", flush=True)
@@ -239,10 +270,12 @@ def score_run(run, checkpoint_name, network, device, manifest, target_dir, save_
     model, cfg, payload = load_model(checkpoint, device)
     step = payload["step"]
     seed_everything(cfg)
-    dataset, records = prepare_validation(cfg, split="valid")
+    dataset, records = prepare_validation(cfg, split=split)
     training = run / f"valid_step_{step}.json"
     recorded, logged = None, None
-    if training.exists():
+    if split != "valid":
+        print(f"{split} split: training kept no counts to cross-check", flush=True)
+    elif training.exists():
         log = json.loads(training.read_text())
         recorded = {c["case"]: c["classes"] for c in log[network]["cases"]}
         logged = check_method(recorded_upsample(log, network))
@@ -252,6 +285,9 @@ def score_run(run, checkpoint_name, network, device, manifest, target_dir, save_
         print(f"WARNING {training} missing: Dice/IoU not cross-checked", flush=True)
     steps_per_epoch = json.loads((run / "split.json").read_text())["steps_per_epoch"]
     indices = {name: index for index, name in enumerate(dataset.names)}
+    online = None
+    if hasattr(dataset, "test_source"):
+        online = dataset.reference_cache = OnlineReference(dataset, indices, device, cfg.eval_batch_size)
     ceiling = None if ceiling_path.exists() else []
     cases = []
     model.eval()
@@ -262,6 +298,8 @@ def score_run(run, checkpoint_name, network, device, manifest, target_dir, save_
             if list(target.shape) != list(record["array_shape_zyx"]):
                 raise ValueError(f"{record['case']}: reference changed since the audit")
             spacing, geometry = verified_spacing(record, manifest, image)
+            if online is not None:
+                online.load(record)
             volumes = predict_case(model, dataset, indices, record, device, network, cfg.eval_batch_size,
                                    (upsample,) + ((logged,) if logged else ()))
             prediction = volumes[upsample]
@@ -294,15 +332,15 @@ def score_run(run, checkpoint_name, network, device, manifest, target_dir, save_
             print(f"{run.name} {record['case']} {number}/{len(records)}", flush=True)
     if ceiling is not None:
         write_json(ceiling_path, {
-            **scoring_metadata(manifest),
-            "image_size": cfg.image_size, "split": "valid", "upsample": upsample, "policy": policy(upsample),
+            **scoring_metadata(manifest, split),
+            "image_size": cfg.image_size, "split": split, "upsample": upsample, "policy": policy(upsample),
             "meaning": "reference labels -> torch nearest to the network grid -> back with "
                        f"{upsample}; the score of a perfect network-grid prediction under this protocol",
             **aggregate(ceiling), "cases": [{**c, "confusion": c["confusion"].tolist()} for c in ceiling]})
-    result = {**scoring_metadata(manifest), "comparison_protocol": protocol,
+    result = {**scoring_metadata(manifest, split), "comparison_protocol": protocol,
               "run": str(run), "checkpoint": str(checkpoint), "checkpoint_sha256": digest,
               "checkpoint_kind": checkpoint_name, "step": step, "epoch": step / steps_per_epoch,
-              "max_steps": cfg.max_steps, "network": network, "split": "valid",
+              "max_steps": cfg.max_steps, "network": network, "split": split,
               "valid_selected": checkpoint_name == "best", "image_size": cfg.image_size,
               "slice_context": cfg.slice_context, "reference_condition": cfg.reference_condition,
               "counts_match_training_validation": recorded is not None,
@@ -395,6 +433,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output-dir", type=Path, required=True, help="study directory with the runs")
     parser.add_argument("--checkpoint", choices=("last", "best"), default="last")
+    parser.add_argument("--split", choices=("valid", "test"), default="valid",
+                        help="test only on explicit request, for a design already fixed on valid")
     parser.add_argument("--runs", nargs="+", help="run directories relative to --output-dir (default: all)")
     parser.add_argument("--network", choices=("teacher1", "student1"), help="default: the run's primary network")
     parser.add_argument("--device", default="auto")
@@ -419,7 +459,7 @@ def main(argv=None):
 
 
 def _score_network(args, output_dir, runs, network, device, manifest):
-    evaluation = evaluation_directory(output_dir, args.checkpoint, args.upsample, network)
+    evaluation = evaluation_directory(output_dir, args.checkpoint, args.upsample, network, args.split)
     scored = {}
     for run in runs:
         relative = run.relative_to(output_dir)
@@ -430,7 +470,7 @@ def _score_network(args, output_dir, runs, network, device, manifest):
         image_size = json.loads((run / "config.json").read_text())["image_size"]
         scored[(group, arm)] = score_run(run, args.checkpoint, network, device, manifest,
                                          evaluation / relative, not args.no_predictions,
-                                         evaluation / f"ceiling_{image_size}", args.upsample)
+                                         evaluation / f"ceiling_{image_size}", args.upsample, args.split)
     # Tables cover every run scored so far for this checkpoint, not only this invocation's --runs.
     for path in sorted(evaluation.rglob("results.json")):
         relative = path.parent.relative_to(evaluation)
@@ -438,7 +478,7 @@ def _score_network(args, output_dir, runs, network, device, manifest):
         if (group, relative.name) in scored:
             continue
         result = read_json(path)
-        check_scoring_metadata(path, result, manifest, args.upsample)
+        check_scoring_metadata(path, result, manifest, args.upsample, args.split)
         if relative.parts[0].startswith("ceiling_"):
             continue
         if result["network"] != network or result["checkpoint_kind"] != args.checkpoint:
@@ -455,7 +495,8 @@ def _score_network(args, output_dir, runs, network, device, manifest):
     summarize(evaluation, scored, args.upsample)
     print_overall(scored, evaluation)
     if args.checkpoint == "best":
-        print("\nNOTE: best.pt was selected on these validation cases; report it as optimistic.")
+        print("\nNOTE: best.pt was selected on " + ("these validation cases; report it as optimistic."
+                                                   if args.split == "valid" else "the validation cases."))
     print(f"\nTables: {evaluation}")
 
 

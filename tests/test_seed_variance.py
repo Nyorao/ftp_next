@@ -14,19 +14,19 @@ from tools import seed_variance as sv  # noqa: E402
 CASES = ("SPIDER_001", "SPIDER_126", "SPIDER_160")
 
 
-def write_scores(study, arm, seed, dice, hd95, budget=344):
+def write_scores(study, arm, seed, dice, hd95, budget=344, split="valid"):
     """dice (0..1) and hd95 (mm) per case; one structure carries the case value."""
     metrics = lambda d, h: dict(dice=d, iou=d, dice_union_present=d, hd95_mm=h, assd_mm=h,
                                 conditional_wrong_level_percent=0.)
     rows = [dict(case=c, **metrics(d, h)) for c, d, h in zip(CASES, dice, hd95)]
     known = [h for h in hd95 if h is not None]
-    result = dict(checkpoint_kind="last", upsample="offset_linear", network="teacher1",
+    result = dict(checkpoint_kind="last", split=split, upsample="offset_linear", network="teacher1",
                   comparison_protocol=dict(seed=seed, labelnum=budget, split_sha256="x", root_path=f"/{seed}"),
                   overall=metrics(float(np.mean(dice)), float(np.mean(known))), per_case=rows,
                   cases=[dict(case=c, classes=[dict(class_name="L5", dice=d, hd95_mm=h),
                                                dict(class_name="canal", dice=.9, hd95_mm=1.)])
                          for c, d, h in zip(CASES, dice, hd95)])
-    path = study / "evaluation/last_valid_offset_linear/pct10" / arm
+    path = study / f"evaluation/last_{split}_offset_linear/pct10" / arm
     path.mkdir(parents=True)
     (path / "results.json").write_text(json.dumps(result))
 
@@ -107,3 +107,25 @@ def test_undefined_distance_drops_the_case_from_the_split(tmp_path):
     run = run_tool(tmp_path)
     assert run.returncode == 0, run.stderr
     assert "JOINT-pos-TA-K0, HD95 mm: left out, undefined in a seed: SPIDER_160" in run.stdout
+
+
+def test_paired_cases_average_seeds_before_resampling(tmp_path):
+    build(tmp_path)
+    runs, _ = sv.load({str(s): tmp_path / f"s{s}" for s in (42, 43, 44)}, "pct10",
+                      ["JOINT-pos-TA", "JOINT-pos-TA-K0"], "last")
+    result = sv.paired_cases(runs["JOINT-pos-TA-K0"], runs["JOINT-pos-TA"], "dice")
+    # Only SPIDER_126 moves: K0 84 / 85 / 86 against 90 / 60 / 87.
+    assert result["cases"] == list(CASES) and result["delta"] == pytest.approx([0, 6, 0])
+    assert result["mean"] == pytest.approx(2) and result["over_cases"] == pytest.approx([0, 6])
+    # Seed means -2 / 8.333 / -0.333: SD 5.55, t(2) = 4.303.
+    assert result["over_seeds"] == pytest.approx((2 - 13.78, 2 + 13.78), abs=0.02)
+
+
+def test_split_test_reads_its_own_directory(tmp_path):
+    build(tmp_path)
+    assert run_tool(tmp_path, "--split", "test").returncode
+    for seed in (42, 43, 44):
+        write_scores(tmp_path / f"s{seed}", "MT", seed, (.5, .6, .7), (1., 2., 3.), split="test")
+    run = run_tool(tmp_path, "--split", "test")
+    assert run.returncode == 0, run.stderr
+    assert "| Dice % | MT | 60.00 | 60.00 | 60.00 |" in run.stdout and "| Dice % | JOINT" not in run.stdout
