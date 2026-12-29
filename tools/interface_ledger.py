@@ -35,6 +35,13 @@ Check 2, headroom. Every pixel the refiner changed is taken or refused with the 
              bound for a selector whose only knowledge is a relation between two structures.
   no_disc_growth   refuses all background -> disc edits. Needs no GT: a baseline.
 
+Supplement, added 2026-12-29 after check 1 had been read on K0 (it decides nothing). Check 1 showed that
+the GT disc outline touches a vertebra along 0.6% of its length, so the relation "background separates
+disc and vertebra" holds almost everywhere and needs no query. The report therefore adds how much of
+the predicted disc outline touches a vertebra, and a rule without GT, text or training: predicted disc
+pixels that share an edge with a predicted vertebra pixel become background (one native pixel, disc
+side only). A relation query has to beat this rule.
+
 CRITERIA and decide() were written before any real result; do not edit them after seeing one.
 Limits: the places come from the GT, a real query would have to find them. The 21 valid cases were
 used for earlier choices (and for best.pt). Passing shows room, not that a query can use it.
@@ -242,6 +249,30 @@ def select(base, refined, target, weight, axis, spacing, gap_mm):
     return {name: np.where(take[name], refined, base) for name in SELECTORS}, counts
 
 
+# -------------------------------------------------------------- supplement ---
+
+def open_gap(volume, axis):
+    """Predicted disc pixels that share an in-plane edge with a predicted vertebra pixel -> background."""
+    tissue = np.moveaxis(FAMILY[volume], axis, 0)
+    vertebra = tissue == 1
+    beside = np.zeros_like(vertebra)
+    beside[:, 1:] |= vertebra[:, :-1]
+    beside[:, :-1] |= vertebra[:, 1:]
+    beside[:, :, 1:] |= vertebra[:, :, :-1]
+    beside[:, :, :-1] |= vertebra[:, :, 1:]
+    out = volume.copy()
+    out[np.moveaxis((tissue == DISC) & beside, 0, axis)] = 0
+    return out
+
+
+def disc_outline(volume, axis, spacing):
+    """Length (mm) of the disc outline against background, vertebra and canal."""
+    sampling = tuple(float(s) for i, s in enumerate(spacing) if i != axis)
+    tissue = FAMILY[volume]
+    return np.array([sum(bs.pair_perimeter_mm(np.take(tissue, k, axis=axis), DISC, t, sampling)
+                         for k in range(volume.shape[axis])) for t in (0, 1, 2)])
+
+
 # ------------------------------------------------------------------ decision ---
 
 def bootstrap_ratio(top, bottom, draws=10000, seed=0):
@@ -349,12 +380,16 @@ def run(studies, budget, arm, refined, checkpoint, geometry_manifest):
                 ed.check_counts(case, loaded[kind], target, rows)
             volumes[seed] = loaded["base"]
             row = entry["seeds"][seed] = {"dice": {"base": bs.main_dice(loaded["base"], target)}}
+            row["outline"] = {kind: disc_outline(volume, axis, spacing) for kind, volume in loaded.items()}
+            for kind, volume in loaded.items():
+                row["dice"][f"{kind}_gap"] = bs.main_dice(open_gap(volume, axis), target)
             if refined:
                 chosen, counts = select(loaded["base"], loaded["refined"], target,
                                         bs.case_weights(loaded["base"], target), axis, spacing, CRITERIA["gap_mm"])
                 row["dice"]["refined"] = bs.main_dice(loaded["refined"], target)
                 row["dice"].update({name: bs.main_dice(v, target) for name, v in chosen.items()})
                 row["edits"] = counts
+        entry["ceiling_outline"] = disc_outline(volumes["ceiling"], axis, spacing)
         entry["points"], entry["geometry"] = ledger(volumes, target, axis, spacing)
         cases[case] = entry
         print(f"{case}: {len(names)} slices", flush=True)
@@ -390,6 +425,21 @@ def summarise(cases, seeds, has_refined):
            "outline": sum(c["geometry"]["outline"] for c in cases.values()),
            "into": own_points(cases, seeds, "into").mean(1), "strip_any": own_points(cases, seeds, "strip").mean(1),
            "place_case": place.mean(0)[:, primary]}
+    kinds = ("base", "refined") if has_refined else ("base",)
+
+    def touching(lengths):
+        total = np.sum(lengths, axis=0)
+        return float(total[1] / max(total.sum(), 1e-9))
+    out["touch"] = {"ceiling": touching([c["ceiling_outline"] for c in cases.values()]),
+                    **{k: [touching([c["seeds"][s]["outline"][k] for c in cases.values()]) for s in seeds] for k in kinds}}
+    out["gap_rule"] = {}
+    for kind in kinds:
+        diff = np.array([[c["seeds"][s]["dice"][f"{kind}_gap"] - c["seeds"][s]["dice"][kind] for c in cases.values()]
+                         for s in seeds])
+        per_case = diff.mean(0)
+        out["gap_rule"][kind] = {"mean": float(diff.mean()), "by_seed": diff.mean(1).tolist(),
+                                 "better": int((per_case > 0).sum()), "worse": int((per_case < 0).sum()),
+                                 "ci": bootstrap(per_case) if len(per_case) > 1 else None}
     selection = relation = None
     if has_refined:
         dice = {k: np.array([[c["seeds"][s]["dice"][k] for c in cases.values()] for s in seeds])
@@ -474,6 +524,18 @@ def report(s, seeds, arm, refined, checkpoint, cases):
                   "包括终板和角落。", "",
                   "| 种子 | 改对 | 改错 | 错像素改成背景 | 错像素改成另一类（不接受） |", "|---|---:|---:|---:|---:|"]
         lines += [f"| {seed} | " + " | ".join(str(int(v)) for v in row) + " |" for seed, row in zip(seeds, s["edits"])]
+    names = {"base": "不细化", "refined": "现有细化"}
+    order = "seed " + " / ".join(seeds)
+    lines += ["", "## 补充：不用文本的“留缝”规则（看过检查 1 后才加，不参与判定）", "",
+              "预测里与椎骨共边的椎间盘像素一律改成背景，不用真值，不训练。关系查询必须胜过它。", "",
+              f"椎间盘轮廓直接接椎骨的比例：真值 {percent(outline[1])}，224 往返上限 {percent(s['touch']['ceiling'])}。", "",
+              f"| 输入 | 接椎骨的比例（{order}） | 规则带来的 Dice 变化（{order}） | 平均 [95% 区间] | 变好/变差病例 |",
+              "|---|---|---|---|---|"]
+    for kind, rule in s["gap_rule"].items():
+        lines.append(f"| {names[kind]} | " + " / ".join(percent(v) for v in s["touch"][kind]) + " | "
+                     + " / ".join(number(v, sign=True) for v in rule["by_seed"])
+                     + f" | {number(rule['mean'], sign=True)}{interval(rule['ci'], lambda v: number(v, sign=True))} | "
+                     f"{rule['better']}/{rule['worse']} |")
     lines += ["", "## 每例", "", "| 病例 | 窄带损失 | “背景判成椎间盘”合计 |"
               + (" 完美选择相对细化 | 相邻处选择相对细化 |" if refined else ""),
               "|---|---:|---:|" + ("---:|---:|" if refined else "")]

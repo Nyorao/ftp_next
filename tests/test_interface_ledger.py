@@ -166,6 +166,21 @@ def test_perfect_is_never_below_the_other_selectors_on_random_edits():
         assert counts.sum() == (base != refined).sum()
 
 
+def test_gap_rule_only_moves_disc_pixels_beside_a_vertebra():
+    target = phantom()
+    assert np.array_equal(il.open_gap(target, 2), target)
+    prediction = target.copy()
+    prediction[27, 10:30] = 11                    # closes the upper strip
+    prediction[30:32, 30:32] = 11                 # reaches the canal: another relation, left alone
+    expected = prediction.copy()
+    expected[27, 10:30] = 0
+    assert np.array_equal(il.open_gap(prediction, 2), expected)
+    first = np.moveaxis(prediction, 2, 0)
+    assert np.array_equal(il.open_gap(first, 0), np.moveaxis(expected, 2, 0))
+    outline = il.disc_outline(prediction, 2, SPACING)
+    assert outline[1] == 3 * 20 and outline[2] == 3 * 2
+
+
 def test_verdicts():
     assert il.decide((0.30, [0.40, 0.30, 0.20])) == {"strip": "stop"}
     assert il.decide((0.40, [0.50, 0.40, 0.30]))["strip"] == "unclear"
@@ -228,8 +243,14 @@ def test_command_reads_saved_scores(tmp_path, capsys):
     assert summary["headroom"]["perfect"]["mean"] > summary["headroom"]["relation"]["mean"] > 0
     direct, _ = il.ledger({"arm": base}, target, 2, SPACING)
     assert np.allclose(summary["place"], direct["arm"]["place"])
+    assert summary["gap_rule"]["base"]["mean"] == pytest.approx(
+        bs.main_dice(il.open_gap(base, 2), target) - bs.main_dice(base, target))
+    assert summary["touch"]["ceiling"] == 0 and summary["touch"]["base"][0] > 0
     assert set(summary["decision"]) == {"strip", "selection", "relation"}
-    assert "结论" in (tmp_path / "out/report.md").read_text()
+    text = (tmp_path / "out/report.md").read_text()
+    assert "结论" in text
+    header, rule = text.split("必须胜过它。")[1].split("\n\n")[2].splitlines()[:2]
+    assert header.count("|") == rule.count("|") == 6
     il.main(command)
     assert "检查 2 未运行" in capsys.readouterr().out
     assert before == {p: p.read_bytes() for p in tmp_path.glob("study*/**/*") if p.is_file()}   # read-only
