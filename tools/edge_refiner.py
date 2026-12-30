@@ -108,6 +108,11 @@ def in_plane(spacing_zyx, axis):
     return tuple(float(s) for i, s in enumerate(spacing_zyx) if i != axis)
 
 
+def cranial_rows(undo_vertical_flip):
+    """Row direction towards the head in a native slice: PNG rows always run head to foot."""
+    return 1 if undo_vertical_flip else -1
+
+
 def grid_size(shape, sampling, grid_mm):
     return tuple(max(1, int(round(n * s / grid_mm))) for n, s in zip(shape, sampling))
 
@@ -162,7 +167,7 @@ class EdgeRefiner(nn.Module):
         nn.init.zeros_(self.head.weight)
         nn.init.zeros_(self.head.bias)
 
-    def forward(self, images, coarse):
+    def features(self, images, coarse):
         x = torch.cat([images, coarse], 1)
         h, w = x.shape[-2:]
         x = F.pad(x, (0, (-w) % 8, 0, (-h) % 8), mode="replicate")
@@ -175,12 +180,24 @@ class EdgeRefiner(nn.Module):
         for block, skip in zip(self.decoder, reversed(skips[:-1])):
             x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
             x = block(torch.cat([x, skip], 1))
-        return self.head(x)[..., :h, :w]
+        return x[..., :h, :w]
+
+    def forward(self, images, coarse, cranial=None):
+        """``cranial`` (row direction towards the head, see make_sample) is used by relation_query.py only."""
+        return self.head(self.features(images, coarse))
 
 
-def refined_logits(model, images, coarse):
+def build_model(image_channels, width, query=None):
+    """The plain refiner, or with ``query`` (a payload of tools/relation_query.py) its gated version."""
+    if query is None:
+        return EdgeRefiner(image_channels, width)
+    from tools.relation_query import QueryRefiner
+    return QueryRefiner(image_channels, width, query)
+
+
+def refined_logits(model, images, coarse, cranial=None):
     """Training/grid logits: log of the input tissue maps plus the learned correction."""
-    return torch.log(coarse.clamp_min(1e-4)) + model(images, coarse)
+    return torch.log(coarse.clamp_min(1e-4)) + model(images, coarse, cranial)
 
 
 # ------------------------------------------------------- synthetic inputs ---
@@ -248,7 +265,9 @@ def crop_pad(array, y0, x0, size):
 
 
 def make_sample(item, settings, rng):
-    """One training patch: images [C, P, P], coarse [4, P, P], target [P, P], band [P, P]."""
+    """One training patch: images [C, P, P], coarse [4, P, P], target [P, P], band [P, P], cranial.
+
+    cranial = +1 if the head lies towards larger rows of the patch, -1 if towards smaller rows."""
     patch, margin, grid_mm = settings["patch"], settings["margin"], settings["grid_mm"]
     full = patch + 2 * margin
     tissue, images, edges = item["tissue"], item["images"], item["edges"]
@@ -268,13 +287,15 @@ def make_sample(item, settings, rng):
     inner = slice(margin, margin + patch)
     image, coarse = image[:, inner, inner], coarse[:, inner, inner].numpy()
     target, band = target[inner, inner], band[inner, inner]
+    cranial = item.get("cranial", -1)
     for axis in (-1, -2):
         if rng.random() < 0.5:
+            cranial = -cranial if axis == -2 else cranial
             image, coarse = np.flip(image, axis), np.flip(coarse, axis)
             target, band = np.flip(target, axis), np.flip(band, axis)
     image = image * rng.uniform(0.9, 1.1) + rng.uniform(-0.1, 0.1)
     return (torch.from_numpy(image.copy()), torch.from_numpy(coarse.copy()),
-            torch.from_numpy(target.astype(np.int64)), torch.from_numpy(band.copy()))
+            torch.from_numpy(target.astype(np.int64)), torch.from_numpy(band.copy()), cranial)
 
 
 class PatchStream(torch.utils.data.IterableDataset):
@@ -347,7 +368,7 @@ def labelled_items(run, manifest, settings, neighbours):
         spacing, geometry = train_spacing(manifest, case)
         if list(label_image.GetSize()) != geometry["size_xyz"]:
             raise ValueError(f"{case}: label size differs from the verified geometry")
-        axis, _ = layout_from_reference(label, count)
+        axis, flip = layout_from_reference(label, count)
         sampling = in_plane(spacing, axis)
         for index in sorted(indices):
             stack = [image.take(index, axis)]
@@ -355,6 +376,7 @@ def labelled_items(run, manifest, settings, neighbours):
                 stack += [image.take(max(0, index - 1), axis), image.take(min(count - 1, index + 1), axis)]
             item = prepare_slice(stack, label.take(index, axis), sampling, config["image_size"], settings)
             if item is not None:
+                item["cranial"] = cranial_rows(flip)
                 items.append(item)
         print(f"{case}: {len(indices)} labelled slices, in-plane {[round(s, 3) for s in sampling]} mm",
               flush=True)
@@ -372,7 +394,8 @@ def train(args):
     settings = {**SETTINGS, "patch": args.patch, "margin": args.margin}
     items, cases, config = labelled_items(run, manifest, settings, args.neighbours)
     channels = 3 if args.neighbours else 1
-    model = EdgeRefiner(channels, settings["width"]).to(device)
+    query = getattr(args, "query", None)   # set by tools/relation_query.py
+    model = build_model(channels, settings["width"], query).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     schedule = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda step: 0.5 * (1 + math.cos(math.pi * min(step, args.steps) / max(args.steps, 1))))
@@ -383,9 +406,9 @@ def train(args):
                                           num_workers=args.workers) if args.steps else [])
     start, totals, seen = time.time(), np.zeros(4), 0
     model.train()
-    for step, (images, coarse, target, band) in zip(range(1, args.steps + 1), loader):
-        images, coarse, target, band = (t.to(device) for t in (images, coarse, target, band))
-        logits = refined_logits(model, images, coarse)
+    for step, batch in zip(range(1, args.steps + 1), loader):
+        images, coarse, target, band, cranial = (t.to(device) for t in batch)
+        logits = refined_logits(model, images, coarse, cranial)
         loss_map = F.cross_entropy(logits, target, reduction="none")
         weight = band.float()
         loss = (loss_map * weight).sum() / weight.sum().clamp_min(1.0)
@@ -406,7 +429,7 @@ def train(args):
             print(json.dumps(row), flush=True)
             totals[:], seen = 0, 0
     log.close()
-    torch.save({"format": "edge_refiner_v1", "state_dict": model.state_dict(), "image_channels": channels,
+    torch.save({"format": "edge_refiner_v1", "query": query, "state_dict": model.state_dict(), "image_channels": channels,
                 "neighbours": bool(args.neighbours), "settings": settings, "steps": args.steps,
                 "batch": args.batch, "lr": args.lr, "seed": args.seed, "arm": args.arm, "run": str(run),
                 "labelled_cases": cases, "labelled_slices_used": len(items),
@@ -420,7 +443,7 @@ def load_refiner(path, device):
     payload = torch.load(path, map_location="cpu", weights_only=True)
     if payload.get("format") != "edge_refiner_v1":
         raise ValueError(f"{path}: not an edge_refiner_v1 checkpoint")
-    model = EdgeRefiner(payload["image_channels"], payload["settings"]["width"])
+    model = build_model(payload["image_channels"], payload["settings"]["width"], payload.get("query"))
     model.load_state_dict(payload["state_dict"], strict=True)
     return model.to(device).eval(), payload
 
@@ -463,20 +486,20 @@ def relabel(labels, refined_tissue, band, sampling, rule="nearest"):
     return out
 
 
-def tissue_logits(model, payload, maps, images, sampling, device):
+def tissue_logits(model, payload, maps, images, sampling, device, cranial=-1):
     """Refined tissue logits [4, H, W] on the native grid (maps: [4, H, W] on device)."""
     shape = tuple(maps.shape[1:])
     size = grid_size(shape, sampling, payload["settings"]["grid_mm"])
     stack = torch.from_numpy(np.stack([normalise(i) for i in images])).to(device)
     coarse = resample(maps / maps.sum(0, keepdim=True).clamp_min(1e-6), size)
     coarse = coarse / coarse.sum(0, keepdim=True).clamp_min(1e-6)
-    delta = model(resample(stack, size)[None], coarse[None])[0]
+    delta = model(resample(stack, size)[None], coarse[None], torch.tensor([cranial], device=maps.device))[0]
     return torch.log(maps.clamp_min(1e-4)) + resample(delta, shape)
 
 
-def refine_tissue(model, payload, labels, maps, images, sampling, device):
+def refine_tissue(model, payload, labels, maps, images, sampling, device, cranial=-1):
     """Refined tissue [H, W] and the arm's edge band [H, W] (labels: arm argmax; maps: [4, H, W] on device)."""
-    refined = tissue_logits(model, payload, maps, images, sampling, device).argmax(0).cpu().numpy()
+    refined = tissue_logits(model, payload, maps, images, sampling, device, cranial).argmax(0).cpu().numpy()
     return refined, edge_band(FAMILY[labels], sampling, payload["settings"]["band_mm"])
 
 
@@ -623,7 +646,8 @@ def evaluate(args):
                     stack = [image.take(k, axis)]
                     if payload["neighbours"]:
                         stack += [image.take(max(0, k - 1), axis), image.take(min(count - 1, k + 1), axis)]
-                    refined_tissue, band = refine_tissue(model, payload, labels, tissue, stack, sampling, device)
+                    refined_tissue, band = refine_tissue(model, payload, labels, tissue, stack, sampling, device,
+                                                         cranial_rows(flip))
                     for key, (source, rule) in outputs.items():
                         if source == name:
                             refined[key].append(relabel(labels, refined_tissue, band, sampling, rule))
@@ -643,7 +667,8 @@ def evaluate(args):
                         stack = [image.take(k, axis)]
                         if payload["neighbours"]:
                             stack += [image.take(max(0, k - 1), axis), image.take(min(count - 1, k + 1), axis)]
-                        refined_tissue, band = refine_tissue(model, payload, c_labels, c_tissue, stack, sampling, device)
+                        refined_tissue, band = refine_tissue(model, payload, c_labels, c_tissue, stack, sampling,
+                                                             device, cranial_rows(flip))
                         for key, (source, rule) in outputs.items():
                             if source == name:
                                 ceiling_refined[key].append(relabel(c_labels, refined_tissue, band, sampling, rule))
@@ -757,10 +782,11 @@ def evaluate(args):
                 "disc_tissue_dice_case_mean": float(100 * np.mean(disc)) if disc else None}
     lines = report(summary)
     text = "\n".join(lines) + "\n"
-    (evaluation / f"edge_refiner_{args.arm}.md").write_text(text)
-    (evaluation / f"edge_refiner_{args.arm}.json").write_text(json.dumps(summary))
+    report_name = f"edge_refiner_{args.arm}{args.report_suffix}"
+    (evaluation / f"{report_name}.md").write_text(text)
+    (evaluation / f"{report_name}.json").write_text(json.dumps(summary))
     print(text)
-    print(f"Written: {evaluation / f'edge_refiner_{args.arm}.md'}")
+    print(f"Written: {evaluation / f'{report_name}.md'}")
 
 
 def report(summary):
@@ -857,7 +883,7 @@ def number(value):
 
 # --------------------------------------------------------------------- CLI ---
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     for command in ("train", "evaluate"):
@@ -885,9 +911,14 @@ def main(argv=None):
                         "(both from one refiner pass)")
     e.add_argument("--ceiling", action="store_true",
                    help="also refine the 224 ceiling (GT through the network grid); report only, no arm folder")
+    e.add_argument("--report-suffix", default="", help="appended to the report name edge_refiner_<arm>")
     e.add_argument("--checkpoint", choices=("last", "best"), default="last")
     e.add_argument("--network", choices=("teacher1", "student1"))
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
     if args.command == "train":
         if args.steps < 0 or args.batch < 1:
             raise ValueError("steps >= 0 and batch >= 1")
