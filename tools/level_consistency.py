@@ -19,7 +19,8 @@ slices (CPU; reads the volumes saved by scripts/score.py and the valid labels)
     Support for the claim "LevelKey makes a case consistent", main arm - MT:
         different: 95% case interval below 0, below 0 in every seed, still below 0 without the case that
         contributes most; and the mean of same wrong does not rise.
-    The same comparison with A shows what the reference branches add to three-slice context.
+    The comparison with A is descriptive only: in the long studies A stops at 6000 steps while the main arm
+    trains 200 epochs with the F1 anchor, so a gain over A is not the effect of the reference branches alone.
 
 list (one inference pass over the unlabelled training cases)
     The graded disc levels of radiological_gradings.csv act as the case's list of visible levels. Pseudo
@@ -348,6 +349,17 @@ def accepted_pseudo_labels(probabilities, tissue, cfg):
     return label, accepted
 
 
+def train_cache(config):
+    """The unpacked probability cache a run's training slices need; None for arms without a reference."""
+    if config.get("reference_condition", "none") == "none":
+        return None
+    cache = Path(config["reference_cache"]) / "train"
+    if not (cache / "manifest.json").is_file():
+        raise FileNotFoundError(f"{cache} is missing. Unpack train.tar.zst first "
+                                "(docs/comparison_experiments.md, section 恢复 10% 训练缓存)")
+    return cache
+
+
 def pseudo_confusions(run, checkpoint, device, limit=None):
     """{case: [20, 20] GT x accepted pseudo label} for the unlabelled training cases of one run."""
     import torch
@@ -370,10 +382,7 @@ def pseudo_confusions(run, checkpoint, device, limit=None):
     if cfg.reference_condition != "none":
         from levelkey.data.case_context import verify_dataset_geometry
         from levelkey.data.reference_cache import ReferencePredictionCache
-        cache = Path(cfg.reference_cache) / "train"
-        if not (cache / "manifest.json").is_file():
-            raise FileNotFoundError(f"{cache} is missing. Unpack train.tar.zst first "
-                                    "(docs/comparison_experiments.md, section 恢复 10% 训练缓存)")
+        cache = train_cache(vars(cfg))
         verify_dataset_geometry(dataset, cfg.context_geometry_manifest)
         dataset.reference_cache = ReferencePredictionCache(cache, dataset, file_hash(cfg.reference_teacher))
     groups, index = group_complete_slices(dataset.names), {n: i for i, n in enumerate(dataset.names)}
@@ -411,6 +420,9 @@ def run_list(args, studies):
     from levelkey.data.volume import group_complete_slices
     from levelkey.utils import resolve_device
     device = resolve_device(args.device)
+    for arm in args.arms:  # before any inference: a missing cache of the last seed must not cost the first one
+        for study in studies.values():
+            train_cache(read_json(study / args.group / arm / "config.json"))
     effects, confusions, first = {arm: {} for arm in args.arms}, {}, None
     for arm in args.arms:
         for seed, study in studies.items():

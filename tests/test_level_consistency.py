@@ -109,6 +109,21 @@ def test_accepted_pseudo_labels_equal_the_training_loss():
         assert counts == metrics["selected_pixels_per_class"] and 0 < sum(counts) < 576
 
 
+def test_missing_cache_of_a_later_seed_stops_before_any_inference(tmp_path, monkeypatch):
+    for seed in (43, 44):
+        run, cache = tmp_path / f"s{seed}/pct10/JOINT-pos-TA-K0", tmp_path / f"s{seed}/cache"
+        run.mkdir(parents=True)
+        run.joinpath("config.json").write_text(json.dumps(
+            {"seed": seed, "reference_condition": "joint", "reference_cache": str(cache)}))
+        if seed == 43:
+            (cache / "train").mkdir(parents=True)
+            (cache / "train/manifest.json").write_text("{}")
+    monkeypatch.setattr(lc, "pseudo_confusions", lambda *a: pytest.fail("inference started"))
+    with pytest.raises(FileNotFoundError, match="s44"):
+        lc.main(["list", "--study", f"43={tmp_path / 's43'}", "--study", f"44={tmp_path / 's44'}",
+                 "--output-dir", str(tmp_path / "out"), "--device", "cpu"])
+
+
 def test_both_commands_on_trained_runs(tmp_path, monkeypatch, spider_data, two_cpu_threads):
     from levelkey.cli import score
     from levelkey.config import load_config
