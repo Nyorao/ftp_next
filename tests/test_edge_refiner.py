@@ -183,7 +183,8 @@ def test_training_sample_shapes_and_band():
     item = {"images": images, "tissue": tissue, "network_px": (2.5, 2.5),
             "edges": np.argwhere(er.label_edges(tissue)).astype(np.int32)}
     settings = {**er.SETTINGS, "patch": 64, "margin": 16}
-    image, coarse, target, band = er.make_sample(item, settings, rng)
+    image, coarse, target, band, cranial = er.make_sample(item, settings, rng)
+    assert cranial in (-1, 1)
     assert image.shape == (1, 64, 64) and coarse.shape == (4, 64, 64)
     assert target.shape == band.shape == (64, 64) and band.dtype == torch.bool
     assert torch.allclose(coarse.sum(0), torch.ones(64, 64), atol=1e-5)
