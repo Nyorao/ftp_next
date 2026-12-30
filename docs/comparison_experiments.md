@@ -37,7 +37,7 @@ SPIDER `for_next` 的 10% 标注实验使用同一批 17 例标注病例和 21 �
 
 固定片相对随机片在三个种子下均值分别增加 0.186、0.35、0.91 个百分点。病例间差异较大，尚不能认定为普遍改善。种子数只有三个，种子区间较宽。固定片与随机片均有组织锚定，估计锚定本身的贡献仍需与相同选片策略的 JOINT-pos 配对。
 
-本机报告在 `outputs/project_review_20261229_2suTj1/`。`last/report.md` 和 `best/report.md` 分开存放，`fixed_check.json` 记录逐种子的几何和计数核验。三组固定片每组均有 21 例、106,573,414 个体素，补评的是种子 43 和 44 的末步。可从仓库根目录复算汇总，`PYTHON` 见 [AGENTS.md](../AGENTS.md)。
+本机报告在 `outputs/project_review_20261229_2suTj1/`。`last/report.md` 和 `best/report.md` 分开存放，`fixed_check.json` 记录逐种子的几何和计数核验。三组固定片每组均有 21 例、106,573,414 个体素，补评的是种子 43 和 44 的末步。恢复种子 42 的原研究评分后，可从仓库根目录复算三种子汇总，`PYTHON` 见 [AGENTS.md](../AGENTS.md)。
 
 ```bash
 "$PYTHON" tools/seed_variance.py \
@@ -51,15 +51,15 @@ SPIDER `for_next` 的 10% 标注实验使用同一批 17 例标注病例和 21 �
 ## 实验产物
 
 - 种子 43 和 44 的 10% 研究分别在 `outputs/jointpos_mt_long_200e_seed43_for_next_20261225/` 和 `outputs/jointpos_mt_long_200e_seed44_for_next_20261225/`。
-- 种子 42 的 `for_next` 对照研究位于 `outputs/jointpos_mt_long_200e_seed42_for_next_20261207/`。原目录保留在用对照的权重、冻结 A、10% 训练概率归档、两个预算的验证缓存、训练曲线、评分和 `evaluation/for_next_checkpoint_metrics.xlsx`。20% 训练概率可由冻结 A [重新生成](#重建-20-训练缓存)。
-- 旧数据长程研究和三种子对照的 A、KV-pos、NB-pos、JOINT-pos、MERGE-pos 权重仍在原目录。保留原配置、训练日志和评分，供历史复核。
+- 2026-12-30 复核时，本机未找到种子 42 的原研究目录 `outputs/jointpos_mt_long_200e_seed42_for_next_20261207/`，其中包括两个预算的冻结 A、验证缓存和 10% 训练概率归档。三种子整卷评分报告仍可查阅。
+- 另有部分旧研究目录未在原路径找到。当前可用产物见本机 `outputs/INDEX.md`，缺失路径及原权重校验值见 `outputs/_storage_20261230/inventory_change.md`。
 - 原始 `for_next` 数据在 `/data/zhp/dataset_spine_for_next/spider/`。仓库 `data/` 保留旧数据复核、评分和推理所需的几何清单及审计记录。
 
 ## 2026-12-30 清理记录
 
 ### 第二轮空间清理
 
-本机 `outputs/` 从约 44.76 GiB 降至 32.52 GiB，按文件实际占用计算，硬链接只计一次。清单和校验记录在 `outputs/_storage_20261230/`。这些本机产物不随 Git 分发。
+本轮清理结束时，本机 `outputs/` 从约 44.76 GiB 降至 32.52 GiB，按文件实际占用计算，硬链接只计一次。清单和校验记录在 `outputs/_storage_20261230/`。下表为当时的记录。后续复核时，另有 83 个权重路径未找到，目录占用约 18.64 GiB，详见[实验产物](#实验产物)。本机产物不随 Git 分发。
 
 | 产物 | 处理与影响 |
 | --- | --- |
@@ -73,7 +73,7 @@ SPIDER `for_next` 的 10% 标注实验使用同一批 17 例标注病例和 21 �
 
 ### 恢复 10% 训练缓存
 
-只在需要训练概率时执行。各包包含原始 `train/manifest.json`、`status.json` 和 `probabilities/`。在仓库根目录设置 `STUDY` 为对应种子的研究目录，并在目标盘预留至少 7 GiB。下例为 seed 43，先校验再解到独立目录。若已有 `train/`，先检查其清单，不要覆盖。
+目前本机可直接恢复种子 43 和 44 的训练概率。各包包含原始 `train/manifest.json`、`status.json` 和 `probabilities/`。在仓库根目录设置 `STUDY` 为对应种子的研究目录，并在目标盘预留至少 7 GiB。下例为 seed 43，先校验再解到独立目录。若已有 `train/`，先检查其清单，不要覆盖。
 
 ```bash
 STUDY=outputs/jointpos_mt_long_200e_seed43_for_next_20261225
@@ -143,9 +143,9 @@ git restore --source=19df129 --worktree -- tools/audit_spider_sources.py \
 
 ### 重建 20% 训练缓存
 
-已删除本机 seed 42 研究的 `pct20/cache/train/` 下 3,732 份概率数组及临时压缩包，释放约 6.99 GiB。原清单、状态和回执移至 `outputs/_archive_20261222/pct20_cache/`，供核对原数据和冻结 A。验证仍使用原位的 418 份 `pct20/cache/valid/` 概率。10% 训练概率按[归档说明](#恢复-10-训练缓存)恢复。
+已删除本机 seed 42 研究的 `pct20/cache/train/` 下 3,732 份概率数组及临时压缩包，释放约 6.99 GiB。原清单、状态和回执移至 `outputs/_archive_20261222/pct20_cache/`，供核对原数据和冻结 A。当时验证使用原位的 418 份 `pct20/cache/valid/` 概率。10% 训练概率按[归档说明](#恢复-10-训练缓存)恢复。
 
-在这份研究上补训 20% 参考臂、运行 B1 或读取训练概率前，从仓库根目录用原配置重建。选择空闲的物理 GPU 并替换示例中的编号。
+恢复种子 42 的原研究目录、配置和冻结 A 后，如需补训 20% 参考臂、运行 B1 或读取训练概率，从仓库根目录用原配置重建。选择空闲的物理 GPU 并替换示例中的编号。
 
 ```bash
 STUDY=outputs/jointpos_mt_long_200e_seed42_for_next_20261207
