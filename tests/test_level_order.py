@@ -122,6 +122,64 @@ def test_specks_and_two_discs_joined_on_one_slice():
     assert right(lo.order_items(volume, labels, SPACING)[0], "vote") == 1
 
 
+def test_each_repeats_a_number_where_joint_and_vote_do_not():
+    labels = spine(7)
+    volume = labels.copy()
+    volume[labels == 17] = 16                                   # as SPIDER_179: two discs with one number everywhere
+    items, _ = lo.order_items(volume, labels, SPACING)
+    assert {x["each"] for x in items if x["level"] == 17} == {16}
+    levels = {key: lo.three_levels({"a": items}, key) for key in ("own", "each", "vote", "joint")}
+    assert levels["own"]["repeated"] == levels["each"]["repeated"] == ["a"]
+    assert levels["vote"]["repeated"] == levels["joint"]["repeated"] == [] and right(items, "vote") == right(items, "joint") == 1
+
+
+def test_joint_repairs_a_wrong_geometric_step_that_moves_every_level_above(monkeypatch):
+    labels = spine(8)
+    volume = np.where((labels == 12) | (labels == 13), 0, labels)
+    monkeypatch.setattr(lo, "local_gaps", lambda gaps: [gaps[0] / 2] + gaps[1:])        # three steps read as two
+    items, _ = lo.order_items(volume, labels, SPACING)
+    assert right(items, "vote") < 1 and right(items, "joint") > right(items, "vote")
+    assert all(x["joint"] == x["level"] for x in items if x["level"] not in (2, 3))
+
+
+def test_joint_does_not_skip_for_one_wrong_structure_and_cannot_fix_a_common_shift():
+    labels = spine(7)
+    volume = np.where(labels == 3, 6, labels)                   # L3 called T12 everywhere, as in SPIDER_126
+    items, _ = lo.order_items(volume, labels, SPACING)
+    assert right(items, "joint") == right(items, "vote") == 1 and right(items, "each") < 1
+    shifted = np.where((labels > 0) & (labels != 10), labels + 1, labels)
+    items, _ = lo.order_items(shifted, labels, SPACING)
+    assert right(items, "joint") == right(items, "vote") == 0 and right(items, "end") == 1
+    assert lo.three_levels({"a": items}, "joint")["shifted"] == ["a"]
+    assert lo.three_levels({"a": items}, "end") == {"mixed": 0, "wrong": 0, "repeated": [], "shifted": []}
+
+
+def test_joint_with_an_endless_skip_price_is_the_single_start(monkeypatch):
+    monkeypatch.setattr(lo, "SKIP", 1e6)
+    rng = np.random.default_rng(5)
+    for levels in (5, 7, 8):
+        labels = spine(levels)
+        volume = labels.copy()
+        for plane in volume:
+            for c in np.unique(plane[(plane > 0) & (plane != 10)]):
+                if rng.random() < .5:
+                    plane[plane == c] = rng.integers(1, 10) + (10 if c > 10 else 0)
+        volume[labels == 13] = 0
+        items, _ = lo.order_items(volume, labels, SPACING)
+        assert [x["joint"] for x in items] == [x["vote"] for x in items]
+
+
+def test_joint_verdict_needs_a_gain_over_both_controls():
+    good = dict(fixed_percent=60, broken_percent=.1, worst_change=0, fixed=9, broken=1)
+    levels = {"joint": {"shifted": []}, "each": {"shifted": []}}
+    row = lambda vote, each: {"joint": good, "vote": dict(good, fixed=vote), "each": dict(good, fixed=each), "levels": levels}
+    passed = lambda *rows: all(lo.joint_verdict(dict(enumerate(rows)), dict(enumerate(rows))).values())
+    assert passed(row(8, 9), row(5, 5))
+    assert not passed(row(8, 9), row(9, 5)) and not passed(row(8, 9), row(5, 10))
+    main, other = ({"43": {r: {"correct": v} for r in ("vote", "joint")}} for v in (98.0, 97.0))
+    assert lo.arm_verdict(main, other) == {"vote": {"43": 1.0}, "joint": {"43": 1.0}}
+
+
 def test_audit_and_verdict():
     audit = {"a": lo.audit_case(spine(), SPACING), "b": lo.audit_case(spine(6), SPACING)}
     assert set(audit["a"].values()) == {100.0} and lo.audit_verdict(audit)
@@ -134,7 +192,7 @@ def test_audit_and_verdict():
 
 
 def test_summary_counts_fixed_broken_and_the_worst_case():
-    item = lambda level, own, new: dict(level=level, own=own, place=1, vote=new, end=new, best=new)
+    item = lambda level, own, new: dict(level=level, own=own, place=1, **{name: new for name in lo.RULES})
     out = lo.summary({"a": [item(1, 1, 1), item(2, 3, 2)], "b": [item(1, 1, 2), item(2, 2, 2)]})
     assert (out["items"], out["wrong"]) == (4, 1)
     vote = out["vote"]
