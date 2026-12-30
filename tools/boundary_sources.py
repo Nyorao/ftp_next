@@ -66,20 +66,9 @@ FG_PAIRS = ((1, 3), (1, 2), (3, 2))  # a->b = a pushes into b; b->a is its negat
 
 # ------------------------------------------------------------------ geometry ---
 
-def label_edges(labels):
-    """Pixels with a 4-neighbour of another label (both sides of every label change)."""
-    edge = np.zeros(labels.shape, dtype=bool)
-    rows, cols = labels[1:] != labels[:-1], labels[:, 1:] != labels[:, :-1]
-    edge[1:] |= rows
-    edge[:-1] |= rows
-    edge[:, 1:] |= cols
-    edge[:, :-1] |= cols
-    return edge
-
-
 def edge_distance_mm(labels, sampling, indices=False):
     """In-plane distance (mm) of every pixel to the nearest label edge (and that edge pixel)."""
-    edge = label_edges(labels)
+    edge = ed.label_edges(labels)
     if not edge.any():
         if indices:
             return np.full(labels.shape, np.inf), None
@@ -213,7 +202,7 @@ def decompose(prediction, target, image, slice_axis, spacing_zyx, anchor, band_m
     if image is not None:
         for index in range(target.shape[slice_axis]):
             gt = np.take(target, index, axis=slice_axis).astype(np.int64)
-            edge = label_edges(gt)
+            edge = ed.label_edges(gt)
             if edge.any():
                 contrasts.append(slice_contrast(np.take(image, index, axis=slice_axis), sampling, low, high)[edge])
     tercile_edges = (np.quantile(np.concatenate(contrasts), (1 / 3, 2 / 3)) if contrasts else None)

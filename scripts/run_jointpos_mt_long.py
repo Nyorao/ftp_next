@@ -5,7 +5,7 @@
 Per budget, in order: MT (single slice), frozen A (6000 steps), A's probability cache,
 JOINT-pos-TA. JOINT-pos-TA is the main method: JOINT-pos plus the F1 tissue anchor
 (configs/reference_joint/seed42/JOINT-pos-TA.yaml, pseudo_anchor=tissue), trained for
-200 epochs with a checkpoint every 20 epochs for tools/jointpos_stability.py probe.
+200 epochs with a checkpoint every 20 epochs for trajectory analysis.
 Rerun the same command to skip finished training and resume from last.pt.
 
 --with-no-anchor adds the ablation JOINT-pos after JOINT-pos-TA: the same protocol without
@@ -26,29 +26,25 @@ from dataclasses import replace
 import fcntl
 import json
 from pathlib import Path
-import subprocess
 import sys
-import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from levelkey.config import load_config
 from levelkey.data.dataset import build_training_data
-from levelkey.utils import file_hash, write_json
+from levelkey.data.provenance import SPLIT_FIELDS
+from levelkey.utils import read_json, write_json
+from scripts._study import DIVERGENT_RESIZE, log_difference, prepare_config, run_stage, verify_cache
+from scripts._study import train as train_arm
 
 
 BUDGETS = ((10, 17, 344), (20, 34, 713))
-SPLIT_FIELDS = ("labeled_files", "unlabeled_files", "validation_cases")
-
-
-def read(path):
-    return json.loads(path.read_text())
 
 
 def study_sampling(directory, requested, default):
     """Both JOINT arms must use the same rule, including when extending old studies."""
-    modes = {read(path).get("reference_sampling", "random")
+    modes = {read_json(path).get("reference_sampling", "random")
              for arm in ("JOINT-pos-TA", "JOINT-pos")
              for path in (directory / "configs" / f"{arm}.json", directory / arm / "config.json")
              if path.is_file()}
@@ -80,7 +76,7 @@ def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20)
             continue
         directory = output / f"pct{percent}"
         sampling = study_sampling(directory, reference_sampling, main_base.reference_sampling)
-        inventory = read(spider / "splits" / f"pct{percent}.json")
+        inventory = read_json(spider / "splits" / f"pct{percent}.json")
         data_options = dict(root_path=str(root_path), context_geometry_manifest=str(geometry),
                             labeled_cases=inventory["labeled_cases"])
         teacher = replace(teacher_base, labelnum=slices, seed=seed,
@@ -103,54 +99,22 @@ def prepare(output, dataset_dir=None, with_a200=False, seed=42, budgets=(10, 20)
         ablation = (replace(levelkey, output_dir=str(directory / "JOINT-pos"), pseudo_anchor="none",
                             checkpoint_every=main_base.checkpoint_every) if with_no_anchor else None)
         a200 = replace(teacher, output_dir=str(directory / "A-200e"), **settings) if with_a200 else None
-        configs = directory / "configs"
-        configs.mkdir(parents=True, exist_ok=True)
-        for cfg in (mt, teacher, levelkey, *(c for c in (ablation, a200) if c is not None)):
-            path = configs / (Path(cfg.output_dir).name + ".json")
-            values = cfg.validate().to_dict()
-            if path.exists() and read(path) != values:
-                raise ValueError(f"Existing protocol differs at {path}")
-            if not path.exists():
-                write_json(path, values)
+        for cfg in (mt, teacher, levelkey, ablation, a200):
+            if cfg is not None:
+                prepare_config(directory, cfg)
         print(f"{percent}%: {cases} cases, {slices} slices, {len(sampler)} steps/epoch, "
               f"{mt.max_steps} main steps, reference_sampling={sampling}", flush=True)
         jobs.append((directory, split, mt, teacher, levelkey, ablation, a200))
     return jobs
 
 
-def run_stage(directory, stage, command):
-    logs = directory / "logs"
-    logs.mkdir(exist_ok=True)
-    path = logs / f"{stage}.log"
-    print(f"Starting {directory.name}/{stage}, log {path}", flush=True)
-    started = time.monotonic()
-    with path.open("a") as log:
-        process = subprocess.run([sys.executable, "-u", *command, "--device", "cuda:0"],
-                                 cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
-    with (directory / "timings.jsonl").open("a") as stream:
-        print(json.dumps(dict(stage=stage, seconds=time.monotonic() - started,
-                              returncode=process.returncode)), file=stream)
-    process.check_returncode()
-
-
 def train(directory, cfg, split):
     run = Path(cfg.output_dir)
-    config = directory / "configs" / f"{run.name}.json"
-    result = run / "result.json"
-    if (run / "config.json").exists() and read(run / "config.json") != cfg.to_dict():
-        raise ValueError(f"Saved config differs at {run}")
-    if not result.exists() or read(result)["status"] != "completed":
-        checkpoint = run / "last.pt"
-        args = ["--resume", checkpoint] if checkpoint.exists() else ["--config", config]
-        run_stage(directory, run.name, ["scripts/train.py", *args])
-    saved = read(result)
-    if saved["status"] != "completed" or saved["step"] != cfg.max_steps:
-        raise ValueError(f"Incomplete final checkpoint at {run}")
-    inventory = read(run / "split.json")
+    train_arm(directory, cfg, directory / "configs" / f"{run.name}.json", "cuda:0")
+    inventory = read_json(run / "split.json")
     if any(inventory[key] != split[key] for key in SPLIT_FIELDS):
         raise ValueError(f"Training inventory differs at {run}")
-    log = read(run / f"valid_step_{cfg.max_steps}.json")["teacher1"]
-    # Logs written before 2026-12-11 carry no "upsample" key: nearest.
+    log = read_json(run / f"valid_step_{cfg.max_steps}.json")["teacher1"]
     return dict(log["overall"], upsample=log.get("upsample", "nearest"))
 
 
@@ -161,9 +125,8 @@ def run_budget(directory, split, mt, teacher, levelkey, ablation=None, a200=None
     receipt = Path(levelkey.reference_cache) / "receipt.json"
     if not receipt.exists():
         run_stage(directory, "cache", ["scripts/build_reference_cache.py", "--config", config])
-    source = read(receipt)
-    if (source["split_checked"] is not True or source["teacher_step"] != teacher.max_steps
-            or source["teacher_sha256"] != file_hash(levelkey.reference_teacher)):
+    source = verify_cache(levelkey.reference_teacher, levelkey.reference_cache)
+    if source["split_checked"] is not True or source["teacher_step"] != teacher.max_steps:
         raise ValueError(f"Reference cache does not match the completed teacher at {directory}")
     main_scores = train(directory, levelkey, split)
     ablation_scores = train(directory, ablation, split) if ablation is not None else None
@@ -179,14 +142,14 @@ def run_budget(directory, split, mt, teacher, levelkey, ablation=None, a200=None
              ("A_200e", a200_scores)) if scores is not None}
     row["validation_upsample"] = used
     if len(set(used.values())) > 1:
-        row["warning"] = "validation upsample differs between the compared runs (training before/after 2026-12-11); compare them with scripts/score.py, not these log numbers"
+        row["warning"] = DIVERGENT_RESIZE
         print("WARNING " + row["warning"], flush=True)
     for metric in ("dice", "dice_union_present"):
         row[metric] = dict(MT=mt_scores[metric], JOINT_pos_TA=main_scores[metric],
-                           difference_pp=100 * (main_scores[metric] - mt_scores[metric]))
+                           difference_pp=log_difference(mt_scores, main_scores, metric))
         if ablation_scores is not None:
             row[metric]["JOINT_pos"] = ablation_scores[metric]
-            row[metric]["TA_minus_JOINT_pos_pp"] = 100 * (main_scores[metric] - ablation_scores[metric])
+            row[metric]["TA_minus_JOINT_pos_pp"] = log_difference(ablation_scores, main_scores, metric)
         if a200_scores is not None:
             row[metric]["A_200e"] = a200_scores[metric]
     return row
@@ -220,10 +183,11 @@ def main():
                        args.reference_sampling)
         if args.prepare_only:
             return
-        summary = {}
+        summary_path = output / "summary.json"
+        summary = read_json(summary_path) if summary_path.exists() else {}
         for job in jobs:
             summary[job[0].name] = run_budget(*job)
-            write_json(output / "summary.json", summary)
+            write_json(summary_path, summary)
         print(json.dumps(summary, indent=2), flush=True)
 
 

@@ -21,6 +21,7 @@ import numpy as np
 import yaml
 
 from levelkey.paths import expand
+from levelkey.cli.score import comparison_protocol
 from levelkey.evaluation.numbering import numbering_metrics, case_mean
 
 ARMS = ('A', 'KV-pos', 'NB-pos', 'JOINT-pos')
@@ -35,18 +36,23 @@ def load_run(directory, step):
     if not validation.exists():
         return None
     result = directory / 'result.json'
-    if result.exists():
-        status = json.loads(result.read_text())
-        if status.get('status') != 'completed' or status.get('step') != step:
-            return None
+    if not result.exists():
+        return None
+    status = json.loads(result.read_text())
+    if status.get('status') != 'completed' or status.get('step') != step:
+        return None
     teacher = json.loads(validation.read_text())['teacher1']
-    config = json.loads((directory / 'config.json').read_text()) if (directory / 'config.json').exists() else {}
-    split = json.loads((directory / 'split.json').read_text()) if (directory / 'split.json').exists() else {}
+    config = json.loads((directory / 'config.json').read_text())
+    split = json.loads((directory / 'split.json').read_text())
     cases = {row['case']: row for row in teacher['per_case']}
+    if (not cases or len(cases) != len(teacher['per_case'])
+            or sorted(cases) != sorted(split['validation_cases'])):
+        raise ValueError(f'{directory}: missing or duplicate validation cases')
     wrong = {row['case']: numbering_metrics(row['anatomy']['confusion_gt_rows_pred_columns'])
              ['conditional_wrong_level_percent'] for row in teacher.get('cases', [])}
     return dict(directory=str(directory.resolve()), overall=teacher['overall'], cases=cases,
-                conditional_wrong_level=wrong, seed=config.get('seed'),
+                conditional_wrong_level=wrong, seed=config['seed'], protocol=comparison_protocol(directory),
+                upsample=teacher.get('upsample', 'nearest'),
                 sources=config.get('reference_sources', 'case' if config.get('reference_condition', 'none') != 'none' else None),
                 teacher_sha256=split.get('reference_conditioning', {}).get('teacher_sha256'))
 
@@ -62,10 +68,14 @@ def compare(runs, seeds, arm, control):
     seeds = [s for s in seeds if runs[s].get(arm) and runs[s].get(control)]
     if not seeds:
         return None
+    cases = sorted(runs[seeds[0]][arm]['cases'])
+    for seed in seeds:
+        for name in (arm, control):
+            if sorted(runs[seed][name]['cases']) != cases:
+                raise ValueError(f'seed {seed} {name}: validation cases differ')
     output = dict(seeds=seeds, complete=len(seeds) == len(runs))
     for metric in METRICS:
         per_seed = [100 * (runs[s][arm]['overall'][metric] - runs[s][control]['overall'][metric]) for s in seeds]
-        cases = sorted(set.intersection(*(set(runs[s][arm]['cases']) & set(runs[s][control]['cases']) for s in seeds)))
         # Average seeds inside each case first; cases, not seeds x cases, are resampled.
         paired = [np.mean([100 * (runs[s][arm]['cases'][c][metric] - runs[s][control]['cases'][c][metric])
                            for s in seeds]) for c in cases]
@@ -132,6 +142,7 @@ def report(summary):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--plan', type=Path, default=ROOT / 'configs/plans/reference_joint_20261127.yaml')
+    parser.add_argument('--output-dir', type=Path, help='write a separate report without changing the saved one')
     args = parser.parse_args(argv)
     plan = expand(yaml.safe_load(args.plan.read_text()))
     step, seeds = int(plan['step']), [int(s) for s in plan['seeds']]
@@ -144,14 +155,18 @@ def main(argv=None):
             if not found:
                 continue
             runs[seed][arm] = found[0][1]
-            if found[0][1]['seed'] not in (None, seed):
+            if found[0][1]['seed'] != seed:
                 raise ValueError(f'{found[0][0]} has seed {found[0][1]["seed"]}, expected {seed}')
             if arm == 'KV-pos' and len(found) > 1:
                 a, b = (100 * run['overall']['dice'] for _, run in found[:2])
                 notes.append(f'seed {seed} KV-pos rerun {a:.4f}% vs earlier run {b:.4f}% '
                              f'({"identical" if a == b else f"differ by {a-b:+.4f}pp"}); using the rerun.')
             elif found[0][0] != candidates[0]:
-                notes.append(f'seed {seed} {arm}: no rerun found; reusing the earlier run {found[0][0]}.')
+                notes.append(f'seed {seed} {arm}: using the available run at {found[0][0]}.')
+    protocols = {(r['protocol']['root_path'], r['protocol']['labelnum'], r['protocol']['split_sha256'], r['upsample'])
+                 for arms in runs.values() for r in arms.values()}
+    if len(protocols) > 1:
+        raise ValueError('Cannot pool different datasets, annotation splits or upsampling methods')
     for seed in seeds:
         hashes = {arm: run['teacher_sha256'] for arm, run in runs[seed].items()
                   if arm != 'A' and run['teacher_sha256']}
@@ -163,7 +178,8 @@ def main(argv=None):
     comparisons = {f'{a}_minus_{b}': compare(runs, seeds, a, b) for a, b in COMPARISONS}
     summary = dict(step=step, seeds=seeds, test_read=False, runs={str(s): runs[s] for s in seeds},
                    comparisons=comparisons, decision=decide(runs, seeds, comparisons, plan['decision']), notes=notes)
-    output = Path(plan['output']); output.mkdir(parents=True, exist_ok=True)
+    output = args.output_dir or Path(plan['output'])
+    output.mkdir(parents=True, exist_ok=True)
     (output / 'summary.json').write_text(json.dumps(summary, indent=2, ensure_ascii=False) + '\n')
     text = report(summary)
     (output / 'summary.md').write_text(text)

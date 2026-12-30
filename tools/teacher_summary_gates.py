@@ -91,7 +91,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import error_decomposition as ed  # noqa: E402
 from levelkey.data.reference_cache import group_names, select_reference  # noqa: E402
-from levelkey.data.volume import CLASS_NAMES, group_complete_slices  # noqa: E402
+from levelkey.data.volume import CLASS_NAMES  # noqa: E402
 from levelkey.evaluation.numbering import numbering_metrics  # noqa: E402
 from levelkey.evaluation.scoring import bootstrap, floor_index  # noqa: E402
 

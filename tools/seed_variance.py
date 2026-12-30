@@ -43,10 +43,14 @@ what causes it. Every seed has its own frozen A, so the spread of JOINT-pos-TA i
 import argparse
 import csv
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
 from scipy.stats import f as f_distribution, t as t_distribution
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools._studies import check_scores, studies_by_seed, study_argument, teacher_scores  # noqa: E402
 
 METRICS = {"dice": ("Dice %", 100), "iou": ("IoU %", 100), "dice_union_present": ("union Dice %", 100),
            "hd95_mm": ("HD95 mm", 1), "assd_mm": ("ASSD mm", 1),
@@ -69,25 +73,22 @@ def load(studies, group, arms, checkpoint, split="valid"):
     runs, notes, sampling = {arm: {} for arm in arms}, [], {arm: {} for arm in arms}
     for seed, study in studies.items():
         for arm in arms:
-            directory = study / "evaluation" / f"{checkpoint}_{split}_offset_linear"
-            # score.py appends _teacher1 when older student scores occupy the plain directory.
-            renamed = directory.with_name(directory.name + "_teacher1")
-            path = (renamed if renamed.is_dir() else directory) / group / arm / "results.json"
+            path = teacher_scores(study, checkpoint, split) / group / arm / "results.json"
             if not path.is_file():
                 notes.append(f"seed {seed}: no scores of {arm} ({path})")
                 continue
             result = read(path)
-            if (result["checkpoint_kind"] != checkpoint or result.get("upsample") != "offset_linear"
-                    or result["network"] != "teacher1" or result.get("split", "valid") != split):
-                raise ValueError(f"{path}: other checkpoint, split, network or upsampling method")
-            recorded = result.get("comparison_protocol", {}).get("seed")
-            if recorded is not None and str(recorded) != seed:
-                raise ValueError(f"{path}: trained with seed {recorded}, given as {seed}")
+            run = study / group / arm
+            rule = check_scores(path, result, seed, checkpoint, split, run)
+            if rule is not None:
+                sampling[arm].setdefault(rule, []).append(seed)
+            if "comparison_protocol" not in result:
+                # The first V7 study predates score receipts with an embedded split hash.
+                from levelkey.cli.score import comparison_protocol
+                if not (run / "config.json").is_file():
+                    run = run.parent / Path(result["run"]).name
+                result["comparison_protocol"] = comparison_protocol(run)
             runs[arm][seed] = result
-            # JOINT-pos-TA is random in studies before 2026-12-29 and fixed in newer ones.
-            config = study / group / arm / "config.json"
-            if config.is_file():
-                sampling[arm].setdefault(read(config).get("reference_sampling", "random"), []).append(seed)
     for arm, rules in sampling.items():
         if len(rules) > 1:
             raise ValueError(f"{arm} mixes reference_sampling rules between the seeds: {rules}")
@@ -158,6 +159,8 @@ def history(run):
 
 def verdict(base, candidate):
     """The rule fixed before the runs; base and candidate: {metric: values of the common seeds}."""
+    if any(value is None for data in (base, candidate) for metric in SPLIT_METRICS for value in data[metric]):
+        return "undecided: undefined Dice or HD95"
     if len(base["dice"]) < 3:
         return "undecided: fewer than three common seeds"
     ratios = {m: sd(candidate[m]) / sd(base[m]) if sd(base[m]) > 0 else float("inf") for m in SPLIT_METRICS}
@@ -181,6 +184,8 @@ def paired_cases(first, second, metric):
     a, names, dropped = case_matrix({s: first[s] for s in common}, metric)
     b, other, more = case_matrix({s: second[s] for s in common}, metric)
     keep = [n for n in names if n in other]
+    if not keep:
+        return None
     delta = a[:, [names.index(n) for n in keep]] - b[:, [other.index(n) for n in keep]]
     seed_means = delta.mean(1)
     half = (float(t_distribution.ppf(0.975, len(common) - 1)) * sd(seed_means) / len(common) ** 0.5
@@ -201,6 +206,10 @@ def table(header, rows):
 
 def report(runs, notes, studies, group, reference, base, candidate, top):
     seeds, lines, csv_rows = list(studies), ["# Seed spread", ""], []
+    example = next(iter(next(iter(runs.values())).values()))
+    lines += [f"{group}, {example['checkpoint_kind']}.pt, teacher1, {example['split']}, offset_linear.", ""]
+    if example["checkpoint_kind"] == "best":
+        lines += ["This checkpoint was selected on valid. Scores on that same split are optimistic.", ""]
     lines += [*(f"- MISSING {note}" for note in notes), ""] if notes else []
 
     lines += ["## 1. Scores per seed", ""]
@@ -211,10 +220,13 @@ def report(runs, notes, studies, group, reference, base, candidate, top):
             known = [v for v in values.values() if v is not None]
             ratio = p = None
             if arm != reference and reference in runs:
-                other = [v for v in (overall(r, metric) for r in runs[reference].values()) if v is not None]
-                if len(known) > 1 and len(other) > 1 and sd(other) > 0:
-                    ratio = sd(known) / sd(other)
-                    p = float(f_distribution.sf(ratio ** 2, len(known) - 1, len(other) - 1))
+                pairs = [(values[s], overall(r, metric)) for s, r in runs[reference].items()
+                         if values.get(s) is not None and overall(r, metric) is not None]
+                if len(pairs) > 1:
+                    own, other = zip(*pairs)
+                    if sd(other) > 0:
+                        ratio = sd(own) / sd(other)
+                        p = float(f_distribution.sf(ratio ** 2, len(pairs) - 1, len(pairs) - 1))
             rows.append([name, arm, *(number(values.get(s)) for s in seeds),
                          number(np.mean(known) if known else None), number(sd(known)), number(ratio), number(p, 3)])
     lines += table(["metric", "arm", *(f"seed {s}" for s in seeds), "mean", "SD", f"SD / {reference}", "F p"], rows)
@@ -282,6 +294,9 @@ def report(runs, notes, studies, group, reference, base, candidate, top):
             continue
         for metric in CASE_METRICS:
             result = paired_cases(runs[first], runs[second], metric)
+            if result is None:
+                lines.append(f"- {first} - {second}, {metric}: no cases defined for both arms on all common seeds")
+                continue
             interval = lambda pair: f"[{number(pair[0], sign=True)}, {number(pair[1], sign=True)}]"
             order = np.argsort(-np.abs(result["delta"]))
             paired.append([f"{first} - {second}", METRICS[metric][0], number(result["mean"], sign=True),
@@ -304,13 +319,6 @@ def report(runs, notes, studies, group, reference, base, candidate, top):
     return "\n".join(lines), csv_rows
 
 
-def study_argument(value):
-    seed, separator, path = value.partition("=")
-    if not separator or not seed.isdigit() or not path:
-        raise argparse.ArgumentTypeError("expected SEED=DIRECTORY")
-    return seed, Path(path).resolve()
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--study", type=study_argument, action="append", required=True, metavar="SEED=DIRECTORY")
@@ -324,9 +332,7 @@ def main():
     parser.add_argument("--top", type=int, default=4, help="cases listed per arm in table 2")
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
-    studies = dict(args.study)
-    if len(studies) != len(args.study) or len(set(studies.values())) != len(studies):
-        parser.error("every seed needs its own --study directory")
+    studies = studies_by_seed(parser, args.study)
     runs, notes = load(studies, args.group, args.arms, args.checkpoint, args.split)
     text, rows = report(runs, notes, studies, args.group, args.reference, args.base, args.candidate, args.top)
     args.output_dir.mkdir(parents=True, exist_ok=True)

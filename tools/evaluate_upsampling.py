@@ -35,7 +35,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tools"))
+
+from tools._studies import parse_seeded_run as parse_run  # noqa: E402
 
 import numpy as np
 import SimpleITK as sitk
@@ -49,23 +50,12 @@ from levelkey.evaluation.volumes import anatomical_diagnostics, evaluate_volumes
 from levelkey.inference.context_cache import iter_cached_logits
 from levelkey.evaluation.numbering import numbering_metrics
 from levelkey.data.volume import aggregate_cases, reconstruct, volume_metrics
-from resolution_ceiling import aligned_linear_matrix, aligned_nearest_index, offset_linear_matrix
+from tools.resolution_ceiling import aligned_linear_matrix, aligned_nearest_index, offset_linear_matrix
 
 VARIANTS = ("V1_floor_nearest", "V2_nearest_logit", "V5_aligned_nearest",
             "V6_aligned_logit", "V7_offset_logit")
 DISCS = range(11, 20)
 CATASTROPHIC_PERCENT = 5.0  # conditional wrong-level, as pre-registered for the reference studies
-
-
-def parse_run(text):
-    try:
-        key, path = text.split("=", 1)
-        arm, seed = key.split(":", 1)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"--run must be ARM:SEED=PATH, got {text!r}")
-    if not arm or not seed or not path:
-        raise argparse.ArgumentTypeError(f"--run must be ARM:SEED=PATH, got {text!r}")
-    return arm, seed, Path(path)
 
 
 def case_logits(model, dataset, indices, record, device, network, batch_size):

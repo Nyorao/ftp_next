@@ -65,14 +65,20 @@ def distance_bin(mm):
     return 0 if mm <= 5 else 1 if mm <= 15 else 2
 
 
-def edge_distance(gt):
-    """In-plane distance (native pixels) of every pixel to the nearest GT label edge."""
-    edge = np.zeros(gt.shape, dtype=bool)
-    rows, cols = gt[1:] != gt[:-1], gt[:, 1:] != gt[:, :-1]
+def label_edges(labels):
+    """Both sides of in-plane label changes under 4-connectivity."""
+    edge = np.zeros(labels.shape, dtype=bool)
+    rows, cols = labels[1:] != labels[:-1], labels[:, 1:] != labels[:, :-1]
     edge[1:] |= rows
     edge[:-1] |= rows
     edge[:, 1:] |= cols
     edge[:, :-1] |= cols
+    return edge
+
+
+def edge_distance(gt):
+    """In-plane distance (native pixels) of every pixel to the nearest GT label edge."""
+    edge = label_edges(gt)
     if not edge.any():
         return np.full(gt.shape, np.inf)
     return ndi.distance_transform_edt(~edge)

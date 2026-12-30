@@ -62,6 +62,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
+from tools._studies import check_scores, studies_by_seed, study_argument, teacher_scores  # noqa: E402
 import boundary_sources as bs  # noqa: E402
 import error_decomposition as ed  # noqa: E402
 
@@ -306,26 +307,15 @@ def decide(strip_share, selection=None, relation=None):
 
 # ---------------------------------------------------------------- study I/O ---
 
-def evaluation_root(study, checkpoint):
-    directory = study / "evaluation" / f"{checkpoint}_valid_offset_linear"
-    renamed = directory.with_name(directory.name + "_teacher1")   # as score.py
-    return renamed if renamed.is_dir() else directory
-
-
 def load_scores(study, budget, arm, checkpoint, seed):
-    folder = evaluation_root(study, checkpoint) / f"pct{budget}" / arm
+    folder = teacher_scores(study, checkpoint) / f"pct{budget}" / arm
     if not (folder / "results.json").is_file():
         raise FileNotFoundError(f"seed {seed}: {folder / 'results.json'} missing: run scripts/score.py "
                                 "(or tools/edge_refiner.py evaluate for a refined arm) with this --checkpoint")
     if not (folder / "predictions").is_dir():
         raise FileNotFoundError(f"seed {seed}: {folder / 'predictions'} missing (score.py --no-predictions?)")
     result = ed.read_json(folder / "results.json")
-    if (result["checkpoint_kind"] != checkpoint or result.get("upsample") != "offset_linear"
-            or result["network"] != "teacher1" or result.get("split", "valid") != "valid"):
-        raise ValueError(f"{folder}: other checkpoint, split, network or upsampling method")
-    recorded = result.get("comparison_protocol", {}).get("seed")
-    if recorded is not None and str(recorded) != seed:
-        raise ValueError(f"{folder}: trained with seed {recorded}, given as {seed}")
+    check_scores(folder, result, seed, checkpoint, "valid", study / f"pct{budget}" / arm)
     return folder, result
 
 
@@ -352,7 +342,7 @@ def run(studies, budget, arm, refined, checkpoint, geometry_manifest):
         for _, result in arms.values():
             if {c["case"] for c in result["cases"]} != set(groups):
                 raise ValueError(f"seed {seed}: scored cases differ from the valid slices")
-    ceilings = [evaluation_root(study, checkpoint) / f"ceiling_{config['image_size']}" / "results.json"
+    ceilings = [teacher_scores(study, checkpoint) / f"ceiling_{config['image_size']}" / "results.json"
                 for study in studies.values()]
     ceiling_rows = next(({c["case"]: c["classes"] for c in ed.read_json(p)["cases"]} for p in ceilings if p.is_file()), None)
     if ceiling_rows is None:
@@ -555,13 +545,6 @@ def report(s, seeds, arm, refined, checkpoint, cases):
 
 # --------------------------------------------------------------------- CLI ---
 
-def study_argument(value):
-    seed, separator, directory = value.partition("=")
-    if not separator or not seed or not directory:
-        raise argparse.ArgumentTypeError("use SEED=DIRECTORY")
-    return seed, Path(directory).resolve()
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--study", type=study_argument, action="append", required=True, metavar="SEED=DIRECTORY")
@@ -572,9 +555,7 @@ def main(argv=None):
     parser.add_argument("--geometry-manifest", type=Path, default=ROOT / "data/spider_image_geometry_manifest.json")
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args(argv)
-    studies = dict(args.study)
-    if len(studies) != len(args.study) or len(set(studies.values())) != len(studies):
-        parser.error("every seed needs its own --study directory")
+    studies = studies_by_seed(parser, args.study)
     cases = run(studies, args.budget, args.arm, args.refined, args.checkpoint, args.geometry_manifest)
     summary = summarise(cases, list(studies), bool(args.refined))
     text = report(summary, list(studies), args.arm, args.refined, args.checkpoint, cases)

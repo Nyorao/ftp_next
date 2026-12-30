@@ -68,6 +68,23 @@ def comparison_protocol(run):
             "split_sha256": _digest({key: sorted(split[key]) for key in SPLIT_FIELDS})}
 
 
+def reference_sampling(config):
+    """Only case-reference arms have a sampling rule. Old configs omit random."""
+    if config.get("reference_condition", "none") != "none" and config.get("reference_sources") != "neighbors":
+        return config.get("reference_sampling", "random")
+    return None
+
+
+def check_case_inventory(run, split, cases, per_case=None):
+    inventory = read_json(run / "split.json")
+    expected = inventory["validation_cases"] if split == "valid" else inventory["split_cases"][split]
+    if not expected or len(expected) != len(set(expected)):
+        raise ValueError(f"{run}: invalid {split} case list in split.json")
+    for rows in (cases, per_case):
+        if rows is not None and sorted(row["case"] for row in rows) != sorted(expected):
+            raise ValueError(f"{run}: {split} cases differ from the run's split.json")
+
+
 def scoring_metadata(manifest, split="valid"):
     # Ignore unrelated train/test rows and absolute paths after a dataset remount.
     rows = [{key: row.get(key) for key in ("case", "verified_geometry", "converted_image_array_sha256",
@@ -228,9 +245,15 @@ def verified_spacing(record, manifest, target_image):
     geometry, row = rows[0]["verified_geometry"], rows[0]
     if list(target_image.GetSize()) != geometry["size_xyz"]:
         raise ValueError(f"{record['case']}: label size differs from the verified geometry")
-    if not row["metadata_fields_requiring_correction"] and not np.allclose(
-            target_image.GetSpacing(), geometry["spacing_xyz_mm"], rtol=0, atol=1e-5):
-        raise ValueError(f"{record['case']}: label header spacing differs from the verified geometry")
+    spacing = np.asarray(geometry["spacing_xyz_mm"], dtype=float)
+    if spacing.shape != (3,) or not np.isfinite(spacing).all() or (spacing <= 0).any():
+        raise ValueError(f"{record['case']}: invalid verified spacing")
+    # A known correction in one field does not exempt the other fields.
+    for field, value in (("spacing_xyz_mm", target_image.GetSpacing()), ("origin_xyz", target_image.GetOrigin()),
+                         ("direction", target_image.GetDirection())):
+        if (field in geometry and field not in row["metadata_fields_requiring_correction"]
+                and not np.allclose(value, geometry[field], rtol=0, atol=1e-5)):
+            raise ValueError(f"{record['case']}: label header {field} differs from the verified geometry")
     return tuple(reversed(geometry["spacing_xyz_mm"])), geometry
 
 
@@ -250,27 +273,31 @@ def score_run(run, checkpoint_name, network, device, manifest, target_dir, save_
         "student1" if read_json(run / "config.json")["method"] == "supervised" else "teacher1")
     protocol = comparison_protocol(run)
     ceiling_path = ceiling_dir / "results.json"
+    sampling = reference_sampling(read_json(run / "config.json"))
     if ceiling_path.exists():
-        check_scoring_metadata(ceiling_path, read_json(ceiling_path), manifest, upsample, split)
+        upper = read_json(ceiling_path)
+        check_scoring_metadata(ceiling_path, upper, manifest, upsample, split)
+        check_case_inventory(run, split, upper["cases"], upper["per_case"])
     if results_path.exists():
         previous = read_json(results_path)
         if (previous["checkpoint_sha256"] != digest or previous["checkpoint_kind"] != checkpoint_name
                 or previous["network"] != network or previous.get("comparison_protocol", protocol) != protocol):
             raise FileExistsError(f"{results_path} scores a different checkpoint, network or data split")
         check_scoring_metadata(results_path, previous, manifest, upsample, split)
-        cases = [c["case"] for c in previous["cases"]]
-        inventory = read_json(run / "split.json")
-        expected = inventory["validation_cases"] if split == "valid" else inventory["split_cases"][split]
-        if sorted(cases) != sorted(expected):
-            raise ValueError(f"{results_path}: cached {split} cases differ from the run's split.json")
+        check_case_inventory(run, split, previous["cases"], previous["per_case"])
+        if previous.get("reference_sampling", sampling) != sampling:
+            raise ValueError(f"{results_path}: cached reference sampling differs from the run")
         missing = save_predictions and not _predictions_complete(target_dir, previous)
         if not missing and ceiling_path.exists():
             print(f"skip {run} (already scored)", flush=True)
-            return dict(previous, comparison_protocol=protocol, upsample=upsample)
+            return dict(previous, comparison_protocol=protocol, upsample=upsample, reference_sampling=sampling)
     model, cfg, payload = load_model(checkpoint, device)
     step = payload["step"]
+    if reference_sampling(payload["config"]) != sampling:
+        raise ValueError(f"{run}: reference sampling differs from the checkpoint")
     seed_everything(cfg)
     dataset, records = prepare_validation(cfg, split=split)
+    check_case_inventory(run, split, records)
     training = run / f"valid_step_{step}.json"
     recorded, logged = None, None
     if split != "valid":
@@ -343,6 +370,7 @@ def score_run(run, checkpoint_name, network, device, manifest, target_dir, save_
               "max_steps": cfg.max_steps, "network": network, "split": split,
               "valid_selected": checkpoint_name == "best", "image_size": cfg.image_size,
               "slice_context": cfg.slice_context, "reference_condition": cfg.reference_condition,
+              "reference_sampling": sampling,
               "counts_match_training_validation": recorded is not None,
               "training_validation_upsample": logged, "upsample": upsample,
               "policy": policy(upsample),
@@ -384,7 +412,8 @@ def summarize(evaluation, scored, upsample=DEFAULT_UPSAMPLE):
     ceiling = sorted(evaluation.glob("ceiling_*/results.json"))
     entries = [("-", path.parent.name, json.loads(path.read_text()), {}) for path in ceiling]
     entries += [(group, arm, result, {"step": result["step"], "epoch": result["epoch"],
-                                      "checkpoint": result["checkpoint_kind"], "network": result["network"]})
+                                      "checkpoint": result["checkpoint_kind"], "network": result["network"],
+                                      "reference_sampling": result.get("reference_sampling")})
                 for (group, arm), result in scored.items()]
     for group, arm, result, extra in entries:
         identity = {"group": group, "arm": arm, **extra}
@@ -400,6 +429,9 @@ def summarize(evaluation, scored, upsample=DEFAULT_UPSAMPLE):
                                                     {"arm": second, **scored[(group, second)]}))
     for name, rows in tables.items():
         write_csv(evaluation / f"{name}.csv", rows)
+    if not tables["paired"]:
+        # A study can lose all pairs when arms are archived. Never expose an old comparison.
+        (evaluation / "paired.csv").unlink(missing_ok=True)
     write_json(evaluation / "policy.json", policy(upsample))
 
 
@@ -419,10 +451,13 @@ def print_overall(scored, evaluation):
 
 def find_runs(output_dir, selected):
     if selected:
+        if any(Path(name).is_absolute() or ".." in Path(name).parts for name in selected):
+            raise ValueError("--runs requires paths relative to the study directory")
         runs = [output_dir / name for name in selected]
     else:
         runs = sorted(path.parent for path in output_dir.rglob("result.json")
-                      if "evaluation" not in path.relative_to(output_dir).parts)
+                      if "evaluation" not in path.relative_to(output_dir).parts
+                      and read_json(path).get("status") == "completed")
     for run in runs:
         if not (run / "result.json").is_file():
             raise FileNotFoundError(f"{run} has no result.json")
@@ -488,10 +523,14 @@ def _score_network(args, output_dir, runs, network, device, manifest):
         if not run.is_dir():
             run = Path(result["run"])
         protocol = comparison_protocol(run)
+        sampling = reference_sampling(read_json(run / "config.json"))
+        check_case_inventory(run, args.split, result["cases"], result["per_case"])
         if (result.get("comparison_protocol", protocol) != protocol
+                or result.get("reference_sampling", sampling) != sampling
                 or file_hash(run / f"{args.checkpoint}.pt") != result["checkpoint_sha256"]):
             raise ValueError(f"{path}: cached checkpoint or protocol changed")
-        scored[(group, relative.name)] = dict(result, comparison_protocol=protocol, upsample=args.upsample)
+        scored[(group, relative.name)] = dict(result, comparison_protocol=protocol, upsample=args.upsample,
+                                              reference_sampling=sampling)
     summarize(evaluation, scored, args.upsample)
     print_overall(scored, evaluation)
     if args.checkpoint == "best":

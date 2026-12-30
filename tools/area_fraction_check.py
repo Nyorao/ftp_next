@@ -48,13 +48,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tools"))
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 
-from evaluate_upsampling import bootstrap, case_logits
+from tools.evaluate_upsampling import bootstrap, case_logits
 from levelkey.data.dataset import _read_transposed
 from levelkey.evaluation.upsample import floor_index
 from levelkey.evaluation.volumes import prepare_validation

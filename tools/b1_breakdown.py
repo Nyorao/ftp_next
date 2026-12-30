@@ -1,10 +1,10 @@
 """Where does an arm's Dice change come from? Paired breakdown of a B1 (pseudo_ruler) run vs its base.
 
-    python tools/b1_breakdown.py --study outputs/jointpos_mt_long_200e_seed42 \
-        --pair pct10/A=pct10/A-B1 --pair pct20/A=pct20/A-B1 [--cases SPIDER_155 SPIDER_181]
+    python tools/b1_breakdown.py --study outputs/jointpos_mt_long_200e_seed42_for_next_20261207 \
+        --pair pct10/A=pct10/A-B1 [--cases SPIDER_155 SPIDER_181]
 
-Needs scripts/score.py results of both runs (<study>/evaluation/<checkpoint>_valid/) and
-the run directories. Reads files only; no GPU. Prints and writes <study>/evaluation/b1_breakdown.md.
+Needs scripts/score.py results and the two run directories. Defaults to V7, teacher1,
+valid. Use --upsample nearest for old scores. Writes b1_breakdown.md next to the tables.
 
 B1 only renumbers vertebra/disc pseudo labels; it never changes tissue, canal or
 background targets. A change that comes from B1's mechanism should therefore show
@@ -22,6 +22,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from levelkey.cli.score import check_case_inventory, comparison_protocol, evaluation_directory  # noqa: E402
 from levelkey.data.volume import CLASS_NAMES  # noqa: E402
 from levelkey.evaluation.scoring import CATASTROPHIC_PERCENT, bootstrap  # noqa: E402
 
@@ -74,11 +75,12 @@ def training_side(run, base):
     return out
 
 
-def curve(run, network="teacher1"):
+def curve(run, upsample):
     values = {}
     for path in run.glob("valid_step_*.json"):
-        overall = read(path)[network]["overall"]
-        values[int(path.stem.split("_")[-1])] = overall["dice"]
+        block = read(path)["teacher1"]
+        if block.get("upsample", "nearest") == upsample:
+            values[int(path.stem.split("_")[-1])] = block["overall"]["dice"]
     return values
 
 
@@ -106,9 +108,19 @@ def case_detail(case, full_a, full_b):
     return lines + [""]
 
 
-def report(study, evaluation, base_name, b1_name, detail=()):
+def report(study, evaluation, base_name, b1_name, detail=(), *, checkpoint, upsample):
     lines = [f"## {base_name} → {b1_name}", ""]
     full_a, full_b = read(evaluation / base_name / "results.json"), read(evaluation / b1_name / "results.json")
+    base_run, b1_run = study / base_name, study / b1_name
+    protocol = comparison_protocol(base_run)
+    if comparison_protocol(b1_run) != protocol:
+        raise ValueError("The runs use different seeds, budgets, data or splits")
+    for run, result in ((base_run, full_a), (b1_run, full_b)):
+        if (result["checkpoint_kind"] != checkpoint or result.get("upsample", "nearest") != upsample
+                or result["network"] != "teacher1" or result["split"] != "valid"
+                or result.get("comparison_protocol", protocol) != protocol):
+            raise ValueError(f"Score protocol differs at {run}")
+        check_case_inventory(run, "valid", result["cases"], result["per_case"])
     a = {r["case"]: r for r in full_a["per_case"]}
     b = {r["case"]: r for r in full_b["per_case"]}
     if set(a) != set(b):
@@ -132,7 +144,6 @@ def report(study, evaluation, base_name, b1_name, detail=()):
         lines.append(f"| {c} | {fmt(delta('dice'), 2, True)} | {fmt(delta('tissue_dice_vertebra'), 2, True)} | "
                      f"{fmt(delta('tissue_dice_disc'), 2, True)} | {fmt(delta('tissue_dice_canal'), 2, True)} | "
                      f"{fmt(a[c]['conditional_wrong_level_percent'])} → {fmt(b[c]['conditional_wrong_level_percent'])} |")
-    base_run, b1_run = study / base_name, study / b1_name
     side = training_side(b1_run, base_run)
     lines += ["", "Training side (steps with pseudo-label weight > 0):", "",
               f"- ruler {side['ruler']}, sigma {side['sigma']}, rulers for {side['cases_with_ruler']}/"
@@ -143,7 +154,7 @@ def report(study, evaluation, base_name, b1_name, detail=()):
               f"of unlabeled pixels; teacher-numbered pixels among them whose argmax B1 changed: "
               f"{fmt(None if side['ruler_changed_fraction'] is None else 100 * side['ruler_changed_fraction'], 3)}%",
               f"- confident pseudo-label coverage: base {fmt(side['base_coverage_s1'], 4)}, B1 {fmt(side['coverage_s1'], 4)}"]
-    ca, cb = curve(base_run), curve(b1_run)
+    ca, cb = curve(base_run, upsample), curve(b1_run, upsample)
     steps = sorted(set(ca) & set(cb))
     if steps:
         diffs = [100 * (cb[s] - ca[s]) for s in steps]
@@ -152,6 +163,8 @@ def report(study, evaluation, base_name, b1_name, detail=()):
                   "| step | " + " | ".join(str(s) for s in steps) + " |", "|---|" + "---:|" * len(steps),
                   "| Δ | " + " | ".join(f"{d:+.2f}" for d in diffs) + " |", "",
                   f"Second half: mean {np.mean(half):+.2f} pp, B1 ahead at {sum(d > 0 for d in half)}/{len(half)} evaluations."]
+    else:
+        lines += ["", f"No shared training validation steps scored with {upsample}. Curve omitted."]
     lines.append("")
     for case in detail:
         lines += case_detail(case, full_a, full_b)
@@ -163,16 +176,21 @@ def main():
     parser.add_argument("--study", type=Path, required=True)
     parser.add_argument("--pair", action="append", required=True, help="BASE=B1, run directories relative to --study")
     parser.add_argument("--checkpoint", choices=("last", "best"), default="last")
+    parser.add_argument("--upsample", choices=("offset_linear", "nearest"), default="offset_linear")
+    parser.add_argument("--output", type=Path, help="optional report path")
     parser.add_argument("--cases", nargs="*", default=(), help="also print per-class Dice and label destinations")
     args = parser.parse_args()
     study = args.study.resolve()
-    evaluation = study / "evaluation" / f"{args.checkpoint}_valid"
-    lines = [f"# B1 breakdown ({args.checkpoint}.pt, valid)", ""]
+    evaluation = evaluation_directory(study, args.checkpoint, args.upsample, "teacher1")
+    lines = [f"# B1 breakdown ({args.checkpoint}.pt, valid, teacher1, {args.upsample})", ""]
     for pair in args.pair:
         base, b1 = pair.split("=", 1)
-        lines += report(study, evaluation, base, b1, args.cases)
+        lines += report(study, evaluation, base, b1, args.cases,
+                        checkpoint=args.checkpoint, upsample=args.upsample)
     text = "\n".join(lines)
-    (evaluation / "b1_breakdown.md").write_text(text)
+    output = args.output or evaluation / "b1_breakdown.md"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(text)
     print(text)
 
 

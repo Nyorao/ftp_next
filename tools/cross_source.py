@@ -8,7 +8,7 @@ Every seed of JOINT-pos-TA has its own frozen A, and A enters twice: during trai
 values, tissue anchor) and again at inference (probabilities of the reference slice and of
 slices i-1/i+1, choice of the reference slice). This tool runs each trained student with the
 valid cache of every seed's A. Student s with A of seed s is the published result and must
-reproduce its saved scores voxel for voxel. The extra source "mean" averages the probabilities
+match its saved prediction and intersection counts by case and class. The extra source "mean" averages the probabilities
 of all the A's and selects the reference slice from the average; it costs one forward pass per
 A at deployment and makes seeds share a teacher, so it is an upper-bound check, not an arm.
 
@@ -35,7 +35,8 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from levelkey.cli.score import predict_case, scoring_metadata, verified_spacing  # noqa: E402
+from tools._studies import teacher_scores  # noqa: E402
+from levelkey.cli.score import comparison_protocol, predict_case, scoring_metadata, verified_spacing  # noqa: E402
 from levelkey.evaluation.scoring import aggregate, bootstrap, case_rows, tissue_and_confusion  # noqa: E402
 from levelkey.evaluation.upsample import DEFAULT_UPSAMPLE  # noqa: E402
 from levelkey.utils import file_hash, read_json, resolve_device, write_json  # noqa: E402
@@ -89,6 +90,8 @@ def check_protocol(runs):
         if cfg.get("reference_condition", "none") == "none":
             raise ValueError(f"{runs[seed]} reads no frozen A")
         cfg.setdefault("reference_sampling", "random")  # historical configs omit random
+    if len({comparison_protocol(run)["split_sha256"] for run in runs.values()}) != 1:
+        raise ValueError("Training or validation split differs between the seeds")
     first = next(iter(configs.values()))
     for key in (*keys, "labeled_cases", "reference_sampling"):
         if any(cfg.get(key) != first.get(key) for cfg in configs.values()):
@@ -121,6 +124,10 @@ def check_own(cell, saved_path, digest):
     saved = read_json(saved_path)
     if saved["checkpoint_sha256"] != digest:
         raise ValueError(f"{saved_path} scores another checkpoint")
+    if saved["network"] != "teacher1" or saved["split"] != "valid" or saved["upsample"] != DEFAULT_UPSAMPLE:
+        raise ValueError(f"{saved_path} uses a different score protocol")
+    if sorted(c["case"] for c in saved["cases"]) != sorted(cell["counts"]):
+        raise ValueError(f"{saved_path}: scored cases differ")
     for case in saved["cases"]:
         if [[r["pred_voxels"], r["intersection_voxels"]] for r in case["classes"]] != cell["counts"][case["case"]]:
             raise ValueError(f"{case['case']}: own-A prediction differs from {saved_path}")
@@ -156,8 +163,7 @@ def compute(runs, args):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 write_json(path, cell)
             if name == student:
-                saved = (run.parents[1] / "evaluation" / f"{args.checkpoint}_valid_{DEFAULT_UPSAMPLE}"
-                         / args.group / args.arm / "results.json")
+                saved = teacher_scores(run.parents[1], args.checkpoint) / args.group / args.arm / "results.json"
                 notes.append(f"student {student} with its own A: " + ("identical to its saved scores"
                              if check_own(cell, saved, digest) else "NOT compared, no saved scores"))
             cells[student, name] = cell
@@ -253,7 +259,7 @@ def report(cells, seeds, notes, cases):
 
 
 def main(argv=None):
-    from tools.seed_variance import study_argument
+    from tools._studies import studies_by_seed, study_argument
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--study", type=study_argument, action="append", required=True, metavar="SEED=DIRECTORY")
     parser.add_argument("--group", default="pct10")
@@ -265,8 +271,8 @@ def main(argv=None):
     parser.add_argument("--device", default="auto")
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args(argv)
-    studies = dict(args.study)
-    if len(studies) != len(args.study) or len(studies) < 2:
+    studies = studies_by_seed(parser, args.study)
+    if len(studies) < 2:
         parser.error("give at least two different seeds")
     if args.only_student is not None and args.only_student not in studies:
         parser.error("--only-student must be one of the supplied study seeds")

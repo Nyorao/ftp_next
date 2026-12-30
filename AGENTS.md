@@ -21,6 +21,11 @@ SPIDER_DIR=/data/zhp/dataset_spine_for_next/spider
 - 10% 长程配置使用 17 个标注病例（344 片），20% 使用 34 个标注病例（713 片）。参考臂及 B1、F1 使用同一数据集、种子和标注划分的冻结 A 与概率缓存。
 - 构建缓存和训练参考臂、B1 时会核对冻结 A 的种子、分辨率、数据根目录、标注与无标注文件、验证病例。迁移冻结 A 时保留同一 run 的 `split.json`。B1 与参考分支一起启用时，两者须使用同一份冻结 A 和训练缓存。
 
+## 输出与复核
+
+- [当前三种子结果](docs/comparison_experiments.md#当前三种子结果)对应已有 10% 研究的 `last.pt`。这三个目录里 `JOINT-pos-TA-K0` 才是固定参考片，`JOINT-pos-TA` 为随机片。新研究的主臂名称仍为 `JOINT-pos-TA`，默认固定片。在保存配置和评分 CSV 中核对 `reference_sampling`。
+- 本机 `outputs/INDEX.md` 列出研究和报告位置。[清理记录](docs/comparison_experiments.md#2026-12-30-清理记录)列出旧诊断、关闭组日志及恢复方式。轨迹用 `tools/case_trajectory.py`，跨种子统计用 `tools/seed_variance.py`。历史训练回执中的 `summary.json` 和 `comparison.json` 按各自训练时的放大方式统计，跨口径差值留空。比较时查同一放大方式下的 `paired.csv`。
+
 ## 零训练预检
 
 - [实验产物和清理记录](docs/comparison_experiments.md#2026-12-22-清理记录)列出已删除的 11 月旧权重、历史工具和归档位置。12 月 E1 的 B、O、O-shuffle 仍保留完整检查点，供轨迹分析和 Q21 使用。
@@ -108,7 +113,7 @@ CONFIGS=configs/reference_joint/seed42
 
 ### 已完成训练的完整评分与配对比较
 
-比较同一数据集、种子、标注预算和验证病例的实验臂。主比较用 `last.pt`。如需单列验证集最优检查点，加 `--checkpoint best` 并注明它由同一验证集选出。对 `for_next` 评分时显式传入该数据的几何清单。
+`scripts/score.py` 默认验证集，仅在用户明确要求时使用 `--split test`。比较同一数据集、种子、标注预算和验证病例的实验臂。主比较用 `last.pt`。如需单列验证集最优检查点，加 `--checkpoint best` 并注明它由同一验证集选出。对 `for_next` 评分时显式传入该数据的几何清单。
 
 ```bash
 "$PYTHON" scripts/score.py --output-dir "$STUDY" \
@@ -143,7 +148,7 @@ CONFIGS=configs/reference_joint/seed42
 
 ### 已关闭的实验
 
-- [K2 系列与 RC、DS 结项记录](docs/k2v2_rc_ds_20261225.md)保存末步整卷结果和逐病例差值。K2、K2-A、K2-B、K2v2 及其衍生实验、RC、DS 均已停止，跳过[原计划](docs/cluster_experiments_20261224.md)里的相关任务与 Q27。旧实现见提交 `5ff4725`。
+- [K2 系列与 RC、DS 结项记录](docs/k2v2_rc_ds_20261225.md)保存末步整卷结果和逐病例差值。K2、K2-A、K2-B、K2v2 及其衍生实验、RC、DS 均已停止，Q27 已取消。旧实现见提交 `5ff4725`，原集群计划见 `f9cd4e7`。[面积监督方案](docs/area_supervision_20261224.md)单独保留。
 - 正式训练与推理使用固定片 JOINT-pos-TA，对应旧研究的 `JOINT-pos-TA-K0`。已关闭组的检查点和 K2 投影权重已永久删除。历史训练和评分回执分别为 `result.archived.json` 和 `results.archived.json`，不再传给 `score.py --runs`。
 
 ### 单卷推理

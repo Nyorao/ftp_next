@@ -75,6 +75,8 @@ from torch.nn import functional as F
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools.error_decomposition import label_edges  # noqa: E402
+
 FAMILY = np.array([0] + [1] * 9 + [2] + [3] * 9)
 TISSUES = ("background", "vertebra", "canal", "disc")
 GROUPS = [np.flatnonzero(FAMILY == t).tolist() for t in range(4)]
@@ -84,17 +86,6 @@ SETTINGS = {"grid_mm": 0.5, "band_mm": 2.0, "patch": 128, "margin": 24, "crop_ma
 
 
 # ------------------------------------------------------------------ geometry ---
-
-def label_edges(labels):
-    """Pixels with a 4-neighbour of another label (both sides of every label change)."""
-    edge = np.zeros(labels.shape, dtype=bool)
-    rows, cols = labels[1:] != labels[:-1], labels[:, 1:] != labels[:, :-1]
-    edge[1:] |= rows
-    edge[:-1] |= rows
-    edge[:, 1:] |= cols
-    edge[:, :-1] |= cols
-    return edge
-
 
 def edge_band(labels, sampling, band_mm):
     """Pixels within band_mm (in-plane, physical) of a label edge."""

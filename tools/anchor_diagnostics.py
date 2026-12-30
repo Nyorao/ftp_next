@@ -54,6 +54,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools._studies import parse_seeded_run as parse_run  # noqa: E402
+
 import numpy as np
 import SimpleITK as sitk
 import torch
@@ -83,19 +85,6 @@ BINS = ("0_5mm", "5_15mm", "over15mm")
 RECTIFY_MARGIN = 8                  # rows beyond the ruler that still count as covered
 RECTIFY_COVERAGE = 0.5              # component share inside the ruler needed to renumber
 SOFT_SIGMAS = (2.0, 4.0, 8.0, 16.0)  # rows; B1 precheck
-
-
-# --------------------------------------------------------------------------- setup
-
-def parse_run(text):
-    try:
-        key, path = text.split("=", 1)
-        arm, seed = key.split(":", 1)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"--run must be ARM:SEED=PATH, got {text!r}")
-    if not arm or not seed or not path:
-        raise argparse.ArgumentTypeError(f"--run must be ARM:SEED=PATH, got {text!r}")
-    return arm, seed, Path(path)
 
 
 class CaseData:

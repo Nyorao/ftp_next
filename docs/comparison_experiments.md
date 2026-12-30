@@ -1,6 +1,6 @@
 # JOINT-pos-TA 对照实验索引
 
-JOINT-pos-TA 是 LevelKey 主方法。后续训练、数据路径及评估口径见 [AGENTS.md](../AGENTS.md)。
+新研究的 LevelKey 主方法为固定参考片 JOINT-pos-TA。后续训练、数据路径及评估口径见 [AGENTS.md](../AGENTS.md)。
 
 [外部对比模型调研](comparison_models_20261228.md)列出首轮复现建议、PromptFix 的提示来源、SSHSNet 的划分调整和 10% 标注下三种子末步结果。
 
@@ -13,15 +13,72 @@ JOINT-pos-TA 是 LevelKey 主方法。后续训练、数据路径及评估口径
 | KV-pos、NB-pos | 分别验证病例参考片和前后邻片 | [各种子训练配置](../configs/reference_joint/) |
 | A-B1 | 节段标尺校正伪标签的实验对照 | [B1 训练](../scripts/run_pseudo_ruler.py) · [配对拆解](../tools/b1_breakdown.py) · [标尺审计](../tools/ruler_audit.py) |
 
-整卷结果和配对区间由 [score.py](../scripts/score.py) 输出。解释后期退化时用 [jointpos_stability.py](../tools/jointpos_stability.py)，研究稀有节段与错号时用 [rare_level_audit.py](../tools/rare_level_audit.py) 和 [anchor_diagnostics.py](../tools/anchor_diagnostics.py)。真实标签的分辨率上限和仅改推理的对照分别用 [resolution_ceiling.py](../tools/resolution_ceiling.py) 和 [evaluate_upsampling.py](../tools/evaluate_upsampling.py)。
+整卷结果和配对区间由 [score.py](../scripts/score.py) 输出。查看单例逐类训练轨迹用 [case_trajectory.py](../tools/case_trajectory.py)，复核冻结 A 的参考片用 [anchor_diagnostics.py](../tools/anchor_diagnostics.py)。[分辨率上限](../tools/resolution_ceiling.py)和[放大方式对照](../tools/evaluate_upsampling.py)保留独立的复核入口。
 
 [行内组织语义实验](row_semantics_plan_20261221.md#7-空间关系监督对齐)在 17 例训练病例中将 T3 相对 T1 的组织检索覆盖率差值从 −0.310 提高到 +2.874 个百分点。K2、K2-A、K2-B 的末步主 Dice 均低于[固定参考片 K0](../scripts/run_fixed_reference.py)。[结项记录](k2v2_rc_ds_20261225.md)汇总 K2 系列和 RC、DS 的配对评分。这些实验已于 2026-12-25 关闭。
 
+## 当前三种子结果
+
+SPIDER `for_next` 的 10% 标注实验使用同一批 17 例标注病例和 21 例验证病例。汇总来自种子 42、43、44 各自的 `teacher1`。V7 将 224 网格的概率放大，恢复切片顺序和方向后在原始 3D 体积上评分，距离使用几何清单的三轴间距。对同一病例跨种子平均配对差后，重采样 21 个病例。表中标准差为种子间的样本标准差。
+
+| 历史 run | 训练选片 | 末步 Dice % | 同集选模 best Dice % | 末步 HD95 mm | 末步条件错号率 % | 严重错号例数 42 / 43 / 44 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| MT | 无 | 82.74 ± 0.59 | 83.54 ± 0.53 | 7.81 | 3.22 | 4 / 3 / 3 |
+| JOINT-pos-TA | 随机 | 84.00 ± 1.53 | 84.55 ± 1.27 | 7.78 | 2.20 | 1 / 3 / 4 |
+| JOINT-pos-TA-K0 | 固定 | **84.49 ± 1.28** | 85.01 ± 0.90 | 6.32 | 1.71 | 1 / 2 / 5 |
+
+以末步 `last.pt` 为主。`best.pt` 由同一验证集选出。严重错号指单例条件错号率超过 5%。各种子重复评估同一批病例。以下差值均为 Dice 百分点。
+
+| 末步比较 | 平均差 | 病例 bootstrap 95% 区间 | 三种子 t 区间 | 提高 / 下降 | 病例中位差 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 固定片 − MT | +1.74 | [+0.45, +3.35] | [−2.55, +6.04] | 17 / 4 | +0.77 |
+| 固定片 − 随机片 | +0.48 | [−0.22, +1.43] | [−0.46, +1.43] | 9 / 12 | −0.04 |
+| 随机片 − MT | +1.26 | [−0.04, +2.82] | [−3.47, +5.99] | 14 / 7 | +0.87 |
+
+固定片相对随机片在三个种子下均值分别增加 0.186、0.35、0.91 个百分点。病例间差异较大，尚不能认定为普遍改善。种子数只有三个，种子区间较宽。固定片与随机片均有组织锚定，估计锚定本身的贡献仍需与相同选片策略的 JOINT-pos 配对。
+
+本机报告在 `outputs/project_review_20261229_2suTj1/`。`last/report.md` 和 `best/report.md` 分开存放，`fixed_check.json` 记录逐种子的几何和计数核验。三组固定片每组均有 21 例、106,573,414 个体素，补评的是种子 43 和 44 的末步。可从仓库根目录复算汇总，`PYTHON` 见 [AGENTS.md](../AGENTS.md)。
+
+```bash
+"$PYTHON" tools/seed_variance.py \
+  --study 42=outputs/jointpos_mt_long_200e_seed42_for_next_20261207 \
+  --study 43=outputs/jointpos_mt_long_200e_seed43_for_next_20261225 \
+  --study 44=outputs/jointpos_mt_long_200e_seed44_for_next_20261225 \
+  --group pct10 --checkpoint last --arms MT JOINT-pos-TA JOINT-pos-TA-K0 \
+  --output-dir "$(mktemp -d outputs/seed_check_XXXXXX)"
+```
+
 ## 实验产物
 
-- 当前 `for_next` 对照研究位于 `outputs/jointpos_mt_long_200e_seed42_for_next_20261207/`。原目录保留在用对照的权重、冻结 A、10% 完整缓存、20% 验证缓存、训练曲线、评分和 `evaluation/for_next_checkpoint_metrics.xlsx`。20% 训练概率可由冻结 A [重新生成](#重建-20-训练缓存)。
+- 种子 43 和 44 的 10% 研究分别在 `outputs/jointpos_mt_long_200e_seed43_for_next_20261225/` 和 `outputs/jointpos_mt_long_200e_seed44_for_next_20261225/`。
+- 种子 42 的 `for_next` 对照研究位于 `outputs/jointpos_mt_long_200e_seed42_for_next_20261207/`。原目录保留在用对照的权重、冻结 A、10% 完整缓存、20% 验证缓存、训练曲线、评分和 `evaluation/for_next_checkpoint_metrics.xlsx`。20% 训练概率可由冻结 A [重新生成](#重建-20-训练缓存)。
 - 旧数据长程研究和三种子对照的 A、KV-pos、NB-pos、JOINT-pos、MERGE-pos 权重仍在原目录。保留原配置、训练日志和评分，供历史复核。
 - 原始 `for_next` 数据在 `/data/zhp/dataset_spine_for_next/spider/`。仓库 `data/` 保留旧数据复核、评分和推理所需的几何清单及审计记录。
+
+## 2026-12-30 清理记录
+
+### 影响实验解读的修复
+
+- 种子 42 的 K0 旧 `comparison.json` 直接将 V7 固定片分数与最近邻随机片分数相减，误报 +6.693 个百分点。统一用 V7 后，固定片减随机片为 **+0.186**。原回执备份在本机复核目录的 `before/seed42/comparison.json`，原位回执保留两份训练分数、差值留空并给出警告。B1 拆解也默认 V7，`--upsample nearest` 可复核旧报告。
+- 长程入口单独重跑一个预算时保留另一预算的记录。配置按检查点规则补齐缺省字段再比较，旧配置不重写。分组汇总区分随机和固定参考片，核对病例、种子和划分。评分核对完整病例清单和三轴几何，已知头信息异常仅豁免清单指定字段。
+- 11 月切片研究的本机目录带 `——切片研究` 后缀。旧汇总入口兼容两种目录，拒绝用病例交集替代完整配对。原 4 组、3 种子结果已复核。
+
+### 已移除的内容与恢复
+
+- 清理前版本为 `f9cd4e7`。`tools/jointpos_stability.py` 和 `tools/rare_level_audit.py` 的推理诊断只支持旧最近邻口径。`tools/prepare_geometry_manifest.py` 属于已退役的原始数据审计流程。旧 `run_experiment.bash` 固定启动 GPU 1 上的 Q21，复核请用 [Q21 正式工具](../tools/probe_disc_boundary_directions.py)。旧文件可用 `git show f9cd4e7:tools/rare_level_audit.py` 等方式查看。
+- `docs/row_ranking_plan_20261223.md` 与 `docs/cluster_experiments_20261224.md` 的排期已结束。保留[结项结果](k2v2_rc_ds_20261225.md)和[有标注面积监督方案](area_supervision_20261224.md)。原方案、原 README 和命令均可在上述提交查阅。
+- 本机 `outputs/_archive_20261230/manifest.tsv` 逐文件记录路径、操作、大小、SHA256 和恢复来源。`archive` 对应 43 个文件，含六个关闭组的 `metrics.jsonl`、旧稳定性与稀有节段报告、行对齐特征缓存和独立作业启动脚本。压缩包内的路径从仓库根目录开始。关闭组的训练与评分回执、逐步验证及 3D 结果仍在原位。
+- `git` 对应两份临时源码目录中的 357 个已逐文件比对的 Git 文件。`duplicate` 对应 21 份与种子 42 的随机片 TA 整卷预测完全一致的复核副本。`cache` 对应 225 个 Python 和 pytest 缓存文件。扣除归档约净释放 **199 MiB**。未移除模型权重、冻结 A 缓存或训练源码快照。
+
+以下命令先校验，再解到单独目录。两份临时源码可在各自的 `src/` 下用 `git archive` 展开清单记录的提交 `6c235e9` 和 `6dcfe06`。
+
+```bash
+ARCHIVE=outputs/_archive_20261230
+(cd "$ARCHIVE" && sha256sum -c SHA256SUMS) &&
+  RESTORE=$(mktemp -d) &&
+  tar -xzf "$ARCHIVE/closed_logs.tar.gz" -C "$RESTORE" &&
+  printf '%s\n' "$RESTORE"
+```
 
 ## 2026-12-22 清理记录
 
@@ -61,7 +118,7 @@ CUDA_VISIBLE_DEVICES=0 "$PYTHON" scripts/build_reference_cache.py \
   --config "$STUDY/pct20/configs/JOINT-pos.json" --device cuda:0
 ```
 
-构建入口会复用验证缓存，完成后写入新回执。请保留旧回执在归档中，避免长程入口误判缓存已齐。此研究的旧配置缺少后来新增的 `pseudo_ruler` 默认字段，直接重跑当前长程入口会在配置比较时退出。
+构建入口会复用验证缓存，完成后写入新回执。请保留旧回执在归档中，避免长程入口误判缓存已齐。长程入口已兼容旧配置中缺失的 `pseudo_ruler` 默认字段。
 
 重建可供新实验使用。原始清单包含运行时间，重建后的哈希会变化。CPU 抽查一例时，1,053,696 个像素中有 5 个的最大概率类别与原 GPU 缓存不同，参考片选择一致。
 
@@ -76,6 +133,19 @@ CUDA_VISIBLE_DEVICES=0 "$PYTHON" scripts/build_reference_cache.py \
 | `reference_joint_20261127——切片研究/cache` | 旧三种子切片研究缓存 |
 | `anchor_diag_pct10_v2`、`anchor_diag_pct20_v2` | 早期参考片诊断输出 |
 | `hierarchical_text_assets_20261108`、`hierarchical_text_balanced_probe_20261109` | 早期固定文本实验的资产与探查结果 |
+
+## 旧数据切片研究
+
+加入组织锚定之前、旧数据划分上的结果（开发验证集 21 例，种子 42/43/44，第 6000 步 EMA 教师）：
+
+| 组 | 主 Dice % | union-present Dice % | 严重错号次数（63 次病例预测中） |
+|---|---|---|---|
+| A | 79.752 | 76.816 | 5 |
+| KV-pos | 80.200 | 78.398 | 3 |
+| NB-pos | 80.439 | 78.389 | 2 |
+| JOINT-pos | 80.898 | 79.194 | 0 |
+
+这些数字有两个限制。第一，没有读 test。第二，JOINT 相对单分支的均值增益几乎全部来自 SPIDER_126 一例的错号修复：去掉这一例，JOINT − NB-pos 为 −0.12pp，区间 [−0.35, +0.07]。严重错号指一次病例预测的条件错号率超过 5%。
 
 ## 历史出处
 
