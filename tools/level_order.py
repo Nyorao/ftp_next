@@ -68,6 +68,7 @@ SAME = 0.5            # discs whose heights differ by less than this share of th
 BELOW = 0.3           # vertebra tissue below the lowest disc, as a share of the usual vertebra: a disc is missing there
 SKIP = 1.0            # joint rule: price of one number more or less than the geometric step
 SHIFTED = 3           # a case is shifted if this many structures are off by the same number
+WHOLE = 0.8           # a piece with this share of its pixels in one place belongs there as a whole
 CONTROLS = {"each": "对照：每个结构各自投票", "joint": "对照：整例联合分配，不许重号"}
 STARTS = {"vote": "全部切片投票定起点（主规则）", "end": "最低的椎间盘记为 1（不用任何编号）", "best": "起点取真值最合适的（只看顺序）"}
 RULES = {**STARTS, **CONTROLS}
@@ -330,6 +331,43 @@ def order_items(volume, target, spacing):
     return items, starts
 
 
+def renumber(volume, spacing, rules=("vote", "each")):
+    """{rule: the prediction with every numbered pixel in front of the canal renumbered by the whole case}.
+
+    A piece of tissue on one slice goes to one place, unless it spans several (a disc between two bodies was
+    missed); then each pixel gets its own. Tissue never changes. Pixels behind the canal line, places without evidence and numbers outside 1..9 keep
+    the predicted class, and so does a case without a chain."""
+    out = {rule: volume.copy() for rule in rules}
+    chain, front = build_chain(volume, spacing)
+    if chain is None:
+        return out
+    tables = Evidence(chain, front, volume, spacing).tables()
+    start, each = voted_start(chain, tables), voted_each(tables)
+    for tissue, offset in ((VERTEBRA, 0), (DISC, 10)):
+        region = (FAMILY[volume] == tissue) & front
+        if not region.any():
+            continue
+        planes, rows, cols = np.nonzero(region)
+        places = chain.places(chain.positions(np.stack((rows, cols), 1) * spacing[1:]), tissue)
+        flat = np.zeros((3, 3, 3), bool)
+        flat[1] = True                                                          # pieces within one slice
+        piece = ndimage.label(region, structure=flat)[0][planes, rows, cols]
+        order = np.argsort(piece, kind="stable")
+        for own in np.split(order, np.flatnonzero(np.diff(piece[order])) + 1):
+            values, counts = np.unique(places[own], return_counts=True)
+            if counts.max() >= WHOLE * len(own):
+                places[own] = values[counts.argmax()]
+        for rule in rules:
+            if rule == "vote":
+                numbers = places + start
+            else:
+                known, inverse = np.unique(places, return_inverse=True)
+                numbers = np.array([each.get((tissue, int(p)), 0) for p in known])[inverse]
+            valid = (numbers >= 1) & (numbers <= 9)
+            out[rule][region] = np.where(valid, numbers + offset, volume[region])
+    return out
+
+
 def three_levels(by_case, key):
     """The three kinds of consistency for one numbering: over slices, no repeats, no common shift."""
     mixed, repeated, shifted, wrong = [], [], [], []
@@ -522,7 +560,8 @@ def report(result, args):
                                  + " | ".join(fmt(right[k], 1) for k in ("best", "own", "vote", "joint")) + " |")
     lines += ["", f"## 判定（{args.main}，投票起点，每个种子都要满足）", ""]
     lines += [f"- {'通过' if ok else '未通过'}：{name}" for name, ok in result["verdict"]["checks"].items()]
-    lines += ["", "**结论：" + ("可以开始设计“组织加相对位置”的训练。" if result["verdict"]["passed"] else "不进入训练设计。") + "** "
+    lines += ["", "**结论：" + ("整例编号规则通过。" if result["verdict"]["passed"] else "整例编号规则未通过。") + "** "
+              "主规则的起点由模型原来的编号投票得到，所以通过不等于可以不学编号；不用编号的结果看“最低的椎间盘记为 1”。"
               "真值只用来判断对错，不参与排序和投票。这里只检验编号，不给出 Dice。"]
     lines += ["", f"## 联合分配能否代替单一起点（{args.main}，每个种子都要满足）", ""]
     lines += [f"- {'通过' if ok else '未通过'}：{name}" for name, ok in result["joint"]["checks"].items()]

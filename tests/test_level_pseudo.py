@@ -1,0 +1,100 @@
+"""tools/level_pseudo.py: whole-case renumbering of accepted pseudo labels."""
+import numpy as np
+import pytest
+import SimpleITK as sitk
+
+from test_level_order import SPACING, spine
+from tools import level_pseudo as lp
+from tools.level_order import renumber
+
+
+def shifted_slices(labels, slices):
+    out = labels.copy()
+    for i in slices:
+        plane = out[i]
+        plane[(plane > 0) & (plane < 9)] += 1
+        plane[(plane > 10) & (plane < 19)] += 1
+    return out
+
+
+def test_renumber_repairs_bodies_and_discs_and_never_the_tissue():
+    labels = spine()
+    prediction = shifted_slices(labels, (2, 3))
+    before = prediction.copy()
+    out = renumber(prediction, SPACING)
+    assert np.array_equal(prediction, before)
+    for volume in out.values():
+        assert np.array_equal(lp.FAMILY[volume], lp.FAMILY[labels])
+    front = np.zeros(labels.shape, bool)
+    for i, plane in enumerate(labels):                      # bodies and discs lie left of the arches
+        for c in np.unique(plane[(plane > 0) & (plane != 10)]):
+            cols = np.nonzero(plane == c)[1]
+            front[i] |= (plane == c) & (np.arange(plane.shape[1]) < cols.min() + 32)
+    assert np.array_equal(out["vote"][front], labels[front])
+    arches = lp.NUMBERED[labels] & ~front
+    assert np.array_equal(out["vote"][arches], prediction[arches])      # behind the canal: number kept
+
+
+def test_case_counts_use_accepted_pixels_with_the_right_tissue_only():
+    labels = spine()
+    prediction = shifted_slices(labels, (2,))
+    prediction[4][labels[4] == 3] = 0                       # tissue error: not counted
+    accepted = np.ones(labels.shape, bool)
+    accepted[3] = False
+    row = lp.case_counts(labels, prediction, accepted, SPACING)
+    use = accepted & lp.NUMBERED[labels] & (prediction != 0)
+    assert row["pixels"] == use.sum() and row["wrong"] == (use & (prediction != labels)).sum()
+    assert row["vote"]["fixed"] > .7 * row["wrong"] and row["vote"]["broken"] == 0
+    assert lp.case_counts(labels, prediction, np.zeros_like(accepted), SPACING)["pixels"] == 0
+
+
+def test_tilted_ends_go_with_their_body_and_joined_bodies_are_split():
+    labels = spine()
+    for plane in labels:                                    # upper back corners lean over the next disc
+        for c in range(1, 7):
+            rows, cols = np.nonzero((plane == c) & (np.arange(plane.shape[1]) < 60))
+            if len(rows):
+                back = cols.max()
+                plane[rows.min() - 5:rows.min(), back - 4:back + 1] = c
+    out = renumber(labels, SPACING)["vote"]
+    assert np.array_equal(out, labels)
+    prediction = labels.copy()
+    plane = prediction[4]
+    plane[plane == 14] = 4                                  # the disc between 3 and 4 is missed on one slice
+    plane[plane == 3] = 4
+    front = np.arange(labels.shape[2]) < 45
+    out = renumber(prediction, SPACING)["vote"][4]
+    assert (out == labels[4])[(labels[4] == 3) & front].mean() > .9
+
+
+def test_no_canal_leaves_the_labels_alone():
+    labels = spine()
+    labels[labels == 10] = 0
+    assert all(np.array_equal(v, labels) for v in renumber(labels, SPACING).values())
+
+
+def test_grid_spacing_scales_the_native_header(tmp_path):
+    folder = tmp_path / "mha/train/label"
+    folder.mkdir(parents=True)
+    image = sitk.GetImageFromArray(np.zeros((448, 336, 17), np.uint8))      # SI, AP, slice
+    image.SetSpacing((4.0, 0.8, 0.5))
+    sitk.WriteImage(image, str(folder / "SPIDER_001.mha"))
+    assert lp.grid_spacing(tmp_path / "png", "SPIDER_001", 17, (224, 224)) == pytest.approx([4.0, 1.0, 1.2])
+    with pytest.raises(ValueError, match="slices"):
+        lp.grid_spacing(tmp_path / "png", "SPIDER_001", 16, (224, 224))
+
+
+def test_verdict_rules():
+    case = lambda pixels, wrong, fixed, broken: {"pixels": pixels, "wrong": wrong, **{
+        rule: {"fixed": fixed, "broken": broken} for rule in lp.RULES}}
+    def passed(rows, rest=None):
+        return all(lp.verdict({"43": lp.pool(rows)}, {"43": lp.pool(rest or rows)}).values())
+    good = {"a": case(10000, 200, 150, 10), "b": case(10000, 0, 0, 0)}
+    assert passed(good)
+    assert not passed({"a": case(10000, 40, 40, 0)})                      # nothing to repair
+    assert not passed({"a": case(10000, 200, 90, 0)})                     # repairs under half
+    assert not passed({"a": case(100000, 2000, 1900, 600)})               # breaks over 0.5%
+    assert not passed({**good, "c": case(100, 0, 0, 11)})                 # one case loses 11 points
+    assert not passed(good, {"b": good["b"]})                             # all of it from one case
+    row = lp.pool(good)
+    assert row["wrong_percent"] == 1 and row["vote"]["net_percent"] == 70 and row["vote"]["left_percent"] == pytest.approx(.3)
