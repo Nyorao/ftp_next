@@ -201,7 +201,7 @@ def scored_arms(args, studies, arms):
 
 
 def iter_valid_cases(scored, png):
-    """(case, slice axis, labels, {(arm, seed): prediction}); every saved volume is checked against its scores."""
+    """(case, geometry record, labels, {(arm, seed): prediction}); every saved volume is checked against its scores."""
     import SimpleITK as sitk
     from levelkey.data.volume import group_complete_slices
     from levelkey.evaluation.volumes import _audit_raw_case
@@ -219,7 +219,7 @@ def iter_valid_cases(scored, png):
                 prediction = sitk.GetArrayFromImage(sitk.ReadImage(str(folder / "predictions" / f"{case}.mha")))
                 check_prediction(case, prediction, target, classes[case])
                 predictions[arm, seed] = prediction
-        yield case, record["slice_axis"], target, predictions
+        yield case, record, target, predictions
         print(case, flush=True)
 
 
@@ -231,7 +231,8 @@ def run_slices(args, studies):
             raise FileNotFoundError(f"{arm}: no scores in any study. " + " ".join(notes))
     values = {arm: {seed: {} for seed in by_seed} for arm, by_seed in scored.items() if by_seed}
     labels = {}
-    for case, axis, target, predictions in iter_valid_cases(scored, png):
+    for case, record, target, predictions in iter_valid_cases(scored, png):
+        axis = record["slice_axis"]
         labels[case] = case_consistency(target, target, axis)
         for (arm, seed), prediction in predictions.items():
             values[arm][seed][case] = case_consistency(prediction, target, axis)
@@ -416,7 +417,8 @@ def run_evidence(args, studies):
     pixels = {arm: {seed: {} for seed in by_seed} for arm, by_seed in scored.items() if by_seed}
     items, labels = {seed: {} for seed in studies}, {}
     front = lambda volume, axis: np.moveaxis(volume, axis, 0).astype(np.int64)
-    for case, axis, target, predictions in iter_valid_cases(scored, png):
+    for case, record, target, predictions in iter_valid_cases(scored, png):
+        axis = record["slice_axis"]
         gt = front(target, axis)
         predictions = {key: front(v, axis) for key, v in predictions.items()}
         labels[case] = {k: distance_counts(gt, gt, k) for k in STEPS}

@@ -10,6 +10,7 @@ import SimpleITK as sitk
 import torch
 
 from tools import level_consistency as lc
+from tools import level_order
 
 
 def column(slices=4):
@@ -216,6 +217,9 @@ def test_both_commands_on_trained_runs(tmp_path, monkeypatch, spider_data, two_c
         assert result["labels"]["SPIDER_003"]["different"] == 0
         result = lc.main(["evidence", *common])
         assert set(result["distance"]) == {"MT", "A", "JOINT-pos-TA-K0"} and result["evidence"]["42"]["items"] >= 0
+        result = level_order.main(["--study", f"42={study}", "--output-dir", str(tmp_path / "order")])
+        assert set(result["arms"]) == {"MT", "JOINT-pos-TA-K0"} and not result["verdict"]["passed"]
+        assert {p.name for p in (tmp_path / "order").iterdir()} == {"order.md", "order.json"}
         result = lc.main(["list", *common, "--device", "cpu", "--arms", "MT", "--gradings", str(gradings),
                           "--geometry-manifest", str(manifest)])
     assert result["lists"] == {"SPIDER_001": [1], "SPIDER_002": [1, 2]}
