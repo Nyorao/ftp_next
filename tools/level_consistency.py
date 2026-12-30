@@ -3,7 +3,9 @@
     python tools/level_consistency.py slices --study 43=<study43> --study 44=<study44> --output-dir <out>
     python tools/level_consistency.py list   --study 43=<study43> --study 44=<study44> --output-dir <out> --device cuda:0
 
-Rules and thresholds below were fixed on 2026-12-30, before any real result.
+    python tools/level_consistency.py evidence --study 43=<study43> --study 44=<study44> --output-dir <out>
+
+Rules and thresholds below were fixed on 2026-12-30, before any real result of the command they belong to.
 
 slices (CPU; reads the volumes saved by scripts/score.py and the valid labels)
     For every pair of neighbouring slices, at every pixel that carries the same vertebra or disc in the
@@ -33,7 +35,19 @@ list (one inference pass over the unlabelled training cases)
     their labelled discs. "Shuffled" gives each case another case's list (10 draws).
     Limits: final teacher only, no augmentation; training sees earlier, weaker teachers.
 
-Writes slices.{md,json} / list.{md,json}. Test data is never opened.
+evidence (CPU, saved volumes; is there case-level information the main arm does not use?)
+    1. Distance: compare a slice with the slices k = 1..6 away at the same place. Which share of the wrong
+       levels does a disagreement find, and which share of the flagged pixels is really wrong?
+    2. Whole case: read frozen A in the SI rows of a structure, on the one reference slice or on all slices.
+       Does the whole case name the level right where the main arm is wrong?
+    3. Segments: three consecutive groups of slices name the level separately. Does their common answer find
+       the main arm's mistakes?
+    Each passes only if every seed does: 1 and 3 find >= 50% of the mistakes with >= 70% precision (1 at one
+    and the same k, the best of six, so slightly optimistic); 2 is right on >= 10 points more of the main arm's
+    mistakes than the reference slice alone, and not less often right overall.
+    Labels choose the rows and judge the answer, so all of these are upper bounds of a trained module.
+
+Writes slices.{md,json} / list.{md,json} / evidence.{md,json}. Test data is never opened.
 """
 import argparse
 import json
@@ -54,6 +68,8 @@ NUMBERED = (FAMILY == 1) | (FAMILY == 3)
 VERTEBRAE, DISCS = range(1, 10), range(11, 20)
 MIN_PIXELS = 20
 MIN_REMOVED, MIN_WRONG, LIST_MATCH, SHUFFLES = 0.5, 90.0, 16 / 17, 10
+STEPS = (1, 2, 3, 4, 5, 6)
+MIN_FOUND, MIN_PRECISION, MIN_GAIN = 50.0, 70.0, 10.0
 SLICE_METRICS = {"different": "编号不同 %", "same_wrong": "同样错 %", "disagreement": "相邻不一致 %（不看真值）",
                  "mixed": "编号混杂的结构 %"}
 
@@ -162,11 +178,8 @@ def check_prediction(case, prediction, target, classes):
             raise ValueError(f"{case} class {row['class_id']}: the saved prediction is not the scored one")
 
 
-def run_slices(args, studies):
-    import SimpleITK as sitk
-    from levelkey.data.volume import group_complete_slices
-    from levelkey.evaluation.volumes import _audit_raw_case
-    arms = list(dict.fromkeys([args.base, *args.arms, args.main]))
+def scored_arms(args, studies, arms):
+    """{arm: {seed: (score folder, {case: class rows})}}, notes on missing scores, and the dataset root."""
     scored, roots, notes = {arm: {} for arm in arms}, set(), []
     for seed, study in studies.items():
         for arm in arms:
@@ -182,30 +195,46 @@ def run_slices(args, studies):
                                  "Studies from before 2026-12-29 call it JOINT-pos-TA-K0")
             scored[arm][seed] = folder, {row["case"]: row["classes"] for row in result["cases"]}
             roots.add(read_json(study / args.group / arm / "config.json")["root_path"])
-    for arm in (args.base, args.main):
-        if not scored[arm]:
-            raise FileNotFoundError(f"{arm}: no scores in any study. " + " ".join(notes))
-    if len({str(Path(r).resolve()) for r in roots}) != 1:
+    if len({str(Path(r).resolve()) for r in roots}) > 1:
         raise ValueError(f"The runs use different datasets: {sorted(roots)}")
-    png = Path(roots.pop())
+    return scored, notes, Path(roots.pop()) if roots else None
+
+
+def iter_valid_cases(scored, png):
+    """(case, slice axis, labels, {(arm, seed): prediction}); every saved volume is checked against its scores."""
+    import SimpleITK as sitk
+    from levelkey.data.volume import group_complete_slices
+    from levelkey.evaluation.volumes import _audit_raw_case
     groups = group_complete_slices(sorted(p.name for p in (png / "valid/image").glob("*.png")))
     for arm, by_seed in scored.items():
         for seed, (_, cases) in by_seed.items():
             if set(cases) != set(groups):
                 raise ValueError(f"seed {seed} {arm}: scored cases differ from the valid split")
-    values = {arm: {seed: {} for seed in by_seed} for arm, by_seed in scored.items() if by_seed}
-    labels = {}
     for case, names in groups.items():
         record = _audit_raw_case(png, png.parent / "mha", "valid", case, names)
         target = sitk.GetArrayFromImage(sitk.ReadImage(record["reference"]))
-        labels[case] = case_consistency(target, target, record["slice_axis"])
-        for arm, by_seed in values.items():
-            for seed in by_seed:
-                folder, classes = scored[arm][seed]
+        predictions = {}
+        for arm, by_seed in scored.items():
+            for seed, (folder, classes) in by_seed.items():
                 prediction = sitk.GetArrayFromImage(sitk.ReadImage(str(folder / "predictions" / f"{case}.mha")))
                 check_prediction(case, prediction, target, classes[case])
-                by_seed[seed][case] = case_consistency(prediction, target, record["slice_axis"])
+                predictions[arm, seed] = prediction
+        yield case, record["slice_axis"], target, predictions
         print(case, flush=True)
+
+
+def run_slices(args, studies):
+    arms = list(dict.fromkeys([args.base, *args.arms, args.main]))
+    scored, notes, png = scored_arms(args, studies, arms)
+    for arm in (args.base, args.main):
+        if not scored[arm]:
+            raise FileNotFoundError(f"{arm}: no scores in any study. " + " ".join(notes))
+    values = {arm: {seed: {} for seed in by_seed} for arm, by_seed in scored.items() if by_seed}
+    labels = {}
+    for case, axis, target, predictions in iter_valid_cases(scored, png):
+        labels[case] = case_consistency(target, target, axis)
+        for (arm, seed), prediction in predictions.items():
+            values[arm][seed][case] = case_consistency(prediction, target, axis)
     result = {"checkpoint": args.checkpoint, "group": args.group, "notes": notes, "labels": labels, "arms": values,
               "comparisons": {base: {m: compare(values[base], values[args.main], m) for m in SLICE_METRICS}
                               for base in values if base != args.main}}
@@ -258,6 +287,200 @@ def slices_report(result, args):
                 if row["mixed_structures"] or row["wrong_structures"]:
                     lines.append(f"| {case} | {arm} | {seed} | {fmt(row['different'])} | {fmt(row['same_wrong'])} | "
                                  f"{names(row['mixed_structures'])} | {names(row['wrong_structures'])} |")
+    return lines
+
+
+# ---------------------------------------------------------------- evidence ---
+
+def distance_counts(volume, target, step):
+    """Pixel counts of comparing slice i with i-step and i+step at the same place. Arrays are [slice, SI, AP].
+
+    A centre pixel counts when its label is a vertebra or disc and the arm has the right tissue. It is flagged
+    when either partner has the same tissue and another level there (label-free rule)."""
+    counts = dict.fromkeys(("pixels", "wrong", "flagged", "flagged_wrong"), 0)
+    for i in range(len(volume)):
+        spot = np.nonzero(NUMBERED[target[i]])          # only labelled vertebra and disc pixels matter
+        centre, gt = volume[i][spot], target[i][spot]
+        use = FAMILY[centre] == FAMILY[gt]
+        flag = np.zeros_like(use)
+        for j in (i - step, i + step):
+            if 0 <= j < len(volume):
+                partner = volume[j][spot]
+                flag |= (FAMILY[partner] == FAMILY[centre]) & (partner != centre)
+        flag, wrong = flag & use, use & (centre != gt)
+        counts["wrong"] += int(wrong.sum())
+        counts["flagged"] += int(flag.sum())
+        counts["flagged_wrong"] += int((flag & wrong).sum())
+        counts["pixels"] += int(use.sum())
+    return counts
+
+
+def reference_slice(volume):
+    """The arm's case reference rule (largest predicted canal area), here on the native grid."""
+    from levelkey.data.reference_cache import select_reference
+    return select_reference([{"canal_area": int((v == 10).sum())} for v in volume])
+
+
+def row_profiles(volume):
+    """[slice, SI row, class] pixel counts: all that keys made of the SI position can tell apart."""
+    slices, rows = volume.shape[:2]
+    keys = np.arange(slices * rows).reshape(slices, rows, 1) * 20 + volume
+    return np.bincount(keys.ravel(), minlength=slices * rows * 20).reshape(slices, rows, 20)
+
+
+def named_level(histogram, family):
+    """Majority level of one tissue in a class histogram; 0 = fewer than MIN_PIXELS pixels of evidence."""
+    votes = np.where((FAMILY == family) & NUMBERED, histogram, 0)
+    return int(votes.argmax()) if votes.sum() >= MIN_PIXELS else 0
+
+
+def thirds(volume):
+    """Slices with vertebra or disc pixels, split into three consecutive groups."""
+    used = [i for i, v in enumerate(volume) if NUMBERED[v].sum() >= MIN_PIXELS]
+    return [g for g in np.array_split(used, 3) if len(g)]
+
+
+def evidence_items(main, source, target):
+    """One row per labelled structure and slice: the level given by the main arm and by each kind of evidence.
+
+    source = frozen A on every slice. Evidence is read as the case branch can read it: A's pixels of the same
+    tissue in the SI rows the structure takes up on the target slice."""
+    profile, truth = row_profiles(source), row_profiles(target)
+    r, groups = reference_slice(source), thirds(source)
+    whole, whole_truth = profile.sum(0), truth.sum(0)
+    parts = [profile[g].sum(0) for g in groups]
+    items = []
+    for i, (pred, gt) in enumerate(zip(main, target)):
+        for c in np.flatnonzero(NUMBERED):
+            c, family = int(c), FAMILY[c]
+            region = gt == c
+            if region.sum() < MIN_PIXELS:
+                continue
+            own = np.bincount(pred[region], minlength=20)
+            level = named_level(own, family)
+            if not level:
+                continue        # the arm missed the tissue: not a numbering question
+            rows = truth[i, :, c]
+            read = lambda table: named_level(rows @ table, family)
+            votes = [v for v in map(read, parts) if v]
+            items.append(dict(slice=i, level=c, main=level, reference=read(profile[r]), whole=read(whole),
+                              label_reference=read(truth[r]), label_whole=read(whole_truth),
+                              segments=votes[0] if len(votes) >= 2 and len(set(votes)) == 1 else 0))
+    return items
+
+
+EVIDENCE = {"reference": "单张参考片", "whole": "整例全部切片", "segments": "三段一致的结果",
+            "label_reference": "参考片换成真值（几何上限）", "label_whole": "全部切片换成真值（几何上限）"}
+
+
+def evidence_summary(items):
+    wrong = [x for x in items if x["main"] != x["level"]]
+    right = [x for x in items if x["main"] == x["level"]]
+    out = {"items": len(items), "wrong": len(wrong)}
+    for key in EVIDENCE:
+        flagged = [x for x in items if x[key] and x[key] != x["main"]]
+        out[key] = {"correct": percent(sum(x[key] == x["level"] for x in items), len(items)),
+                    "correct_when_main_wrong": percent(sum(x[key] == x["level"] for x in wrong), len(wrong)),
+                    "wrong_when_main_right": percent(sum(x[key] not in (0, x["level"]) for x in right), len(right)),
+                    "found": percent(sum(x[key] not in (0, x["main"]) for x in wrong), len(wrong)),
+                    "precision": percent(sum(x["main"] != x["level"] for x in flagged), len(flagged)),
+                    "silent": percent(sum(not x[key] for x in items), len(items))}
+    return out
+
+
+def hardest(by_case, key):
+    return max(sorted(by_case), key=lambda c: by_case[c][key])
+
+
+def evidence_verdict(distance, evidence):
+    """distance[seed][step], evidence[seed]: the main arm's pooled numbers. Fixed before any real result."""
+    ok = lambda row: None not in (row["found"], row["precision"]) and (
+        row["found"] >= MIN_FOUND and row["precision"] >= MIN_PRECISION)
+    steps = [k for k in STEPS if all(ok(rows[k]) for rows in distance.values())]
+
+    def adds(row):
+        one, many = row["reference"], row["whole"]
+        gain = [many["correct_when_main_wrong"], one["correct_when_main_wrong"]]
+        return None not in gain and gain[0] - gain[1] >= MIN_GAIN and many["correct"] >= one["correct"]
+    return {"distance": {"passed": bool(steps), "steps": steps},
+            "whole": {"passed": all(adds(row) for row in evidence.values())},
+            "segments": {"passed": all(ok(row["segments"]) for row in evidence.values())}}
+
+
+def run_evidence(args, studies):
+    arms = list(dict.fromkeys([*args.arms, args.source, args.main]))
+    scored, notes, png = scored_arms(args, studies, arms)
+    missing = [f"seed {s} {arm}" for arm in (args.source, args.main) for s in studies if s not in scored[arm]]
+    if missing:
+        raise FileNotFoundError(f"No scores for {', '.join(missing)}. " + " ".join(notes))
+    pixels = {arm: {seed: {} for seed in by_seed} for arm, by_seed in scored.items() if by_seed}
+    items, labels = {seed: {} for seed in studies}, {}
+    front = lambda volume, axis: np.moveaxis(volume, axis, 0).astype(np.int64)
+    for case, axis, target, predictions in iter_valid_cases(scored, png):
+        gt = front(target, axis)
+        predictions = {key: front(v, axis) for key, v in predictions.items()}
+        labels[case] = {k: distance_counts(gt, gt, k) for k in STEPS}
+        for (arm, seed), volume in predictions.items():
+            pixels[arm][seed][case] = {k: distance_counts(volume, gt, k) for k in STEPS}
+        for seed in studies:
+            items[seed][case] = evidence_items(predictions[args.main, seed], predictions[args.source, seed], gt)
+
+    def pooled(by_case, step, skip=None):
+        total = {k: sum(rows[step][k] for c, rows in by_case.items() if c != skip)
+                 for k in ("wrong", "flagged", "flagged_wrong", "pixels")}
+        return dict(total, found=percent(total["flagged_wrong"], total["wrong"]),
+                    precision=percent(total["flagged_wrong"], total["flagged"]),
+                    flagged_percent=percent(total["flagged"], total["pixels"]))
+    result = {"checkpoint": args.checkpoint, "group": args.group, "notes": notes, "source": args.source,
+              "labels": {k: pooled(labels, k)["flagged_percent"] for k in STEPS}, "distance": {}, "evidence": {},
+              "without_hardest": {}, "items": items}
+    for arm, by_seed in pixels.items():
+        result["distance"][arm] = {seed: {k: pooled(rows, k) for k in STEPS} for seed, rows in by_seed.items()}
+    for seed, by_case in items.items():
+        counts = {c: {"wrong": sum(x["main"] != x["level"] for x in rows)} for c, rows in by_case.items()}
+        skip = hardest(counts, "wrong")
+        flat = lambda omit=None: [x for c, rows in by_case.items() if c != omit for x in rows]
+        result["evidence"][seed] = evidence_summary(flat())
+        result["without_hardest"][seed] = {"case": skip, **evidence_summary(flat(skip))}
+    result["verdict"] = evidence_verdict(result["distance"][args.main], result["evidence"])
+    return result, evidence_report(result, args)
+
+
+def evidence_report(result, args):
+    lines = [f"# 整例信息够不够（{args.group}，{args.checkpoint}.pt，不训练）", "",
+             "用真值只为判断对错。编号错误指组织判对、节段判错。各病例合并计数，所以错误多的病例影响更大。", ""]
+    lines += [f"- 缺失：{note}" for note in result["notes"]] + ([""] if result["notes"] else [])
+    lines += ["## 隔多远的切片能发现错误", "",
+              "把一片与前后各隔 k 片的同一位置比较，任一片组织相同而编号不同，就标出这个像素。", "",
+              "| 方法 | 种子 | 间隔 k | 标出 % | 发现的编号错误 % | 标出中真错 % |", "| --- | --- | ---: | ---: | ---: | ---: |"]
+    lines += [f"| 真值 | – | {k} | {fmt(v)} | – | – |" for k, v in result["labels"].items()]
+    for arm, by_seed in result["distance"].items():
+        for seed, rows in by_seed.items():
+            lines += [f"| {arm} | {seed} | {k} | {fmt(v['flagged_percent'])} | {fmt(v['found'], 1)} | "
+                      f"{fmt(v['precision'], 1)} |" for k, v in rows.items()]
+    lines += ["", f"## 整例汇总与分段互检（证据来自 {result['source']}）", "",
+              f"每行统计“一个真值结构在一张切片上”的编号。证据按行读取，与现有参考分支能读到的内容相同。"
+              f"“三段”把有结构的切片从一侧到另一侧分成三组，至少两组有证据且全部一致才给出编号。", "",
+              f"| 种子 | 范围 | 证据 | 编号正确 % | {args.main} 判错时它判对 % | {args.main} 判对时它判错 % | "
+              "发现错误 % | 标出中真错 % | 给不出编号 % |", "| --- | --- | --- |" + " ---: |" * 6]
+    for seed in result["evidence"]:
+        rest = result["without_hardest"][seed]
+        for name, row in ((f"全部（{result['evidence'][seed]['wrong']}/{result['evidence'][seed]['items']} 判错）",
+                           result["evidence"][seed]), (f"去掉 {rest['case']}（{rest['wrong']}/{rest['items']}）", rest)):
+            for key, label in EVIDENCE.items():
+                v = row[key]
+                lines.append(f"| {seed} | {name} | {label} | " + " | ".join(fmt(v[k], 1) for k in (
+                    "correct", "correct_when_main_wrong", "wrong_when_main_right", "found", "precision", "silent")) + " |")
+    v = result["verdict"]
+    say = lambda ok: "通过" if ok else "未通过"
+    lines += ["", "## 判定（门槛在看结果前写定，每个种子都要满足）", "",
+              f"- 跨片比较：{say(v['distance']['passed'])}。同一个间隔下发现至少 {MIN_FOUND:.0f}% 的错误，且标出的至少 "
+              f"{MIN_PRECISION:.0f}% 真错。满足的间隔：{v['distance']['steps'] or '无'}。",
+              f"- 整例汇总：{say(v['whole']['passed'])}。{args.main} 判错时，全部切片比单张参考片多判对至少 "
+              f"{MIN_GAIN:.0f} 个百分点，且总正确率不更低。",
+              f"- 分段互检：{say(v['segments']['passed'])}。发现至少 {MIN_FOUND:.0f}% 的错误，且标出的至少 "
+              f"{MIN_PRECISION:.0f}% 真错。", "",
+              "通过只说明信息存在，不说明网络训练后会用它。参考片在原始分辨率上重新选取，可能与训练缓存选的差一片。"]
     return lines
 
 
@@ -498,7 +721,7 @@ def list_report(result, args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("slices", "list"):
+    for name in ("slices", "evidence", "list"):
         p = commands.add_parser(name)
         p.add_argument("--study", type=study_argument, action="append", required=True, metavar="SEED=DIR")
         p.add_argument("--group", default="pct10")
@@ -508,6 +731,9 @@ def main(argv=None):
         if name == "slices":
             p.add_argument("--base", default="MT")
             p.add_argument("--arms", nargs="*", default=["A"], help="further arms to compare with --main")
+        elif name == "evidence":
+            p.add_argument("--source", default="A", help="arm whose predictions the reference branches read")
+            p.add_argument("--arms", nargs="*", default=["MT"], help="further arms for the distance table")
         else:
             p.add_argument("--arms", nargs="*", default=[], help="further arms, e.g. MT")
             p.add_argument("--gradings", help="radiological_gradings.csv (default: next to the source images)")
@@ -518,7 +744,8 @@ def main(argv=None):
     studies = studies_by_seed(parser, args.study)
     if args.command == "list":
         args.arms = list(dict.fromkeys([args.main, *args.arms]))
-    result, lines = (run_slices if args.command == "slices" else run_list)(args, studies)
+    run = {"slices": run_slices, "evidence": run_evidence, "list": run_list}[args.command]
+    result, lines = run(args, studies)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / f"{args.command}.md").write_text("\n".join(lines) + "\n")
     (args.output_dir / f"{args.command}.json").write_text(json.dumps(result, ensure_ascii=False) + "\n")

@@ -109,6 +109,61 @@ def test_accepted_pseudo_labels_equal_the_training_loss():
         assert counts == metrics["selected_pixels_per_class"] and 0 < sum(counts) < 576
 
 
+def stack(slices=9):
+    """[slice, SI, AP] labels of column()."""
+    return np.moveaxis(column(slices), 2, 0).astype(np.int64)
+
+
+def test_distance_counts_find_a_lone_slice_and_miss_a_run_of_equal_mistakes():
+    target = stack()
+    area = int((target[0] == 2).sum())
+    lone = target.copy()
+    lone[4][target[4] == 2] = 3
+    row = lc.distance_counts(lone, target, 1)                   # slice 4 and its two right neighbours are flagged
+    assert (row["wrong"], row["flagged"], row["flagged_wrong"]) == (area, 3 * area, area)
+    run = target.copy()
+    run[3:6][target[3:6] == 2] = 3
+    assert lc.distance_counts(run, target, 1)["flagged_wrong"] == 2 * area      # the middle of the run is missed
+    assert lc.distance_counts(run, target, 3)["flagged_wrong"] == 3 * area
+    everywhere = np.where(target == 2, 3, target)
+    assert lc.distance_counts(everywhere, target, 2)["flagged"] == 0
+
+
+def test_whole_case_corrects_a_bad_reference_slice_and_segments_must_agree():
+    target = stack()
+    source = target.copy()
+    source[:, 5:50, 14:17] = 10                                 # canal, largest on slice 4: the reference
+    source[4, 5:50, 14:18] = 10
+    assert lc.reference_slice(source) == 4
+    source[4][target[4] == 2] = 3
+    main = target.copy()
+    main[7][target[7] == 2] = 3
+    items = lc.evidence_items(main, source, target)
+    assert len(items) == 9 * 4 and [len(g) for g in lc.thirds(source)] == [3, 3, 3]
+    row = lc.evidence_summary(items)
+    assert row["wrong"] == 1
+    assert row["reference"]["correct_when_main_wrong"] == 0 and row["whole"]["correct_when_main_wrong"] == 100
+    assert row["segments"]["found"] == row["segments"]["precision"] == 100 and row["segments"]["silent"] == 0
+    assert row["label_reference"]["correct"] == row["label_whole"]["correct"] == 100
+    source[3:6][target[3:6] == 2] = 3                           # one whole group disagrees: no common answer
+    row = lc.evidence_summary(lc.evidence_items(main, source, target))
+    assert row["segments"]["silent"] == 25 and row["segments"]["found"] == 0
+    assert row["whole"]["correct_when_main_wrong"] == 100
+
+
+def test_evidence_verdict_needs_every_seed_and_one_common_distance():
+    good, bad = {"found": 50, "precision": 70}, {"found": 90, "precision": 69}
+    distance = {"43": {k: good if k in (2, 3) else bad for k in lc.STEPS},
+                "44": {k: good if k in (3, 4) else bad for k in lc.STEPS}}
+    level = lambda correct, fixed: {"correct": correct, "correct_when_main_wrong": fixed}
+    seed = lambda gain, segments: {"reference": level(90, 20), "whole": level(90, 20 + gain), "segments": segments}
+    out = lc.evidence_verdict(distance, {"43": seed(10, good), "44": seed(30, good)})
+    assert out["distance"]["steps"] == [3] and all(v["passed"] for v in out.values())
+    distance["44"][3] = bad
+    out = lc.evidence_verdict(distance, {"43": seed(9, good), "44": seed(30, bad)})
+    assert not any(v["passed"] for v in out.values())
+
+
 def test_missing_cache_of_a_later_seed_stops_before_any_inference(tmp_path, monkeypatch):
     for seed in (43, 44):
         run, cache = tmp_path / f"s{seed}/pct10/JOINT-pos-TA-K0", tmp_path / f"s{seed}/cache"
@@ -159,6 +214,8 @@ def test_both_commands_on_trained_runs(tmp_path, monkeypatch, spider_data, two_c
         result = lc.main(["slices", *common])
         assert set(result["arms"]) == {"MT", "A", "JOINT-pos-TA-K0"} and not result["verdict"]["supported"]
         assert result["labels"]["SPIDER_003"]["different"] == 0
+        result = lc.main(["evidence", *common])
+        assert set(result["distance"]) == {"MT", "A", "JOINT-pos-TA-K0"} and result["evidence"]["42"]["items"] >= 0
         result = lc.main(["list", *common, "--device", "cpu", "--arms", "MT", "--gradings", str(gradings),
                           "--geometry-manifest", str(manifest)])
     assert result["lists"] == {"SPIDER_001": [1], "SPIDER_002": [1, 2]}
@@ -167,7 +224,7 @@ def test_both_commands_on_trained_runs(tmp_path, monkeypatch, spider_data, two_c
     confusion = np.array(result["confusions"]["MT:42"]["SPIDER_002"])
     assert confusion.sum() == 4 * 32 * 32 and set(np.flatnonzero(confusion.sum(1))) == {0, 1, 3}
     assert np.array(result["confusions"]["JOINT-pos-TA-K0:42"]["SPIDER_002"]).sum() <= confusion.sum()
-    assert {"slices.md", "slices.json", "list.md", "list.json"} == {p.name for p in (tmp_path / "out").iterdir()}
+    assert {f"{n}.{e}" for n in ("slices", "evidence", "list") for e in ("md", "json")} == {p.name for p in (tmp_path / "out").iterdir()}
     volume = study / "evaluation/last_valid_offset_linear/pct10/MT/predictions/SPIDER_003.mha"
     image = sitk.ReadImage(str(volume))
     changed = sitk.GetArrayFromImage(image)
