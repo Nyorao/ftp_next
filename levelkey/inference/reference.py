@@ -16,7 +16,11 @@ from levelkey.inference.profiling import ConvCounter
 
 @torch.inference_mode()
 def iter_reference_logits(backbone, count, read_image, read_probability, device, batch_size=8,
-                          *, reference_index=None, stats=None):
+                          *, reference_index=None, stats=None, read_detail=None):
+    """Yield (start, logits). With a detail outlet the logits are on twice the network grid and
+    ``read_detail(i)`` must return the slice on that grid; without one it is never called."""
+    if backbone.detail_outlet is not None and read_detail is None:
+        raise ValueError('This model has a detail outlet: the caller must supply read_detail')
     if backbone.training or count < 1 or batch_size < 1:
         raise ValueError('Reference cache requires eval mode and a nonempty case')
     if reference_index is None:
@@ -99,6 +103,9 @@ def iter_reference_logits(backbone, count, read_image, read_probability, device,
             neighbor_bank = backbone.neighbor_bank(values, coords, support)
         features = backbone.decode_reference(triplets, local_bank, coords, valid, neighbor_bank=neighbor_bank)
         logits = backbone.project(features)[:end-start]
+        if backbone.detail_outlet is not None:
+            detail = torch.stack([read_detail(i) for i in range(start, end)]).to(device)
+            logits = backbone.refine(features[:end-start], logits, detail)
         if not torch.isfinite(logits).all():
             raise FloatingPointError('Nonfinite reference inference')
         counters['output_slots'] += micro

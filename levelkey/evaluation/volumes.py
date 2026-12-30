@@ -140,7 +140,8 @@ def _context_case_slices(model, dataset, indices, record, device, network, batch
             read_probability = probabilities.__getitem__
             reference_index = None
         iterator = iter_reference_logits(backbone, len(names), read, read_probability, device, batch_size,
-                                         reference_index=reference_index)
+                                         reference_index=reference_index,
+                                         read_detail=lambda i: dataset.read_image(indices[names[i]], scale=2))
     else:
         iterator = iter_cached_logits(backbone, len(names), read, device, batch_size)
     for start, logits in iterator:

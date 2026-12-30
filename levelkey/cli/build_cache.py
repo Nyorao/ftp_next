@@ -29,7 +29,7 @@ def source_base(cfg):
                    reference_teacher='',
                    reference_teacher_sha256='', reference_cache='', pseudo_ruler='none',
                    pseudo_ruler_teacher='', pseudo_ruler_teacher_sha256='', pseudo_ruler_cache='',
-                   pseudo_anchor='none').validate()
+                   pseudo_anchor='none', detail_outlet=False).validate()
 
 
 def main(argv=None):

@@ -12,6 +12,7 @@ import torch
 
 from levelkey.data.level_ruler import rectify_batch
 from levelkey.data.tissue_anchor import anchor_keep, route_keep
+from levelkey.models.detail import repeat2
 from levelkey.training.augment import aligned_cutmix, strong_view
 from levelkey.training.disc_alignment import alignment_weight
 from levelkey.training.losses import segmentation_loss, masked_pseudo_loss, linear_ramp
@@ -34,13 +35,23 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
             reference[key] = batch['reference_' + key].to(device)
     select = lambda values, mask: {k: v[mask] for k, v in values.items()}
     ruler_metrics = {}
+    outlet = cfg.detail_outlet
+    detail = batch['detail_image'].to(device) if outlet else None
     with torch.no_grad():
-        target = model.teachers[0](image[~labeled], reference=select(reference, ~labeled)).softmax(1)
+        teacher = model.teachers[0]
+        teacher_features = teacher.forward_features(image[~labeled], reference=select(reference, ~labeled))
+        teacher_logits = teacher.project(teacher_features)
+        target = teacher_logits.softmax(1)
+        if outlet:
+            detail_target = teacher.refine(teacher_features, teacher_logits, detail[~labeled]).softmax(1)
         if cfg.pseudo_ruler != 'none':
             target, ruler_metrics = rectify_batch(target, batch, ~labeled, cfg)
         keep, anchor_metrics = None, {}
         if cfg.pseudo_anchor != 'none':
-            keep, anchor_metrics = anchor_keep(target, batch['anchor_tissue'].to(device)[~labeled], cfg)
+            anchor_tissue = batch['anchor_tissue'].to(device)[~labeled]
+            keep, anchor_metrics = anchor_keep(target, anchor_tissue, cfg)
+            if outlet:
+                detail_keep, detail_anchor = anchor_keep(detail_target, repeat2(anchor_tissue), cfg)
     seed = cfg.seed + step * 104729
     strong = strong_view(image, seed, cfg.noise_std, cfg.gain_std)
     condition = dict(reference)
@@ -55,6 +66,14 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
                                                cfg.cutmix_probability, return_routing=True)
     if keep is not None:
         keep = route_keep(keep, donor, mask)
+    if outlet:
+        # The same gain, donors and rectangle as the 224 view; only the noise is drawn anew.
+        fine_mask = repeat2(mask)
+        fine = strong_view(detail, seed, cfg.noise_std, cfg.gain_std)
+        route = lambda values: torch.where(fine_mask > 0, values[donor], values)
+        fine_mixed, detail_target = route(fine[~labeled]), route(detail_target)
+        fine = fine.clone(); fine[~labeled] = fine_mixed
+        detail_keep = None if keep is None else route_keep(detail_keep, donor, fine_mask)
     strong = strong.clone(); strong[~labeled] = mixed
     indices = torch.arange(len(image), device=device)
     indices[~labeled] = indices[~labeled][donor]
@@ -67,11 +86,22 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
     if aux_weight:
         features, e1 = student.forward_features(strong, reference=condition, return_e1=True)
         logits = student.project(features)
+    elif outlet:
+        features = student.forward_features(strong, reference=condition)
+        logits = student.project(features)
+        fine_logits = student.refine(features, logits, fine)
     else:
         logits = student(strong, reference=condition)
     supervised = segmentation_loss(logits[labeled], label[labeled])
     unsupervised, coverage = masked_pseudo_loss(logits[~labeled], target,
         cfg.confidence, cfg.background_confidence, cfg.background_weight, keep=keep)
+    if outlet:
+        # The outlet adds the same two losses on its own grid, with weight one.
+        fine_supervised = segmentation_loss(fine_logits[labeled], batch['detail_label'].to(device)[labeled])
+        fine_unsupervised, fine_coverage = masked_pseudo_loss(fine_logits[~labeled], detail_target,
+            cfg.confidence, cfg.background_confidence, cfg.background_weight, keep=detail_keep)
+        supervised_main, unsupervised_main = supervised, unsupervised
+        supervised, unsupervised = supervised + fine_supervised, unsupervised + fine_unsupervised
     ramp = linear_ramp(step, cfg.warmup_steps, cfg.ramp_steps)
     weight = cfg.unsupervised_weight * ramp
     loss = supervised + weight * unsupervised
@@ -95,6 +125,15 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
         context_gamma=[float(m.gamma.detach()) for m in student.context_fusion])
     metrics.update({key + '_s1': value for key, value in coverage.items()})
     metrics.update(ruler_metrics)
+    if outlet:
+        # supervised_s1 / unsupervised_s1 above are the sums of both grids.
+        metrics['detail'] = dict(supervised_main=float(supervised_main.detach()),
+            supervised_fine=float(fine_supervised.detach()), unsupervised_main=float(unsupervised_main.detach()),
+            unsupervised_fine=float(fine_unsupervised.detach()), coverage=fine_coverage['coverage'],
+            foreground_coverage=fine_coverage['foreground_coverage'],
+            head_norm=float(student.detail_outlet.head.weight.detach().norm()))
+        if cfg.pseudo_anchor != 'none':
+            metrics['detail']['anchor_excluded_selected_fraction'] = detail_anchor['anchor_excluded_selected_fraction']
     if aux_weight:
         metrics["disc_alignment"] = dict(**stats, loss=float(aux.detach()), weight=aux_weight,
                                          e1_grad_norm=float(e1.grad.norm()))

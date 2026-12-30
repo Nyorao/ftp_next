@@ -205,6 +205,7 @@ def build_backbone(cfg: Any) -> nn.Module:
     if cfg.reference_condition != "none":
         from levelkey.models.reference import ReferenceContextUNet
         architecture = ReferenceContextUNet
-        extra.update(reference_windows=cfg.reference_windows, reference_sources=cfg.reference_sources)
+        extra.update(reference_windows=cfg.reference_windows, reference_sources=cfg.reference_sources,
+                     detail_outlet=cfg.detail_outlet)
     return architecture(num_classes=int(cfg.num_classes), base_channels=int(cfg.base_channels),
                         max_channels=int(cfg.max_channels), **extra)

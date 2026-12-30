@@ -75,6 +75,9 @@ class ExperimentConfig:
     disc_alignment: str = "none"
     disc_targets: str = ""
     disc_targets_sha256: str = ""
+    # High-resolution outlet on the last decoder features of student and teacher
+    # (levelkey/models/detail.py). to_dict drops the key when off.
+    detail_outlet: bool = False
     checkpoint_every: int = 0
     num_classes: int = 20
     image_size: int = 224
@@ -181,6 +184,11 @@ class ExperimentConfig:
                 raise ValueError("Disc alignment requires a pinned train-only target file")
         elif self.disc_targets or self.disc_targets_sha256:
             raise ValueError("Disc targets supplied without an alignment arm")
+        if type(self.detail_outlet) is not bool:
+            raise ValueError("detail_outlet must be true or false")
+        if self.detail_outlet and (self.reference_condition != "position" or self.pseudo_ruler != "none"
+                                   or self.disc_alignment != "none"):
+            raise ValueError("detail_outlet extends a reference arm without pseudo_ruler or disc_alignment")
         if not math.isfinite(self.pseudo_ruler_sigma) or self.pseudo_ruler_sigma <= 0:
             raise ValueError("pseudo_ruler_sigma must be finite and positive")
         if type(self.checkpoint_every) is not int or self.checkpoint_every < 0:
@@ -237,6 +245,8 @@ class ExperimentConfig:
         if self.disc_alignment == "none":
             for key in ("disc_alignment", "disc_targets", "disc_targets_sha256"):
                 values.pop(key)
+        if not self.detail_outlet:
+            values.pop("detail_outlet")
         return values
 
 

@@ -160,7 +160,7 @@ class ReferenceContextUNet(ContextUNet):
     reference_condition = "position"
 
     def __init__(self, num_classes, base_channels, max_channels, mode="adaptive",
-                 reference_windows=(2, 1), reference_sources="case"):
+                 reference_windows=(2, 1), reference_sources="case", detail_outlet=False):
         super().__init__(num_classes, base_channels, max_channels, mode)
         if reference_sources not in REFERENCE_SOURCES:
             raise ValueError("Unknown reference_sources")
@@ -191,6 +191,27 @@ class ReferenceContextUNet(ContextUNet):
                 self.neighbor_mask_encoder = MaskEncoder(channels)
                 self.neighbor_adapters = nn.ModuleList(
                     RowWindowAttention(c, w) for c, w in zip(channels, reference_windows))
+        self.detail_outlet = None
+        if detail_outlet:
+            from levelkey.models.detail import DetailOutlet, INIT_OFFSET
+            with torch.random.fork_rng(devices=[]):
+                # Every other weight keeps its value; see the neighbour branch.
+                seed = int(torch.randint(0, 2 ** 31 - 1, ()))
+                torch.random.default_generator.manual_seed(seed + INIT_OFFSET)
+                self.detail_outlet = DetailOutlet(self.widths[0])
+
+    def refine(self, features, logits, detail_image):
+        """Class logits on twice the network grid from the last decoder features and the fine slice."""
+        if self.detail_outlet is None:
+            raise ValueError("This model has no detail outlet")
+        if self.training:
+            return self.detail_outlet(detail_image, features, logits)
+        outputs = []
+        for start in range(0, len(features), self.inference_microbatch):
+            values = [v[start:start+self.inference_microbatch] for v in (detail_image, features, logits)]
+            count = len(values[0])
+            outputs.append(self.detail_outlet(*[self._pad(v) for v in values])[:count])
+        return torch.cat(outputs)
 
     def prepare_reference(self, image, probabilities, si, valid, encoded=None):
         if image.ndim != 4 or image.shape[1] != 1 or probabilities.shape != (len(image), 20, *image.shape[-2:]):

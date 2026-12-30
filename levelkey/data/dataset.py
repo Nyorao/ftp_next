@@ -128,7 +128,8 @@ class SpiderSliceDataset(Dataset):
             cosine, sine = np.cos(angle) * scale, np.sin(angle) * scale
             theta = image.new_tensor([[cosine, -sine, rng.uniform(-0.08, 0.08)],
                                       [sine, cosine, rng.uniform(-0.08, 0.08)]])[None]
-            grid = F.affine_grid(theta, (1, 1, *self.image_size), align_corners=False)
+            # The network grid, or twice that grid for the detail outlet: the same affine.
+            grid = F.affine_grid(theta, (1, 1, *image.shape[-2:]), align_corners=False)
             image = F.grid_sample(image[None], grid, mode="bilinear", padding_mode="zeros",
                                   align_corners=False)[0]
             if label is not None:
@@ -147,10 +148,11 @@ class SpiderSliceDataset(Dataset):
                 auxiliary = auxiliary.flip(-2)
         return (image, label) if auxiliary is None else (image, label, auxiliary)
 
-    def read_image(self, index):
+    def read_image(self, index, scale=1):
         """Image-only center input for cached inference; never opens labels."""
+        size = tuple(scale * n for n in self.image_size)
         image = _read_transposed(self.root / "image" / self.names[index], torch.float32)[None]
-        image = F.interpolate(image[None], size=self.image_size, mode="bilinear", align_corners=False)[0]
+        image = F.interpolate(image[None], size=size, mode="bilinear", align_corners=False)[0]
         return (image - image.mean()) / image.std(unbiased=False).clamp_min(1e-6)
 
     def __getitem__(self, index):
@@ -330,6 +332,12 @@ def build_training_data(cfg):
                 teacher_sha256=teacher_hash, cache_manifest_sha256=cache.manifest_hash,
                 neutral='labeled samples and pixels with A support <= min_support',
                 min_support=MIN_SUPPORT, compares_levels=False)
+    if cfg.detail_outlet:
+        from levelkey.data.detail import DetailDataset
+        from levelkey.models.detail import BAND, SCALE
+        dataset = DetailDataset(dataset)
+        manifest['detail_outlet'] = dict(grid=SCALE * cfg.image_size, band_pixels=BAND,
+            labels='native PNG, nearest, labeled files only', affine='same as the target')
     if cfg.pseudo_ruler != 'none':
         from levelkey.data.level_ruler import attach_rulers
         dataset, manifest['pseudo_ruler'] = attach_rulers(dataset, cfg, manifest)

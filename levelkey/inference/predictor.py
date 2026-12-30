@@ -189,7 +189,8 @@ def predict_volume(model, array_zyx, plan, image_size, device, batch_size=8, ref
                     device, expected, batch_size)
                 reference_stats = {}
                 iterator = iter_reference_logits(model.backbone, len(ordered), read_image,
-                    lambda index: probabilities[index], device, batch_size, stats=reference_stats)
+                    lambda index: probabilities[index], device, batch_size, stats=reference_stats,
+                    read_detail=lambda index: prepare_slice(ordered[index], 2 * image_size))
                 model.reference_receipt = dict(source=source_receipt, target=reference_stats,
                     selection='maximum predicted canal area; middle-distance/index tie break',
                     sources=getattr(model.backbone, 'reference_sources', 'case'),

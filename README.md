@@ -97,12 +97,13 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 | --- | --- |
 | 准备配置、训练和续训 | [长程入口](scripts/run_jointpos_mt_long.py) 依次运行 MT、A、缓存和主方法。`--prepare-only` 只准备配置，`--with-no-anchor` 追加 JOINT-pos，`--with-a200` 追加等长的三片对照。新目录加 `--reference-sampling random` 复现旧设置。 |
 | 单臂训练 | [train.py](scripts/train.py)、[build_reference_cache.py](scripts/build_reference_cache.py)、[各组配置](configs/reference_joint/)。冻结 A 与训练缓存须来自同一数据、种子和标注划分。 |
-| 补做对照 | [B1 标尺](scripts/run_pseudo_ruler.py)、[旧研究补组织锚定](scripts/run_pseudo_anchor.py)、[旧随机片研究补 K0](scripts/run_fixed_reference.py)。四个训练入口共用 [配置、续训与比较逻辑](scripts/_study.py)。 |
+| 补做对照 | [B1 标尺](scripts/run_pseudo_ruler.py)、[旧研究补组织锚定](scripts/run_pseudo_anchor.py)、[旧随机片研究补 K0](scripts/run_fixed_reference.py)。训练入口共用 [配置、续训与比较逻辑](scripts/_study.py)。 |
 | 整卷验证与推理 | [evaluate.py](scripts/evaluate.py) 给出 Dice 和 IoU，[score.py](scripts/score.py) 做完整评分和病例配对，[predict.py](scripts/predict.py) 分割新影像。评估默认 `valid`，仅在明确要求时指定 `--split test`。 |
 | 多种子比较 | [seed_variance.py](tools/seed_variance.py) 分析离散程度与病例配对差，[cross_source.py](tools/cross_source.py) 交叉替换冻结 A，[case_trajectory.py](tools/case_trajectory.py) 查逐类轨迹。[旧三种子汇总](scripts/summarize_reference_joint.py) 仅复核 11 月切片研究。 |
 | 编号和边界 | [锚片](tools/anchor_diagnostics.py)、[B1 拆解](tools/b1_breakdown.py)、[标尺](tools/ruler_audit.py)、[误差分解](tools/error_decomposition.py)、[边界偏移](tools/boundary_bias.py)、[误差来源](tools/boundary_sources.py)、[局部精修](tools/edge_refiner.py)、[界面统计](tools/interface_ledger.py)、[改动选择](tools/edit_selector.py)。 |
 | 分辨率和监督 | [标签往返上限](tools/resolution_ceiling.py)、[放大方式对照](tools/evaluate_upsampling.py)、[面积伪标签预检](tools/area_fraction_check.py)、[有标注面积监督方案](docs/area_supervision_20261224.md)。 |
-| 关系文本查询 | [relation_query.py](tools/relation_query.py) 在边缘细化上比较 6 组、3 个种子，每组默认训练 6,000 步。支持续跑、整卷评估和按预设门槛汇总。历史固定片使用 `JOINT-pos-TA-K0`，新研究使用 `--arm JOINT-pos-TA`。 |
+| 高分辨率小出口（试验） | [run_detail_outlet.py](scripts/run_detail_outlet.py) 在学生和教师的解码器末尾各接一个 448 网格出口（[`detail.py`](levelkey/models/detail.py)，`detail_outlet: true`），与同样 6,000 步的 K0 配对。默认关闭，尚无真实结果。 |
+| 关系文本查询（已否决，不再运行） | [relation_query.py](tools/relation_query.py) 在边缘细化上比较 6 组、3 个种子，每组默认训练 6,000 步。支持续跑、整卷评估和按预设门槛汇总。历史固定片使用 `JOINT-pos-TA-K0`，新研究使用 `--arm JOINT-pos-TA`。 |
 | 文本研究复核 | [逐盘提示](docs/disc_boundary_prompts_20261214.md)、[E1 训练与门槛](docs/disc_text_alignment_plan_20261215.md)、[分级与梯度分析计划](docs/disc_residual_e1_plan.md)、[E1 诊断](tools/e1_alignment_checks.py)、[Q21](docs/disc_boundary_directions_plan_20261217.md)。均独立于主模型默认推理。 |
 
 ### 如何读结果
