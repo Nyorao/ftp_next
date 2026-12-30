@@ -51,11 +51,46 @@ SPIDER `for_next` 的 10% 标注实验使用同一批 17 例标注病例和 21 �
 ## 实验产物
 
 - 种子 43 和 44 的 10% 研究分别在 `outputs/jointpos_mt_long_200e_seed43_for_next_20261225/` 和 `outputs/jointpos_mt_long_200e_seed44_for_next_20261225/`。
-- 种子 42 的 `for_next` 对照研究位于 `outputs/jointpos_mt_long_200e_seed42_for_next_20261207/`。原目录保留在用对照的权重、冻结 A、10% 完整缓存、20% 验证缓存、训练曲线、评分和 `evaluation/for_next_checkpoint_metrics.xlsx`。20% 训练概率可由冻结 A [重新生成](#重建-20-训练缓存)。
+- 种子 42 的 `for_next` 对照研究位于 `outputs/jointpos_mt_long_200e_seed42_for_next_20261207/`。原目录保留在用对照的权重、冻结 A、10% 训练概率归档、两个预算的验证缓存、训练曲线、评分和 `evaluation/for_next_checkpoint_metrics.xlsx`。20% 训练概率可由冻结 A [重新生成](#重建-20-训练缓存)。
 - 旧数据长程研究和三种子对照的 A、KV-pos、NB-pos、JOINT-pos、MERGE-pos 权重仍在原目录。保留原配置、训练日志和评分，供历史复核。
 - 原始 `for_next` 数据在 `/data/zhp/dataset_spine_for_next/spider/`。仓库 `data/` 保留旧数据复核、评分和推理所需的几何清单及审计记录。
 
 ## 2026-12-30 清理记录
+
+### 第二轮空间清理
+
+本机 `outputs/` 从约 44.76 GiB 降至 32.52 GiB，按文件实际占用计算，硬链接只计一次。清单和校验记录在 `outputs/_storage_20261230/`。这些本机产物不随 Git 分发。
+
+| 产物 | 处理与影响 |
+| --- | --- |
+| 10% 训练概率 | 三个种子各保留一个无损压缩包。42、43、44 分别约 3.37、2.78、3.59 GiB。每包 3,732 份概率和两份元数据，在移除解压副本前逐文件对照 SHA256。原冻结 A、所有验证缓存、E1 模型和验证预测保留。 |
+| 重复检查点 | 3 个种子下随机片 TA、固定片 K0 的 `step_17200.pt` 分别链接到同组 `last.pt`，种子 43 随机片 TA 的 `step_15480.pt` 链接到同组 `best.pt`。已逐项比较所有内部数据并验证加载。保留 185 个原路径，178 份独立文件。 |
+| 历史输出 | 两套已关闭的 K2 响应缓存有 3,961 对内容相同的文件，改用硬链接，按只读归档使用。删除了 30 份可复算的辅助 CSV、546 份选模中间预测和 63 份选择器特征。现用 V7 评分表、逐病例配对和报告保留。 |
+
+`checkpoint_deltas/manifest.json` 保存上述 7 个阶段文件的原始哈希和恢复来源。PyTorch 文件内部目录名不同，所以链接后的文件哈希会变化。要按原 SHA256 复核时，用同目录的差分文件和清单中 `reference` 指向的文件还原到新路径，命令为 `zstd -d --patch-from="$REFERENCE" "$PATCH" -o "$NEW_FILE"`。原位链接只用于读取，避免向链接写入数据。
+
+`rebuildable.tsv` 记录辅助表和缓存的重建入口。历史最近邻评分表可用 `scripts/score.py --upsample nearest` 配合原研究、检查点及几何清单重建，逐类明细可由原报告脚本重导出。`tools/edit_selector.py` 再次运行时会从已有 K0 和精修器提取特征。复算 `selection/reselect.py` 的临时体积时，使用新的工作目录并保留相对位置的 `inputs.json`，避免已有 `epoch_*.json` 让脚本跳过推理。
+
+### 恢复 10% 训练缓存
+
+只在需要训练概率时执行。各包包含原始 `train/manifest.json`、`status.json` 和 `probabilities/`。在仓库根目录设置 `STUDY` 为对应种子的研究目录，并在目标盘预留至少 7 GiB。下例为 seed 43，先校验再解到独立目录。若已有 `train/`，先检查其清单，不要覆盖。
+
+```bash
+STUDY=outputs/jointpos_mt_long_200e_seed43_for_next_20261225
+(
+  set -eu
+  export PATH="/home/zhp/.conda/envs/mamba/bin:$PATH"
+  cd "$STUDY/pct10/cache"
+  test ! -e train
+  sha256sum -c train.tar.zst.sha256
+  tmp=$(mktemp -d .restore.XXXXXX)
+  tar --zstd -xf train.tar.zst -C "$tmp"
+  test -f "$tmp/train/manifest.json"
+  test "$(find "$tmp/train/probabilities" -type f -name '*.npy' | wc -l)" -eq 3732
+  mv -T "$tmp/train" train
+  rmdir "$tmp"
+)
+```
 
 ### 影响实验解读的修复
 
@@ -108,7 +143,7 @@ git restore --source=19df129 --worktree -- tools/audit_spider_sources.py \
 
 ### 重建 20% 训练缓存
 
-已删除本机 seed 42 研究的 `pct20/cache/train/` 下 3,732 份概率数组及临时压缩包，释放约 6.99 GiB。原清单、状态和回执移至 `outputs/_archive_20261222/pct20_cache/`，供核对原数据和冻结 A。验证仍使用原位的 418 份 `pct20/cache/valid/` 概率，10% 实验无需操作。
+已删除本机 seed 42 研究的 `pct20/cache/train/` 下 3,732 份概率数组及临时压缩包，释放约 6.99 GiB。原清单、状态和回执移至 `outputs/_archive_20261222/pct20_cache/`，供核对原数据和冻结 A。验证仍使用原位的 418 份 `pct20/cache/valid/` 概率。10% 训练概率按[归档说明](#恢复-10-训练缓存)恢复。
 
 在这份研究上补训 20% 参考臂、运行 B1 或读取训练概率前，从仓库根目录用原配置重建。选择空闲的物理 GPU 并替换示例中的编号。
 

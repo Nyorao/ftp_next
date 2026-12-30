@@ -29,7 +29,8 @@ SPIDER_DIR=/data/zhp/dataset_spine_for_next/spider
 ## 零训练预检
 
 - [实验产物和清理记录](docs/comparison_experiments.md#2026-12-22-清理记录)列出已删除的 11 月旧权重、历史工具和归档位置。12 月 E1 的 B、O、O-shuffle 仍保留完整检查点，供轨迹分析和 Q21 使用。
-- 本机 `jointpos_mt_long_200e_seed42_for_next_20261207` 的 20% 训练概率已清理。补训该预算的参考臂、运行 B1 或读取训练概率前，若 `pct20/cache/train/` 缺失，先按[重建说明](docs/comparison_experiments.md#重建-20-训练缓存)用冻结 A 生成。整卷验证和 10% 实验不受影响。
+- 本机三组历史 `for_next` 研究的 10% 训练概率已按种子分别保存在 `pct10/cache/train.tar.zst`。需要补训参考臂、运行 B1 或回放 E1 训练时，先按[原样恢复说明](docs/comparison_experiments.md#恢复-10-训练缓存)解压相应种子的缓存。验证和关系文本精修实验继续使用原位的 `valid/`，无需解压。`receipt.json` 记录了生成信息，训练前另查 `train/manifest.json` 是否存在。
+- 本机 `jointpos_mt_long_200e_seed42_for_next_20261207` 的 20% 训练概率已清理。补训该预算的参考臂、运行 B1 或读取训练概率前，若 `pct20/cache/train/` 缺失，先按[重建说明](docs/comparison_experiments.md#重建-20-训练缓存)用冻结 A 生成。整卷验证直接使用原位的验证缓存。
 - 已约定方案中的本地零训练预检可直接启动，无需另行确认。先检查已有结果和运行中的进程，避免重复计算。需要 GPU 时先用 `nvidia-smi` 选择空闲卡，使用独立输出目录，保留日志。
 
 ## 正式训练
