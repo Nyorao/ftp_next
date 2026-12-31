@@ -224,7 +224,13 @@ def test_both_commands_on_trained_runs(tmp_path, monkeypatch, spider_data, two_c
         result = level_pseudo.main(["--study", f"42={study}", "--output-dir", str(tmp_path / "pseudo"), "--device", "cpu"])
         assert set(result["arms"]) == {"MT", "A", "JOINT-pos-TA-K0"} and not result["verdict"]["passed"]
         assert set(result["cases"]["MT"]["42"]) == {"SPIDER_002"}
-        assert {p.name for p in (tmp_path / "pseudo").iterdir()} == {"pseudo.md", "pseudo.json"}
+        assert {p.name for p in (tmp_path / "pseudo").iterdir()} == {"pseudo.md", "pseudo.json", "pseudo_labels"}
+        with mock.patch.object(level_pseudo, "pseudo_confusions", side_effect=AssertionError("inference again")):
+            again = level_pseudo.main(["--study", f"42={study}", "--output-dir", str(tmp_path / "pseudo"), "--device", "cpu"])
+            assert again == result
+            with mock.patch.object(level_pseudo, "pool", return_value={"vote": {"broken_percent": 9.0}}), \
+                    pytest.raises(RuntimeError, match="bug"):
+                level_pseudo.main(["--study", f"42={study}", "--output-dir", str(tmp_path / "stop"), "--device", "cpu"])
         result = lc.main(["list", *common, "--device", "cpu", "--arms", "MT", "--gradings", str(gradings),
                           "--geometry-manifest", str(manifest)])
     assert result["lists"] == {"SPIDER_001": [1], "SPIDER_002": [1, 2]}

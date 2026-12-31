@@ -13,7 +13,10 @@ Counted per accepted pixel whose tissue is right and which has a level (vertebra
   vote   one order and one start for the whole case, the start the arm's own numbers of all slices agree on
   each   control: every structure takes its own majority number and may repeat one
 Pixels behind the canal line keep their number, so arches stay wrong if they were. The row "labels" applies the
-rule to the hidden labels themselves on the training grid: what it breaks there is the rule's own error.
+rule to the hidden labels themselves on the training grid: what it breaks there is the rule's own error. It
+runs first, on the CPU, and the script stops before any inference if more than 5% break: that is a bug, not a
+result. (The first version read the training grid with SI and AP swapped and broke 21.9% of the labels; its
+numbers after numbering are void. The rules below did not change.)
 
 Rules fixed on 2026-12-30, before any result. A training design with corrected pseudo labels needs all of
 them for the main arm, rule "vote", in every seed:
@@ -24,7 +27,7 @@ them for the main arm, rule "vote", in every seed:
 Other arms are reported only. A trained 6000 steps, so it stands in for a weaker, earlier teacher.
 Limits: final teacher, no augmentation; tissue errors are not touched; a pass says the labels get better, not
 that the student does. That needs "trained on corrected labels" against "same numbering after training".
-Writes pseudo.{md,json}.
+Writes pseudo.{md,json} and pseudo_labels/, the teachers' labels, so that a second run needs no inference.
 """
 import argparse
 import json
@@ -41,11 +44,18 @@ from tools.level_consistency import FAMILY, NUMBERED, fmt, hardest, percent, pse
 from tools.level_order import renumber  # noqa: E402
 
 MIN_ROOM, MIN_REPAIR, MAX_BROKEN, MAX_LOSS, BAD_CASE = 0.5, 50.0, 0.5, 10.0, 5.0
+MAX_LABELS_BROKEN = 5.0
+ACCEPTED = 32          # added to the class of an accepted pixel in the saved label maps
 RULES = {"vote": "整例顺序加一个起点（主规则）", "each": "对照：每个结构各自投票"}
 
 
+def upright_grid(volume):
+    """[slice, AP, SI] as the dataset reads slices (PNG transposed) -> [slice, SI, AP] with row 0 cranial."""
+    return volume.transpose(0, 2, 1)
+
+
 def grid_spacing(png, case, slices, size):
-    """mm per (slice, row, column) of the training grid, from the header of the case's label volume."""
+    """mm per (slice, SI, AP) of the upright training grid, from the header of the case's label volume."""
     import SimpleITK as sitk
     reader = sitk.ImageFileReader()
     reader.SetFileName(str(Path(png).parent / "mha/train/label" / f"{case}.mha"))
@@ -57,13 +67,48 @@ def grid_spacing(png, case, slices, size):
     return np.concatenate((spacing[[axis]], np.delete(spacing * shape, axis) / np.asarray(size, float)))
 
 
+def grid_labels(config, cases):
+    """{case: (hidden labels [slice, SI, AP], voxel size in mm)} on the training grid."""
+    from levelkey.data.dataset import SpiderSliceDataset
+    from levelkey.data.volume import group_complete_slices
+    from tools.e1_alignment_checks import hidden_label
+    dataset = SpiderSliceDataset(config["root_path"], "train", config["image_size"], augment=False)
+    groups, index = group_complete_slices(dataset.names), {n: i for i, n in enumerate(dataset.names)}
+    out = {}
+    for case in cases:
+        gt = upright_grid(np.stack([hidden_label(dataset, index[n]).numpy() for n in groups[case]])).astype(np.uint8)
+        out[case] = gt, grid_spacing(config["root_path"], case, len(gt), gt.shape[1:])
+    return out
+
+
+def teacher_labels(run, checkpoint, device, limit, cases, folder):
+    """{case: upright [slice, SI, AP] class, + ACCEPTED where the student would see it}, from disk if saved before."""
+    from levelkey.utils import file_hash
+    meta = {"checkpoint": file_hash(run / f"{checkpoint}.pt")}
+    files, stamp = {c: folder / f"{c}.npz" for c in cases}, folder / "source.json"
+    if stamp.is_file() and read_json(stamp) != meta:
+        raise ValueError(f"{folder} holds the labels of other weights. Use another --output-dir")
+    if not (stamp.is_file() and all(f.is_file() for f in files.values())):
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(json.dumps(meta) + "\n")
+
+        def keep(case, gt, label, accepted):
+            np.savez_compressed(files[case], labels=upright_grid(label.astype(np.uint8) + ACCEPTED * accepted.astype(np.uint8)))
+        pseudo_confusions(run, checkpoint, device, limit, keep)
+    out = {}
+    for case, path in files.items():
+        with np.load(path) as saved:
+            out[case] = saved["labels"]
+    return out
+
+
 def label_counts(gt, spacing):
     return case_counts(gt, gt, np.ones(gt.shape, bool), spacing)
 
 
 def case_counts(gt, label, accepted, spacing):
     """Accepted pixels with a level and the right tissue: how many are wrong, fixed and broken by each rule."""
-    label = label.astype(np.int64)
+    gt, label = gt.astype(np.int64), label.astype(np.int64)
     use = accepted & NUMBERED[gt] & (FAMILY[gt] == FAMILY[label])
     wrong = use & (label != gt)
     out = {"pixels": int(use.sum()), "wrong": int(wrong.sum())}
@@ -119,15 +164,20 @@ def run(args, studies):
             unlabelled[arm, seed] = sorted(read_json(folder / "split.json")["unlabeled_cases"])
     if len({tuple(v) for v in unlabelled.values()}) != 1:
         raise ValueError("The runs have different unlabelled cases")
-    cases, labels = {arm: {seed: {} for seed in studies} for arm in arms}, {}
-    for (arm, seed), config in configs.items():
-        def keep(case, gt, label, accepted, rows=cases[arm][seed], png=config["root_path"]):
-            spacing = grid_spacing(png, case, len(gt), gt.shape[1:])
-            rows[case] = case_counts(gt, label, accepted, spacing)
-            if case not in labels:
-                labels[case] = label_counts(gt, spacing)
-        pseudo_confusions(studies[seed] / args.group / arm, args.checkpoint, device, args.limit, keep)
-    result = {"labels": pool(labels)}
+    names = next(iter(unlabelled.values()))[:args.limit]
+    truth = grid_labels(configs[args.main, next(iter(studies))], names)
+    label_rows = {case: label_counts(*value) for case, value in truth.items()}
+    result = {"labels": pool(label_rows), "label_cases": label_rows}
+    broken = result["labels"]["vote"]["broken_percent"]
+    print(f"labels themselves: {fmt(broken)}% broken", flush=True)
+    if broken is not None and broken > MAX_LABELS_BROKEN:
+        raise RuntimeError(f"The rule breaks {broken:.1f}% of the labels themselves: a bug, not a result. Nothing was inferred")
+    cases = {arm: {seed: {} for seed in studies} for arm in arms}
+    for arm, seed in configs:
+        maps = teacher_labels(studies[seed] / args.group / arm, args.checkpoint, device, args.limit, names,
+                              args.output_dir / "pseudo_labels" / f"{args.group}-{arm}-{seed}-{args.checkpoint}")
+        cases[arm][seed] = {case: case_counts(truth[case][0], maps[case] % ACCEPTED, maps[case] >= ACCEPTED, truth[case][1])
+                            for case in names}
     pooled = {arm: {seed: pool(rows) for seed, rows in by_seed.items()} for arm, by_seed in cases.items()}
     rest = {}
     for seed, rows in cases[args.main].items():
@@ -164,6 +214,11 @@ def report(result, args):
                 left = r["wrong"] - r["vote"]["fixed"] + r["vote"]["broken"]
                 lines.append(f"| {seed} | {case} | {fmt(percent(r['wrong'], r['pixels']), 1)} | {fmt(percent(left, r['pixels']), 1)} | "
                              f"{fmt(percent(r['wrong'], total), 1)} |")
+    worst = [(c, r) for c, r in sorted(result["label_cases"].items(), key=lambda item: (-item[1]["vote"]["broken"], item[0]))
+             if r["vote"]["broken"] > MAX_BROKEN / 100 * r["pixels"]][:8]
+    if worst:
+        lines += ["", "真值本身被改错最多的病例：" + "、".join(
+            f"{c}（{fmt(percent(r['vote']['broken'], r['pixels']), 1)}%）" for c, r in worst) + "。"]
     lines += ["", f"## 判定（{args.main}，主规则，每个种子都要满足）", ""]
     lines += [f"- {'通过' if ok else '未通过'}：{name}" for name, ok in result["verdict"]["checks"].items()]
     lines += ["", "**结论：" + ("可以设计“用整例编号修正伪标签”的训练。" if result["verdict"]["passed"] else "不进入训练设计。") + "** "

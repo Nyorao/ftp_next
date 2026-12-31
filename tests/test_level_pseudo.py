@@ -1,6 +1,7 @@
 """tools/level_pseudo.py: whole-case renumbering of accepted pseudo labels."""
 import numpy as np
 import pytest
+from PIL import Image
 import SimpleITK as sitk
 
 from test_level_order import SPACING, spine
@@ -82,6 +83,29 @@ def test_grid_spacing_scales_the_native_header(tmp_path):
     assert lp.grid_spacing(tmp_path / "png", "SPIDER_001", 17, (224, 224)) == pytest.approx([4.0, 1.0, 1.2])
     with pytest.raises(ValueError, match="slices"):
         lp.grid_spacing(tmp_path / "png", "SPIDER_001", 16, (224, 224))
+
+
+def test_grid_labels_have_the_spine_upright(tmp_path):
+    """PNG and volume of one spine through the dataset's own reader: the rule must leave the labels alone."""
+    labels = spine()
+    folders = [tmp_path / "png/train" / kind for kind in ("image", "label")]
+    volumes = tmp_path / "mha/train/label"
+    for folder in (*folders, volumes):
+        folder.mkdir(parents=True)
+    for i, plane in enumerate(labels):
+        for folder in folders:
+            Image.fromarray(plane.astype(np.uint8)).save(folder / f"SPIDER_001_{i:03d}_{len(labels):03d}.png")
+    image = sitk.GetImageFromArray(np.moveaxis(labels, 0, 2)[::-1].astype(np.uint8))        # stored upside down
+    image.SetSpacing((SPACING[0], SPACING[2], SPACING[1]))
+    sitk.WriteImage(image, str(volumes / "SPIDER_001.mha"))
+    gt, spacing = lp.grid_labels({"root_path": str(tmp_path / "png"), "image_size": 224}, ["SPIDER_001"])["SPIDER_001"]
+    assert spacing == pytest.approx([SPACING[0], SPACING[1] * 330 / 224, SPACING[2] * 140 / 224])
+    rows = [np.nonzero(gt == c)[1].mean() for c in range(11, 18)]
+    assert rows == sorted(rows, reverse=True)                                               # disc 1 lowest
+    row = lp.label_counts(gt, spacing)
+    assert row["pixels"] > 0 and row["vote"]["broken"] == row["each"]["broken"] == 0
+    swapped = lp.label_counts(lp.upright_grid(gt), spacing)
+    assert swapped["vote"]["broken"] > .05 * swapped["pixels"]                              # the first version's mistake
 
 
 def test_verdict_rules():
