@@ -29,7 +29,8 @@ def source_base(cfg):
                    reference_teacher='',
                    reference_teacher_sha256='', reference_cache='', pseudo_ruler='none',
                    pseudo_ruler_teacher='', pseudo_ruler_teacher_sha256='', pseudo_ruler_cache='',
-                   pseudo_anchor='none', detail_outlet=False).validate()
+                   pseudo_anchor='none', detail_outlet=False, grade_level='none', grade_cache='',
+                   grade_cache_sha256='', grade_start_step=0).validate()
 
 
 def main(argv=None):

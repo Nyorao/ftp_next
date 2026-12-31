@@ -10,6 +10,7 @@ from itertools import chain
 
 import torch
 
+from levelkey.data.grade_level import activity, route_proposal, usable_proposals
 from levelkey.data.level_ruler import rectify_batch
 from levelkey.data.tissue_anchor import anchor_keep, route_keep
 from levelkey.models.detail import repeat2
@@ -52,6 +53,10 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
             keep, anchor_metrics = anchor_keep(target, anchor_tissue, cfg)
             if outlet:
                 detail_keep, detail_anchor = anchor_keep(detail_target, repeat2(anchor_tissue), cfg)
+        grade = None
+        if cfg.grade_level != 'none' and step >= cfg.grade_start_step:
+            *grade, grade_metrics = usable_proposals(target, *(batch['grade_' + key].to(device)[~labeled]
+                                                               for key in ('base', 'alt', 'alpha')), anchor_tissue)
     seed = cfg.seed + step * 104729
     strong = strong_view(image, seed, cfg.noise_std, cfg.gain_std)
     condition = dict(reference)
@@ -66,6 +71,11 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
                                                cfg.cutmix_probability, return_routing=True)
     if keep is not None:
         keep = route_keep(keep, donor, mask)
+    if grade is not None:
+        alt, alpha = (route_proposal(value, donor, mask) for value in grade)
+        names = [name for name, known in zip(batch['file_name'], batch['is_labeled'].tolist()) if not known]
+        grade_metrics.update(activity(target, alt, alpha, keep, donor, mask, cfg, names))
+        grade = alt, alpha, cfg.grade_level == 'tissue-only'
     if outlet:
         # The same gain, donors and rectangle as the 224 view; only the noise is drawn anew.
         fine_mask = repeat2(mask)
@@ -94,7 +104,7 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
         logits = student(strong, reference=condition)
     supervised = segmentation_loss(logits[labeled], label[labeled])
     unsupervised, coverage = masked_pseudo_loss(logits[~labeled], target,
-        cfg.confidence, cfg.background_confidence, cfg.background_weight, keep=keep)
+        cfg.confidence, cfg.background_confidence, cfg.background_weight, keep=keep, soft=grade)
     if outlet:
         # The outlet adds the same two losses on its own grid, with weight one.
         fine_supervised = segmentation_loss(fine_logits[labeled], batch['detail_label'].to(device)[labeled])
@@ -138,6 +148,8 @@ def train_reference_step(model, optimizer, batch, cfg, device, step, alignment=N
         metrics["disc_alignment"] = dict(**stats, loss=float(aux.detach()), weight=aux_weight,
                                          e1_grad_norm=float(e1.grad.norm()))
     metrics.update(anchor_metrics)
+    if grade is not None:
+        metrics['grade'] = grade_metrics
     metrics['reference_gates'] = [float(m.gate.detach().tanh()) for m in student.reference_adapters]
     if neighbors:
         metrics['reference_sources'] = cfg.reference_sources

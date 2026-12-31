@@ -303,7 +303,9 @@ def run_experiment(cfg, device, resume=None, stop_after=None):
             "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
             "test_content_accessed": False,
             "supervision": "confidence-masked hard pseudo labels" + (
-                " + train-only disc grades (" + cfg.disc_alignment + ")" if alignment is not None else ""),
+                " + train-only disc grades (" + cfg.disc_alignment + ")" if alignment is not None else "") + (
+                " + soft neighbouring levels from train-only patient gradings (" + cfg.grade_level + ")"
+                if cfg.grade_level != "none" else ""),
             "not_official_reproduction": True, "efficacy_verified": False})
     def save(name):
         save_checkpoint(output / name, model, optimizer, cfg, step, best, teacher_sha256=teacher_sha256,

@@ -332,6 +332,17 @@ def build_training_data(cfg):
                 teacher_sha256=teacher_hash, cache_manifest_sha256=cache.manifest_hash,
                 neutral='labeled samples and pixels with A support <= min_support',
                 min_support=MIN_SUPPORT, compares_levels=False)
+    if cfg.grade_level != 'none':
+        from levelkey.data.grade_level import GradeCache, GradeLevelDataset
+        reference = manifest['reference_conditioning']
+        grades = GradeCache(cfg.grade_cache, cfg.grade_cache_sha256, arm=cfg.grade_level, seed=cfg.seed,
+            image_size=cfg.image_size, unlabeled_files=unlabeled, start_step=cfg.grade_start_step,
+            reference_teacher_sha256=reference['teacher_sha256'],
+            geometry_manifest_sha256=reference['geometry']['manifest_sha256'])
+        dataset = GradeLevelDataset(dataset, grades)
+        manifest['grade_level'] = dict(arm=cfg.grade_level, cache_manifest_sha256=cfg.grade_cache_sha256,
+            start_step=cfg.grade_start_step, snapshot=grades.manifest['snapshot'], train_only=True,
+            extra_supervision='patient-level radiological gradings of the unlabeled training cases')
     if cfg.detail_outlet:
         from levelkey.data.detail import DetailDataset
         from levelkey.models.detail import BAND, SCALE
