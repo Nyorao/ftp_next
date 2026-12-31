@@ -66,6 +66,7 @@ SMALL = 0.2           # a disc below this share of the usual disc volume is not 
 OVERLAP = 0.5         # pieces that share this much of the shorter SI extent are one disc
 SAME = 0.5            # discs whose heights differ by less than this share of the usual gap are fragments of one disc
 BELOW = 0.3           # vertebra tissue below the lowest disc, as a share of the usual vertebra: a disc is missing there
+NO_PLACE = -99
 SKIP = 1.0            # joint rule: price of one number more or less than the geometric step
 SHIFTED = 3           # a case is shifted if this many structures are off by the same number
 WHOLE = 0.8           # a piece with this share of its pixels in one place belongs there as a whole
@@ -331,19 +332,16 @@ def order_items(volume, target, spacing):
     return items, starts
 
 
-def renumber(volume, spacing, rules=("vote", "each")):
-    """{rule: the prediction with every numbered pixel in front of the canal renumbered by the whole case}.
+def place_map(volume, spacing):
+    """(place of every numbered pixel in front of the canal, NO_PLACE elsewhere; chain or None; evidence tables).
 
     A piece of tissue on one slice goes to one place, unless it spans several (a disc between two bodies was
-    missed); then each pixel gets its own. Tissue never changes. Pixels behind the canal line, places without evidence and numbers outside 1..9 keep
-    the predicted class, and so does a case without a chain."""
-    out = {rule: volume.copy() for rule in rules}
+    missed); then each pixel gets its own."""
+    out = np.full(volume.shape, NO_PLACE, np.int64)
     chain, front = build_chain(volume, spacing)
     if chain is None:
-        return out
-    tables = Evidence(chain, front, volume, spacing).tables()
-    start, each = voted_start(chain, tables), voted_each(tables)
-    for tissue, offset in ((VERTEBRA, 0), (DISC, 10)):
+        return out, None, {}
+    for tissue in (VERTEBRA, DISC):
         region = (FAMILY[volume] == tissue) & front
         if not region.any():
             continue
@@ -357,14 +355,22 @@ def renumber(volume, spacing, rules=("vote", "each")):
             values, counts = np.unique(places[own], return_counts=True)
             if counts.max() >= WHOLE * len(own):
                 places[own] = values[counts.argmax()]
-        for rule in rules:
-            if rule == "vote":
-                numbers = places + start
-            else:
-                known, inverse = np.unique(places, return_inverse=True)
-                numbers = np.array([each.get((tissue, int(p)), 0) for p in known])[inverse]
-            valid = (numbers >= 1) & (numbers <= 9)
-            out[rule][region] = np.where(valid, numbers + offset, volume[region])
+        out[region] = places
+    return out, chain, Evidence(chain, front, volume, spacing).tables()
+
+
+def with_numbers(volume, places, numbers):
+    """The volume with these numbers where a pixel has a place. Tissue never changes; a number outside 1..9 keeps
+    the predicted class, and so do pixels without a place (behind the canal line, or no chain)."""
+    known = (places != NO_PLACE) & (numbers >= 1) & (numbers <= 9)
+    return np.where(known, numbers + 10 * (FAMILY[volume] == DISC), volume)
+
+
+def each_numbers(volume, places, tables):
+    """Per pixel, the majority number of its own structure (0 without evidence)."""
+    out = np.zeros(volume.shape, np.int64)
+    for (tissue, place), number in voted_each(tables).items():
+        out[(places == place) & (FAMILY[volume] == tissue)] = number
     return out
 
 

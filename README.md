@@ -103,7 +103,7 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 | 编号和边界 | [锚片](tools/anchor_diagnostics.py)、[B1 拆解](tools/b1_breakdown.py)、[标尺](tools/ruler_audit.py)、[误差分解](tools/error_decomposition.py)、[边界偏移](tools/boundary_bias.py)、[误差来源](tools/boundary_sources.py)、[局部精修](tools/edge_refiner.py)、[界面统计](tools/interface_ledger.py)、[改动选择](tools/edit_selector.py)。 |
 | 整例编号一致性 | [level_consistency.py](tools/level_consistency.py) 零训练统计。`slices` 比较 MT、A 与固定片在相邻切片上的编号是否一致，`evidence` 检验隔多远的切片、整例汇总和分段互检能发现多少编号错误，`list` 统计分级表的节段清单能剔除多少错误伪标签。规则写在脚本开头，`slices` 和 `evidence` 已有结果（都未达到预设标准），`list` 尚无真实结果。 |
 | 先排顺序、最后编号 | [level_order.py](tools/level_order.py) 零训练检验，只用 CPU。丢掉预测里的编号，用组织把整例排成一条链，再由全部切片给整例定一个起点，统计能改对和改错多少编号。另有两个对照：每个结构各自投票，以及不许重号的整例联合分配；MT 做同样处理。规则写在脚本开头。主规则在种子 43、44 上通过；联合分配与它结果相同，不采用；各自投票改错过多。同样处理后固定片没有在每个种子上都高于 MT。 |
-| 整例编号修正伪标签 | [level_pseudo.py](tools/level_pseudo.py) 零训练检验，需要 GPU 推理一遍。用同一编号规则修正无标注训练病例的伪标签，统计学生会看到的像素改对和改错多少。规则写在脚本开头，尚无有效结果：第一次运行把训练网格的上下和前后读反，编号后的数字作废。教师标签存到输出目录，重跑不再推理。 |
+| 整例编号修正伪标签 | [level_pseudo.py](tools/level_pseudo.py) 零训练检验，需要 GPU 推理一遍。用同一编号规则修正无标注训练病例的伪标签，统计学生会看到的像素改对和改错多少。投票起点没有达到标准（净修正 24.0% 和 12.8%，要求 50%），整例编号只作后处理。另加一项：用分级表的椎间盘清单核对链并定起点，尚无真实结果。教师标签存到输出目录，重跑不再推理。 |
 | 分辨率和监督 | [标签往返上限](tools/resolution_ceiling.py)、[放大方式对照](tools/evaluate_upsampling.py)、[面积伪标签预检](tools/area_fraction_check.py)、[有标注面积监督方案](docs/area_supervision_20261224.md)。 |
 | 高分辨率小出口（试验） | [run_detail_outlet.py](scripts/run_detail_outlet.py) 在学生和教师的解码器末尾各接一个 448 网格出口（[`detail.py`](levelkey/models/detail.py)，`detail_outlet: true`），与同样 6,000 步的 K0 配对。默认关闭，尚无真实结果。 |
 | 关系文本查询（已否决，不再运行） | [relation_query.py](tools/relation_query.py) 在边缘细化上比较 6 组、3 个种子，每组默认训练 6,000 步。支持续跑、整卷评估和按预设门槛汇总。历史固定片使用 `JOINT-pos-TA-K0`，新研究使用 `--arm JOINT-pos-TA`。 |

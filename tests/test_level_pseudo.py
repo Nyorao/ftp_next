@@ -6,7 +6,13 @@ import SimpleITK as sitk
 
 from test_level_order import SPACING, spine
 from tools import level_pseudo as lp
-from tools.level_order import renumber
+from tools.level_order import each_numbers, place_map, voted_start, with_numbers
+
+
+def renumber(volume, spacing):
+    places, chain, tables = place_map(volume, spacing)
+    vote = places + (voted_start(chain, tables) if chain else 0)
+    return {"vote": with_numbers(volume, places, vote), "each": with_numbers(volume, places, each_numbers(volume, places, tables))}
 
 
 def shifted_slices(labels, slices):
@@ -110,7 +116,7 @@ def test_grid_labels_have_the_spine_upright(tmp_path):
 
 def test_verdict_rules():
     case = lambda pixels, wrong, fixed, broken: {"pixels": pixels, "wrong": wrong, **{
-        rule: {"fixed": fixed, "broken": broken} for rule in lp.RULES}}
+        rule: {"fixed": fixed, "broken": broken} for rule in lp.RULES}, "starts": dict.fromkeys(lp.RULES, 0)}
     def passed(rows, rest=None):
         return all(lp.verdict({"43": lp.pool(rows)}, {"43": lp.pool(rest or rows)}).values())
     good = {"a": case(10000, 200, 150, 10), "b": case(10000, 0, 0, 0)}
@@ -122,3 +128,31 @@ def test_verdict_rules():
     assert not passed(good, {"b": good["b"]})                             # all of it from one case
     row = lp.pool(good)
     assert row["wrong_percent"] == 1 and row["vote"]["net_percent"] == 70 and row["vote"]["left_percent"] == pytest.approx(.3)
+
+
+def test_list_fixes_a_case_shifted_as_a_whole_only_if_the_disc_count_agrees():
+    labels = spine(7)
+    shifted = shifted_slices(labels, range(len(labels)))
+    accepted = np.ones(labels.shape, bool)
+    true, longer = list(range(1, 8)), list(range(1, 9))
+    row = lp.case_counts(labels, shifted, accepted, SPACING, true, longer)
+    assert row["starts"]["vote"] == 1 and row["starts"]["list"] == row["starts"]["best"] == row["starts"]["end"] == 0
+    assert row["starts"]["shuffled"] is None and row["shuffled"] == {"fixed": 0, "broken": 0}
+    assert row["vote"]["fixed"] == 0 and row["list"]["fixed"] > .7 * row["wrong"] and row["list"]["broken"] == 0
+    missed = np.where(labels == 14, 0, labels)              # an inner disc is gone: the hole counts as a place
+    assert lp.case_counts(labels, missed, accepted, SPACING, true)["starts"]["list"] == 0
+    lowest = np.where(labels == 11, 0, labels)              # the lowest is gone: not confirmed, nothing changes
+    row = lp.case_counts(labels, lowest, accepted, SPACING, true)
+    assert row["starts"]["list"] is None and row["list"] == {"fixed": 0, "broken": 0}
+    assert lp.listed_start(None, true) is None
+    assert lp.case_counts(np.where(labels == 11, 0, labels), lowest, accepted, SPACING, true[1:])["starts"]["list"] == 1
+
+
+def test_list_verdict_needs_a_gain_over_every_control():
+    def row(listed, vote=20, end=20, shuffled=20):
+        fixed = {"list": listed, "vote": vote, "end": end, "shuffled": shuffled}
+        return lp.pool({c: {"pixels": 10000, "wrong": 100, "starts": dict.fromkeys(lp.RULES, 0),
+                            **{k: {"fixed": fixed.get(k, 0), "broken": 0} for k in lp.RULES}} for c in "ab"})
+    passed = lambda r, matched=17: all(lp.list_verdict({"43": r}, {"43": r}, matched, 17).values())
+    assert passed(row(60)) and not passed(row(60), 15)
+    assert not passed(row(45)) and not passed(row(60, end=55)) and not passed(row(60, shuffled=51))

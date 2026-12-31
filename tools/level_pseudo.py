@@ -24,6 +24,23 @@ them for the main arm, rule "vote", in every seed:
   repair   fixed minus broken pixels are at least 50% of the wrong ones
   harm     at most 0.5% of the right ones become wrong, and no case loses more than 10 points
   spread   more pixels are fixed than broken without the case that has most wrong pixels
+RESULT (user, 2026-12-31, seeds 43/44): not met. Net repair 24.0/12.8%, broken 1.42%, SPIDER_166 loses 36 and 41
+points. The number of badly named cases halves, but where most slices are shifted together the vote shifts the
+whole case. Whole-case numbering by votes therefore stays post-processing.
+
+A second question, added after that result and before its own: can the TEXT of a case fix the start? The graded
+disc levels of radiological_gradings.csv say how many discs the case has and which is the lowest:
+  list      if the chain has exactly as many disc places as the list spans, the lowest one gets the lowest
+            listed number. Otherwise the chain is not confirmed and the case keeps its predicted numbers
+  end       control without text: the lowest disc is 1, or 2 if a vertebra lies below it
+  shuffled  control: "list" with another case's list
+  best      upper bound, not usable: the start that suits the hidden labels best
+Rules, again for the main arm in every seed: the five above for "list"; its net repair is at least 10 points
+above that of vote, end and shuffled, or the text is not what helps; and the list equals the labelled discs in
+at least 95% of the labelled training cases (truth of labelled cases only). The question was raised by errors
+seen on these same cases, so a pass is a reason for one training run, not evidence for the paper. Lists are used
+in training only, and a method that uses them is "semi-supervised with report-level weak labels".
+
 Other arms are reported only. A trained 6000 steps, so it stands in for a weaker, earlier teacher.
 Limits: final teacher, no augmentation; tissue errors are not touched; a pass says the labels get better, not
 that the student does. That needs "trained on corrected labels" against "same numbering after training".
@@ -40,13 +57,17 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tools._studies import studies_by_seed, study_argument  # noqa: E402
-from tools.level_consistency import FAMILY, NUMBERED, fmt, hardest, percent, pseudo_confusions, read_json, train_cache  # noqa: E402
-from tools.level_order import renumber  # noqa: E402
+from tools.level_consistency import (FAMILY, LIST_MATCH, NUMBERED, derangement, fmt, graded_lists, hardest,  # noqa: E402
+                                     labelled_discs, percent, pseudo_confusions, read_json, train_cache)
+from tools.level_order import each_numbers, place_map, voted_start, with_numbers  # noqa: E402
 
 MIN_ROOM, MIN_REPAIR, MAX_BROKEN, MAX_LOSS, BAD_CASE = 0.5, 50.0, 0.5, 10.0, 5.0
 MAX_LABELS_BROKEN = 5.0
 ACCEPTED = 32          # added to the class of an accepted pixel in the saved label maps
-RULES = {"vote": "整例顺序加一个起点（主规则）", "each": "对照：每个结构各自投票"}
+RULES = {"vote": "整例顺序加一个起点（主规则）", "each": "对照：每个结构各自投票",
+         "list": "分级表核对后定起点", "end": "对照：最低的椎间盘记为 1", "shuffled": "对照：换成别人的分级表",
+         "best": "上限：起点取真值最合适的"}
+MIN_GAIN = 10.0
 
 
 def upright_grid(volume):
@@ -102,17 +123,36 @@ def teacher_labels(run, checkpoint, device, limit, cases, folder):
     return out
 
 
-def label_counts(gt, spacing):
-    return case_counts(gt, gt, np.ones(gt.shape, bool), spacing)
+def label_counts(gt, spacing, listed=(), other=()):
+    return case_counts(gt, gt, np.ones(gt.shape, bool), spacing, listed, other)
 
 
-def case_counts(gt, label, accepted, spacing):
+def listed_start(chain, listed):
+    """The start a list of disc levels gives, or None if it does not confirm the number of disc places."""
+    if chain is None or not listed or len(chain.points) != max(listed) - min(listed) + 1:
+        return None
+    return min(listed) - 1
+
+
+def case_counts(gt, label, accepted, spacing, listed=(), other=()):
     """Accepted pixels with a level and the right tissue: how many are wrong, fixed and broken by each rule."""
     gt, label = gt.astype(np.int64), label.astype(np.int64)
     use = accepted & NUMBERED[gt] & (FAMILY[gt] == FAMILY[label])
     wrong = use & (label != gt)
-    out = {"pixels": int(use.sum()), "wrong": int(wrong.sum())}
-    for rule, volume in renumber(label, spacing, tuple(RULES)).items():
+    places, chain, tables = place_map(label, spacing)
+    known = chain is not None
+    shifts = (gt - 10 * (gt > 10) - places)[use & (places > -90)]
+    values, counts = np.unique(shifts, return_counts=True)
+    starts = {"vote": voted_start(chain, tables) if known else None, "end": int(chain.below) if known else None,
+              "list": listed_start(chain, listed), "shuffled": listed_start(chain, other),
+              "best": int(values[counts.argmax()]) if len(values) else None}
+    out = {"pixels": int(use.sum()), "wrong": int(wrong.sum()), "discs": len(chain.points) if known else 0,
+           "listed": len(listed), "starts": starts}
+    for rule in RULES:
+        if rule == "each":
+            volume = with_numbers(label, places, each_numbers(label, places, tables))
+        else:
+            volume = label if starts[rule] is None else with_numbers(label, places, places + starts[rule])
         bad = use & (volume != gt)
         out[rule] = {"fixed": int((wrong & ~bad).sum()), "broken": int((bad & ~wrong).sum())}
     return out
@@ -131,18 +171,29 @@ def pool(by_case):
         out[rule] = {"fixed": fixed, "broken": broken, "net_percent": percent(fixed - broken, wrong),
                      "broken_percent": percent(broken, pixels - wrong), "left_percent": percent(sum(left.values()), pixels),
                      "bad_cases": sum(left[c] > BAD_CASE / 100 * r["pixels"] for c, r in by_case.items()),
-                     "worst_case": worst, "worst_change": change.get(worst)}
+                     "worst_case": worst, "worst_change": change.get(worst),
+                     "used": sum(rule == "each" or r["starts"][rule] is not None for r in rows)}
     return out
 
 
-def verdict(by_seed, without_hardest):
-    rows = [(r, r["vote"]) for r in by_seed.values()]
+def verdict(by_seed, without_hardest, rule="vote"):
+    rows = [(r, r[rule]) for r in by_seed.values()]
     at_least = lambda value, limit: value is not None and value >= limit
     return {f"编号错误的像素至少占 {MIN_ROOM}%": all(at_least(r["wrong_percent"], MIN_ROOM) for r, _ in rows),
             f"净修正至少 {MIN_REPAIR:.0f}% 的错误像素": all(at_least(v["net_percent"], MIN_REPAIR) for _, v in rows),
             f"改错不超过原来正确的 {MAX_BROKEN}%": all(v["broken_percent"] is not None and v["broken_percent"] <= MAX_BROKEN for _, v in rows),
             f"没有病例下降超过 {MAX_LOSS:.0f} 个百分点": all(at_least(v["worst_change"], -MAX_LOSS) for _, v in rows),
-            "去掉错误最多的病例后，改对仍多于改错": all(r["vote"]["fixed"] > r["vote"]["broken"] for r in without_hardest.values())}
+            "去掉错误最多的病例后，改对仍多于改错": all(r[rule]["fixed"] > r[rule]["broken"] for r in without_hardest.values())}
+
+
+def list_verdict(by_seed, without_hardest, matched, labelled):
+    def gains(row):
+        return all(None not in (row["list"]["net_percent"], row[k]["net_percent"]) and
+                   row["list"]["net_percent"] >= row[k]["net_percent"] + MIN_GAIN for k in ("vote", "end", "shuffled"))
+    return {**verdict(by_seed, without_hardest, "list"),
+            f"净修正比投票、最低盘和换表都至少高 {MIN_GAIN:.0f} 个百分点": all(gains(r) for r in by_seed.values()),
+            f"有标注病例的分级表与真值椎间盘一致：{matched}/{labelled}（至少 {100 * LIST_MATCH:.0f}%）":
+                labelled > 0 and matched >= LIST_MATCH * labelled}
 
 
 def run(args, studies):
@@ -166,7 +217,17 @@ def run(args, studies):
         raise ValueError("The runs have different unlabelled cases")
     names = next(iter(unlabelled.values()))[:args.limit]
     truth = grid_labels(configs[args.main, next(iter(studies))], names)
-    label_rows = {case: label_counts(*value) for case, value in truth.items()}
+    config = configs[args.main, next(iter(studies))]
+    labelled = sorted(read_json(next(iter(studies.values())) / args.group / args.main / "split.json")["labeled_cases"])
+    everyone = next(iter(unlabelled.values()))
+    lists, source = graded_lists(args.geometry_manifest or config["context_geometry_manifest"], args.gradings, labelled + everyone)
+    from levelkey.data.volume import group_complete_slices
+    png = Path(config["root_path"])
+    groups = group_complete_slices(sorted(p.name for p in (png / "train/image").glob("*.png")))
+    matched = sum(lists[c] == labelled_discs(png, groups[c]) for c in labelled)
+    swap = derangement(everyone, np.random.default_rng(0)) if len(everyone) > 1 else {}
+    texts = {case: (lists[case], lists.get(swap.get(case), [])) for case in names}
+    label_rows = {case: label_counts(*value, *texts[case]) for case, value in truth.items()}
     result = {"labels": pool(label_rows), "label_cases": label_rows}
     broken = result["labels"]["vote"]["broken_percent"]
     print(f"labels themselves: {fmt(broken)}% broken", flush=True)
@@ -176,7 +237,8 @@ def run(args, studies):
     for arm, seed in configs:
         maps = teacher_labels(studies[seed] / args.group / arm, args.checkpoint, device, args.limit, names,
                               args.output_dir / "pseudo_labels" / f"{args.group}-{arm}-{seed}-{args.checkpoint}")
-        cases[arm][seed] = {case: case_counts(truth[case][0], maps[case] % ACCEPTED, maps[case] >= ACCEPTED, truth[case][1])
+        cases[arm][seed] = {case: case_counts(truth[case][0], maps[case] % ACCEPTED, maps[case] >= ACCEPTED, truth[case][1],
+                                               *texts[case])
                             for case in names}
     pooled = {arm: {seed: pool(rows) for seed, rows in by_seed.items()} for arm, by_seed in cases.items()}
     rest = {}
@@ -187,6 +249,9 @@ def run(args, studies):
     result.update({"checkpoint": args.checkpoint, "group": args.group, "limit": args.limit, "arms": pooled,
                    "without_hardest": rest, "cases": cases,
                    "verdict": {"passed": all(checks.values()) and args.limit is None, "checks": checks}})
+    checks = list_verdict(pooled[args.main], rest, matched, len(labelled))
+    result["list"] = {"passed": all(checks.values()) and args.limit is None, "checks": checks, "gradings": source,
+                      "lists": lists, "labelled_equal": [matched, len(labelled)]}
     return result, report(result, args)
 
 
@@ -195,25 +260,27 @@ def report(result, args):
              "只统计无标注训练病例中已被训练规则采用、组织判对、带节段编号的像素。隐藏真值只用来判断对错。", ""]
     if args.limit is not None:
         lines += [f"**只跑了前 {args.limit} 个病例，不能用来判定。**", ""]
-    lines += ["| 方法 | 种子 | 编号方式 | 病例 | 像素 | 原来编号错 % | 编号后错 % | 净修正 % | 改错 % | "
-              f"错号超过 {BAD_CASE:.0f}% 的病例 | 下降最多的病例 | 变化 |", "| --- | --- | --- |" + " ---: |" * 6 + " --- | --- | ---: |"]
+    lines += ["| 方法 | 种子 | 编号方式 | 病例 | 像素 | 用上的病例 | 原来编号错 % | 编号后错 % | 净修正 % | 改错 % | "
+              f"错号超过 {BAD_CASE:.0f}% 的病例 | 下降最多的病例 | 变化 |", "| --- | --- | --- |" + " ---: |" * 7 + " --- | --- | ---: |"]
     named = [("真值", "–", result["labels"])] + [(arm, seed, row) for arm, by_seed in result["arms"].items() for seed, row in by_seed.items()]
     named += [(f"{args.main} 去掉 {row['case']}", seed, row) for seed, row in result["without_hardest"].items()]
     for name, seed, row in named:
         for rule, label in RULES.items():
             v = row[rule]
-            lines.append(f"| {name} | {seed} | {label} | {row['cases']} | {row['pixels']} | {fmt(row['wrong_percent'])} | "
+            lines.append(f"| {name} | {seed} | {label} | {row['cases']} | {row['pixels']} | {v['used']} | {fmt(row['wrong_percent'])} | "
                          f"{fmt(v['left_percent'])} | {fmt(v['net_percent'], 1)} | {fmt(v['broken_percent'])} | "
                          f"{row['bad_cases']} → {v['bad_cases']} | {v['worst_case'] or '–'} | {fmt(v['worst_change'], 1, True)} |")
-    lines += ["", f"## 错误最多的病例（{args.main}）", "", "| 种子 | 病例 | 原来编号错 % | 编号后错 % | 占该种子全部错误 % |",
-              "| --- | --- | ---: | ---: | ---: |"]
+    lines += ["", f"## 错误最多的病例（{args.main}）", "", "| 种子 | 病例 | 原来编号错 % | 投票后错 % | 分级表后错 % | 上限错 % | 占该种子全部错误 % | "
+              "投票起点差 | 链上椎间盘 / 分级表 |", "| --- | --- |" + " ---: |" * 5 + " ---: | --- |"]
     for seed, rows in result["cases"][args.main].items():
         total = sum(r["wrong"] for r in rows.values())
         for case, r in sorted(rows.items(), key=lambda item: (-item[1]["wrong"], item[0]))[:8]:
             if r["wrong"]:
-                left = r["wrong"] - r["vote"]["fixed"] + r["vote"]["broken"]
-                lines.append(f"| {seed} | {case} | {fmt(percent(r['wrong'], r['pixels']), 1)} | {fmt(percent(left, r['pixels']), 1)} | "
-                             f"{fmt(percent(r['wrong'], total), 1)} |")
+                left = lambda rule: fmt(percent(r["wrong"] - r[rule]["fixed"] + r[rule]["broken"], r["pixels"]), 1)
+                off = None if None in (r["starts"]["vote"], r["starts"]["best"]) else r["starts"]["vote"] - r["starts"]["best"]
+                lines.append(f"| {seed} | {case} | {fmt(percent(r['wrong'], r['pixels']), 1)} | {left('vote')} | {left('list')} | "
+                             f"{left('best')} | {fmt(percent(r['wrong'], total), 1)} | {'–' if off is None else f'{off:+d}'} | "
+                             f"{r['discs']} / {r['listed']} |")
     worst = [(c, r) for c, r in sorted(result["label_cases"].items(), key=lambda item: (-item[1]["vote"]["broken"], item[0]))
              if r["vote"]["broken"] > MAX_BROKEN / 100 * r["pixels"]][:8]
     if worst:
@@ -221,8 +288,13 @@ def report(result, args):
             f"{c}（{fmt(percent(r['vote']['broken'], r['pixels']), 1)}%）" for c, r in worst) + "。"]
     lines += ["", f"## 判定（{args.main}，主规则，每个种子都要满足）", ""]
     lines += [f"- {'通过' if ok else '未通过'}：{name}" for name, ok in result["verdict"]["checks"].items()]
-    lines += ["", "**结论：" + ("可以设计“用整例编号修正伪标签”的训练。" if result["verdict"]["passed"] else "不进入训练设计。") + "** "
+    lines += ["", "**结论（投票）：" + ("可以设计“用整例编号修正伪标签”的训练。" if result["verdict"]["passed"] else "不进入训练设计。") + "** "
               "通过只说明伪标签变好。训练是否有用，要与“训练后再做同样的编号”比较。"]
+    lines += ["", f"## 分级表能不能定准起点（{args.main}，每个种子都要满足）", "",
+              "分级表给出一例有几个椎间盘、最低的是哪个。链上的个数与它一致才改编号，否则整例保留原编号。"
+              "这个问题是看到投票结果后才提出的，用的是同一批病例。", ""]
+    lines += [f"- {'通过' if ok else '未通过'}：{name}" for name, ok in result["list"]["checks"].items()]
+    lines += ["", "**结论（分级表）：" + ("可以提出一次训练对照。" if result["list"]["passed"] else "不进入训练设计。") + "**"]
     return lines
 
 
@@ -233,6 +305,8 @@ def main(argv=None):
     parser.add_argument("--checkpoint", choices=("last", "best"), default="last")
     parser.add_argument("--main", default="JOINT-pos-TA-K0", help="fixed-reference LevelKey arm")
     parser.add_argument("--arms", nargs="*", default=["MT", "A"], help="further arms")
+    parser.add_argument("--gradings", help="radiological_gradings.csv (default: next to the source images)")
+    parser.add_argument("--geometry-manifest", type=Path, help="default: the manifest in the run's config")
     parser.add_argument("--limit", type=int, help="first N unlabelled cases only, to try the command")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--output-dir", type=Path, required=True)
