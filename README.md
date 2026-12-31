@@ -105,7 +105,7 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 | 先排顺序、最后编号 | [level_order.py](tools/level_order.py) 零训练检验，只用 CPU。丢掉预测里的编号，用组织把整例排成一条链，再由全部切片给整例定一个起点，统计能改对和改错多少编号。另有两个对照：每个结构各自投票，以及不许重号的整例联合分配；MT 做同样处理。规则写在脚本开头。主规则在种子 43、44 上通过；联合分配与它结果相同，不采用；各自投票改错过多。同样处理后固定片没有在每个种子上都高于 MT。 |
 | 整例编号修正伪标签 | [level_pseudo.py](tools/level_pseudo.py) 零训练检验，需要 GPU 推理一遍。用同一编号规则修正无标注训练病例的伪标签，统计学生会看到的像素改对和改错多少。投票起点没有达到标准（净修正 24.0% 和 12.8%，要求 50%），整例编号只作后处理。用分级表的椎间盘清单定起点也没有达到（净修正为负），修正伪标签这条线已停止。 |
 | 只丢弃、不改号 | [level_filter.py](tools/level_filter.py) 零训练检验，需要 GPU 推理一遍。编号与整例顺序不符、或不在分级表里的伪标签不参与训练，与按置信度丢弃同样多的像素比较；同时给出 `level_consistency.py list` 的判定，不必再单独运行。规则写在脚本开头。种子 43、44 上两种过滤都没有达到标准，整例顺序只作推理后处理。 |
-| 分级分布与整例偏移 | [level_grades.py](tools/level_grades.py) 零训练检验（不训练分割网络）。用逐盘的八项影像分级与影像本身对照，检验能否发现整例编号偏移一节；对照为换成别人的分级、打乱本人节段、只用 Pfirrmann。读取 `level_pseudo.py` 保存的伪标签，不用 GPU。规则写在脚本开头，还没有结果。 |
+| 分级分布与整例偏移 | [level_grades.py](tools/level_grades.py) 零训练检验（不训练分割网络）。用逐盘的八项影像分级与影像本身对照，检验能否发现整例编号偏移一节；对照为换成别人的分级、打乱本人节段、只用 Pfirrmann。读取 `level_pseudo.py` 保存的伪标签，不用 GPU。规则写在脚本开头。K0 在种子 43、44 上找回 29.6% 和 42.5%（要求 50%），没有达到标准；各对照都不超过 1%，说明分级含有编号信息，但不足以用来改号或训练。 |
 | 分辨率和监督 | [标签往返上限](tools/resolution_ceiling.py)、[放大方式对照](tools/evaluate_upsampling.py)、[面积伪标签预检](tools/area_fraction_check.py)、[有标注面积监督方案](docs/area_supervision_20261224.md)。 |
 | 高分辨率小出口（试验） | [run_detail_outlet.py](scripts/run_detail_outlet.py) 在学生和教师的解码器末尾各接一个 448 网格出口（[`detail.py`](levelkey/models/detail.py)，`detail_outlet: true`），与同样 6,000 步的 K0 配对。默认关闭，尚无真实结果。 |
 | 关系文本查询（已否决，不再运行） | [relation_query.py](tools/relation_query.py) 在边缘细化上比较 6 组、3 个种子，每组默认训练 6,000 步。支持续跑、整卷评估和按预设门槛汇总。历史固定片使用 `JOINT-pos-TA-K0`，新研究使用 `--arm JOINT-pos-TA`。 |

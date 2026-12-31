@@ -34,6 +34,12 @@ Rules fixed on 2026-12-31, before any result, for the main arm in every seed:
 Not met: the gradings do not go into numbering. Met: the next question is whether a sentence does better than the
 eight numbers themselves. Neither is evidence for the paper: the really shifted cases are at most a handful, they were
 known before this check, and the valid set has none. Gradings are weak labels and exist in training only.
+
+RESULT (user, 2026-12-31, seeds 43/44): not met. K0 finds 29.6/42.5% of the moved cases (needed 50); the other three
+rules hold: every control finds at most 1%, and 2 and 3 of 4 really shifted cases are found. So the pattern of a
+patient's discs does say something about the level, but too little to act on: 5 and 6 alarms hold 2 and 3 shifted
+cases, and moving all of them would fix 2 and 3 cases and break 3 and 3. MT reaches 70.3/51.4%, but it is not the
+main arm. Gradings stay out of numbering and training.
 Writes grades.{md,json}. Reads the labels level_pseudo.py saved in <out>/pseudo_labels, so it needs no GPU then.
 """
 import argparse
