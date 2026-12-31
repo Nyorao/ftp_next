@@ -41,6 +41,11 @@ at least 95% of the labelled training cases (truth of labelled cases only). The 
 seen on these same cases, so a pass is a reason for one training run, not evidence for the paper. Lists are used
 in training only, and a method that uses them is "semi-supervised with report-level weak labels".
 
+RESULT of it (user, 2026-12-31): not met. Net repair -48.3/-49.3%: on the labels themselves the list confirms only 85
+of 151 chains, and an equal count does not say that no disc is missing at one end and added at the other. Even the
+best start would break 0.91/0.78% and cost one case 30 points. Renumbering pseudo labels is closed; whether the same
+order can tell which pixels to leave OUT is tools/level_filter.py.
+
 Other arms are reported only. A trained 6000 steps, so it stands in for a weaker, earlier teacher.
 Limits: final teacher, no augmentation; tissue errors are not touched; a pass says the labels get better, not
 that the student does. That needs "trained on corrected labels" against "same numbering after training".
@@ -113,7 +118,7 @@ def teacher_labels(run, checkpoint, device, limit, cases, folder):
         folder.mkdir(parents=True, exist_ok=True)
         stamp.write_text(json.dumps(meta) + "\n")
 
-        def keep(case, gt, label, accepted):
+        def keep(case, gt, label, accepted, _):
             np.savez_compressed(files[case], labels=upright_grid(label.astype(np.uint8) + ACCEPTED * accepted.astype(np.uint8)))
         pseudo_confusions(run, checkpoint, device, limit, keep)
     out = {}
@@ -196,12 +201,10 @@ def list_verdict(by_seed, without_hardest, matched, labelled):
                 labelled > 0 and matched >= LIST_MATCH * labelled}
 
 
-def run(args, studies):
-    from levelkey.utils import resolve_device
-    device = resolve_device(args.device)
-    arms = list(dict.fromkeys([args.main, *args.arms]))
-    configs, unlabelled = {}, {}
-    for arm in arms:                        # everything is checked before the first inference
+def checked_runs(args, studies, arms):
+    """({(arm, seed): config}, unlabelled cases, labelled cases); everything a run needs is checked before inference."""
+    configs, splits = {}, {}
+    for arm in arms:
         for seed, study in studies.items():
             folder = study / args.group / arm
             config = configs[arm, seed] = read_json(folder / "config.json")
@@ -212,20 +215,32 @@ def run(args, studies):
             if not (folder / f"{args.checkpoint}.pt").is_file():
                 raise FileNotFoundError(folder / f"{args.checkpoint}.pt")
             train_cache(config)
-            unlabelled[arm, seed] = sorted(read_json(folder / "split.json")["unlabeled_cases"])
-    if len({tuple(v) for v in unlabelled.values()}) != 1:
-        raise ValueError("The runs have different unlabelled cases")
-    names = next(iter(unlabelled.values()))[:args.limit]
-    truth = grid_labels(configs[args.main, next(iter(studies))], names)
-    config = configs[args.main, next(iter(studies))]
-    labelled = sorted(read_json(next(iter(studies.values())) / args.group / args.main / "split.json")["labeled_cases"])
-    everyone = next(iter(unlabelled.values()))
-    lists, source = graded_lists(args.geometry_manifest or config["context_geometry_manifest"], args.gradings, labelled + everyone)
+            split = read_json(folder / "split.json")
+            splits[arm, seed] = tuple(tuple(sorted(split[k])) for k in ("unlabeled_cases", "labeled_cases"))
+    if len(set(splits.values())) != 1:
+        raise ValueError("The runs have different labelled or unlabelled cases")
+    return configs, *map(list, next(iter(splits.values())))
+
+
+def case_lists(args, config, unlabelled, labelled):
+    """(graded lists, their file, labelled cases whose list equals the labelled discs, {case: donor of another list})."""
     from levelkey.data.volume import group_complete_slices
+    lists, source = graded_lists(args.geometry_manifest or config["context_geometry_manifest"], args.gradings, labelled + unlabelled)
     png = Path(config["root_path"])
     groups = group_complete_slices(sorted(p.name for p in (png / "train/image").glob("*.png")))
     matched = sum(lists[c] == labelled_discs(png, groups[c]) for c in labelled)
-    swap = derangement(everyone, np.random.default_rng(0)) if len(everyone) > 1 else {}
+    return lists, source, matched, derangement(unlabelled, np.random.default_rng(0)) if len(unlabelled) > 1 else {}
+
+
+def run(args, studies):
+    from levelkey.utils import resolve_device
+    device = resolve_device(args.device)
+    arms = list(dict.fromkeys([args.main, *args.arms]))
+    configs, everyone, labelled = checked_runs(args, studies, arms)
+    names = everyone[:args.limit]
+    config = configs[args.main, next(iter(studies))]
+    truth = grid_labels(config, names)
+    lists, source, matched, swap = case_lists(args, config, everyone, labelled)
     texts = {case: (lists[case], lists.get(swap.get(case), [])) for case in names}
     label_rows = {case: label_counts(*value, *texts[case]) for case, value in truth.items()}
     result = {"labels": pool(label_rows), "label_cases": label_rows}

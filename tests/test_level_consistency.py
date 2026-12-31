@@ -10,6 +10,7 @@ import SimpleITK as sitk
 import torch
 
 from tools import level_consistency as lc
+from tools import level_filter
 from tools import level_order
 from tools import level_pseudo
 
@@ -232,10 +233,15 @@ def test_both_commands_on_trained_runs(tmp_path, monkeypatch, spider_data, two_c
             with mock.patch.object(level_pseudo, "pool", return_value={"vote": {"broken_percent": 9.0}}), \
                     pytest.raises(RuntimeError, match="bug"):
                 level_pseudo.main(["--study", f"42={study}", "--output-dir", str(tmp_path / "stop"), "--device", "cpu", *texts])
+        result = level_filter.main(["--study", f"42={study}", "--output-dir", str(tmp_path / "filter"), "--device", "cpu", *texts])
+        assert set(result["arms"]) == {"MT", "JOINT-pos-TA-K0"} and not result["verdict"]["passed"] and not result["text"]["passed"]
+        assert {p.name for p in (tmp_path / "filter").iterdir()} == {"filter.md", "filter.json", "filter_labels"}
+        filtered = result["list"]
         result = lc.main(["list", *common, "--device", "cpu", "--arms", "MT", "--gradings", str(gradings),
                           "--geometry-manifest", str(manifest)])
     assert result["lists"] == {"SPIDER_001": [1], "SPIDER_002": [1, 2]}
     assert set(result["confusions"]) == {"JOINT-pos-TA-K0:42", "MT:42"}
+    assert all(filtered[arm]["42"]["own"] == result["effects"][arm]["42"]["own"] for arm in filtered)       # one rule, two scripts
     # Thresholds are 0 here, so MT accepts every pixel; each row sum is the hidden label on the 32 grid.
     confusion = np.array(result["confusions"]["MT:42"]["SPIDER_002"])
     assert confusion.sum() == 4 * 32 * 32 and set(np.flatnonzero(confusion.sum(1))) == {0, 1, 3}

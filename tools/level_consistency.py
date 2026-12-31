@@ -588,7 +588,7 @@ def train_cache(config):
 def pseudo_confusions(run, checkpoint, device, limit=None, per_case=None):
     """{case: [20, 20] GT x accepted pseudo label} for the unlabelled training cases of one run.
 
-    per_case(case, gt, label, accepted), if given, gets every case as [slice, row, column] arrays."""
+    per_case(case, gt, label, accepted, certainty), if given, gets every case as [slice, row, column] arrays."""
     import torch
     from levelkey.cli.score import _network_outputs
     from levelkey.data.dataset import SpiderSliceDataset
@@ -628,7 +628,7 @@ def pseudo_confusions(run, checkpoint, device, limit=None, per_case=None):
                 gt = hidden_label(dataset, index[name])
                 total += np.bincount((gt[accepted] * 20 + label[accepted]).numpy(), minlength=400).reshape(20, 20)
                 if per_case is not None:
-                    planes.append((gt.numpy(), label.numpy(), accepted.numpy()))
+                    planes.append((gt.numpy(), label.numpy(), accepted.numpy(), probabilities.max(0)[0].numpy()))
             out[case] = total
             if per_case is not None:
                 per_case(case, *(np.stack(x) for x in zip(*planes)))
