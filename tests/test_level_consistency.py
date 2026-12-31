@@ -10,7 +10,7 @@ import SimpleITK as sitk
 import torch
 
 from tools import level_consistency as lc
-from tools import level_filter, level_grades, level_grades_why
+from tools import level_filter, level_grades, level_grades_robust, level_grades_why
 from tools import level_order
 from tools import level_pseudo
 
@@ -240,6 +240,8 @@ def test_both_commands_on_trained_runs(tmp_path, monkeypatch, spider_data, two_c
         with mock.patch.object(level_pseudo, "pseudo_confusions", side_effect=AssertionError("inference again")):
             result = level_grades.main(["--study", f"42={study}", "--output-dir", str(tmp_path / "pseudo"), "--device", "cpu", *texts])
         assert set(result["arms"]) == {"MT", "JOINT-pos-TA-K0"} and not result["verdict"]["passed"]
+        result = level_grades_robust.main(["--study", f"42={study}", "--output-dir", str(tmp_path / "pseudo"), *texts])
+        assert set(result["arms"]) == {"MT", "A", "JOINT-pos-TA-K0"} and not result["verdict"]["passed"]
         level_grades_why.main(["--study", f"42={study}", "--output-dir", str(tmp_path / "why"), "--checkpoints", "last",
                                "--labels", f"last={tmp_path / 'pseudo'}", *texts])
         assert (tmp_path / "why/grades_why.md").is_file()
