@@ -5,6 +5,7 @@ import pytest
 from test_level_order import SPACING, spine
 from test_level_pseudo import shifted_slices
 from tools import level_grades as lg
+from tools import level_grades_why as why
 
 
 def patients(rng, count=40, levels=7, usual=False, noise=.3, shifted=()):
@@ -94,3 +95,31 @@ def test_verdict_needs_every_seed():
     assert passed(row(), row(50)) and not passed(row(), row(49)) and not passed(row(), None) and not passed()
     assert not passed(row(other=41)) and not passed(row(usual=41)) and not passed(row(levels=41)) and not passed(row(real=(True, False, False)))
     assert not passed(row(real=()))
+
+
+def test_a_gap_that_only_the_limit_makes_is_named_as_such():
+    cases = [f"c{i}" for i in range(100)]
+    rng = np.random.default_rng(0)
+    margins, moved = rng.normal(-3, 1, 100), rng.normal(4, 2, (100, 2))
+    row = lambda m, v: {"margins": dict(zip(cases, m)), "moved": {c: list(x) for c, x in zip(cases, v)}}
+    tail = margins.copy()
+    tail[:4] = 6                                                        # four cases alone lift the limit
+    out = why.difference(row(tail, moved), row(margins, moved), np.random.default_rng(0), 200)
+    assert out["difference"] > 50 and out["signal_part"] == 0 and out["limit_part"] == out["difference"]
+    assert out["interval"][0] <= out["difference"] <= out["interval"][1] + 1e-9
+    out = why.difference(row(margins, moved - 2), row(margins, moved), np.random.default_rng(0), 20)
+    assert out["limit_part"] == 0 and out["signal_part"] == out["difference"] > 0
+
+
+def test_explain_compares_runs_that_differ_in_one_thing():
+    measured, findings, truth = patients(np.random.default_rng(0), noise=2)
+    keys = [(arm, "43", ckpt) for ckpt in ("last", "best") for arm in ("K0", "MT")]
+    out = why.explain({k: (measured, truth) for k in keys}, findings, {k: {} for k in keys})
+    assert len(out["runs"]) == 4 and len(out["pairs"]) == 4 and len(out["swap"]) == 4
+    assert all(p["difference"] == p["limit_part"] == p["signal_part"] == 0 for p in out["pairs"])
+    assert len({r["found"] for r in out["runs"].values()} | {s["found"] for s in out["swap"]}) == 1
+    first = lg.examine(measured, findings, truth, np.random.default_rng(0))["variants"]["own"]
+    run = out["runs"]["K0/43/last"]
+    assert run["found"] == first["found"] and .5 < run["auc"] <= 1 and len(run["tail"]) == why.TAIL
+    assert why.found(why.arrays(first)[2], first["limit"]) == pytest.approx(first["found"])
+    assert any("K0/43/last" in line for line in why.report(out)) and why.report(why.explain({}, {}, {}))

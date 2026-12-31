@@ -210,6 +210,9 @@ def separability(by_case, truth, votes):
     moved = [hit(c, votes[c] + d) for c in right for d in (-1, 1)]
     return {"right": len(right), "kept": 100 * float(np.mean(np.array(margins) <= 0)), "limit": limit,
             "false": sum(m > limit for m in margins), "found": 100 * float(np.mean(moved)),
+            "margins": {c: margins[i] for i, c in enumerate(right)},
+            "moved": {c: [(lambda a: a[0] if a[1] == truth[c] else None)(alarm(by_case[c], votes[c] + d)) for d in (-1, 1)]
+                      for c in right},
             "real": {c: {"off": votes[c] - truth[c], "margin": alarm(by_case[c], votes[c])[0], "found": hit(c, votes[c])}
                      for c in wrong}}
 
@@ -225,26 +228,30 @@ def auc(score, positive, groups=None):
     return good / pairs if pairs else None
 
 
-def examine(measured, findings, truth, rng):
-    """All variants for one arm and seed. measured: {case: (measures, voted start)}, findings: {case: {level: 8}}."""
+def examine(measured, findings, truth, rng, source=None, controls=True):
+    """All variants for one arm and seed. measured: {case: (measures, voted start)}, findings: {case: {level: 8}}.
+    source: the measures the readers learn from, if not the same. Without controls: "own" only."""
+    source = source or measured
     cases = sorted(c for c, value in measured.items() if value is not None and findings.get(c))
     if len(cases) < 2:
         return None
     votes = {c: measured[c][1] for c in cases}
     fold = {c: i % FOLDS for i, c in enumerate(rng.permutation(cases).tolist())}
-    donors = [derangement(cases, rng) for _ in range(SHUFFLES)]
+    shuffles = SHUFFLES if controls else 0
+    donors = [derangement(cases, rng) for _ in range(shuffles)]
     inside = np.r_[:INSIDE, MEASURES:MEASURES + INSIDE]
     everything, all_columns = np.arange(2 * MEASURES), np.arange(len(FINDINGS))
     looks = {"own": (everything, all_columns), "disc": (inside, all_columns), "pfirrmann": (everything, np.array([PFIRRMANN]))}
+    looks = looks if controls else {"own": looks["own"]}
     totals = {name: {} for name in (*looks, "usual")}
     shuffled = {name: [{} for _ in range(SHUFFLES)] for name in ("other", "levels")}
     seen = {"level": [], "y": [], "image": [], "number": []}
     for f in sorted(set(fold.values())):
-        train = [(c, k, k + 1 + votes[c]) for c in cases if fold[c] != f for k in range(len(measured[c][0]))]
-        train = [(c, k, n) for c, k, n in train if n in findings[c] and np.isfinite(measured[c][0][k]).any()]
+        train = [(c, k, k + 1 + source[c][1]) for c in cases if fold[c] != f and source.get(c) for k in range(len(source[c][0]))]
+        train = [(c, k, n) for c, k, n in train if n in findings[c] and np.isfinite(source[c][0][k]).any()]
         if len(train) < 2:
             return None
-        x = np.stack([measured[c][0][k] for c, k, _ in train])
+        x = np.stack([source[c][0][k] for c, k, _ in train])
         y, numbers = np.stack([findings[c][n] for c, _, n in train]), np.array([n for *_, n in train])
         readers = {name: Reader(x[:, a], y[:, b]) for name, (a, b) in looks.items()}
         usual = {n: np.nanmean(y[numbers == n], 0) for n in np.unique(numbers)}
@@ -257,7 +264,7 @@ def examine(measured, findings, truth, rng):
             common = [n for n in levels if n in usual]
             totals["usual"][case] = start_scores(readers["own"].scores(mine, np.stack([usual[n] for n in common])), common,
                                                  start) if common else dict.fromkeys(range(start - 2, start + 3), 0.0)
-            for i in range(SHUFFLES):
+            for i in range(shuffles):
                 donor = findings[donors[i][case]]
                 theirs = sorted(donor)
                 for name, rows, names in (("other", np.stack([donor[n] for n in theirs]), theirs),
@@ -270,7 +277,7 @@ def examine(measured, findings, truth, rng):
                     for key, value in zip(seen, (n, findings[case][n], guess[k], usual[n])):
                         seen[key].append(value)
     out = {name: separability(rows, truth, votes) for name, rows in totals.items()}
-    for name, draws in shuffled.items():
+    for name, draws in shuffled.items() if controls else ():
         rows = [separability(d, truth, votes) for d in draws]
         if all(rows):
             out[name] = {**{k: float(np.mean([r[k] for r in rows])) for k in ("right", "kept", "false", "found")},
