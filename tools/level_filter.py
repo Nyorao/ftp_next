@@ -23,6 +23,10 @@ Rules fixed on 2026-12-31, before this script had any result, for the main arm i
 KNOWN BEFOREHAND from level_pseudo.py: order finds at least 46% of the wrong levels at about 1.4% of the right pixels,
 so only the comparison with confidence is open. It is the third question put to the same 151 cases. A pass is
 a reason for one training run (filter against dropping as many pixels by confidence), not evidence for the paper.
+RESULT (user, 2026-12-31, seeds 43/44): neither filter met its rules. order: 69.3/62.5% of the pixels left out are
+wrong, 1.50/1.52 times the confidence control (2 needed); it finds 56.3/49.6% of the wrong levels at 1.42% of the
+right pixels, but nothing in the cases shifted as a whole. text: all it removes is wrong, but that is 0.05/0.06% of
+the foreground (0.5% needed). Whole-case order stays inference post-processing.
 Limits: final teacher, no augmentation; a case shifted as a whole keeps its wrong majority.
 Writes filter.{md,json} and filter_labels/, so that a second run needs no inference.
 """

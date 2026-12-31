@@ -42,7 +42,8 @@ seen on these same cases, so a pass is a reason for one training run, not eviden
 in training only, and a method that uses them is "semi-supervised with report-level weak labels".
 
 RESULT of it (user, 2026-12-31): not met. Net repair -48.3/-49.3%: on the labels themselves the list confirms only 85
-of 151 chains, and an equal count does not say that no disc is missing at one end and added at the other. Even the
+of 151 chains. The lists are not the reason (level_filter.py: 149 of 151 equal the labelled discs), the chain does not
+count every disc, and an equal count does not say that no disc is missing at one end and added at the other. Even the
 best start would break 0.91/0.78% and cost one case 30 points. Renumbering pseudo labels is closed; whether the same
 order can tell which pixels to leave OUT is tools/level_filter.py.
 
