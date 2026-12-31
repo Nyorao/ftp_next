@@ -107,7 +107,7 @@ F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 | 只丢弃、不改号 | [level_filter.py](tools/level_filter.py) 零训练检验，需要 GPU 推理一遍。编号与整例顺序不符、或不在分级表里的伪标签不参与训练，与按置信度丢弃同样多的像素比较；同时给出 `level_consistency.py list` 的判定，不必再单独运行。规则写在脚本开头。种子 43、44 上两种过滤都没有达到标准，整例顺序只作推理后处理。 |
 | 分级分布与整例偏移 | [level_grades.py](tools/level_grades.py) 零训练检验（不训练分割网络）。用逐盘的八项影像分级与影像本身对照，检验能否发现整例编号偏移一节；对照为换成别人的分级、打乱本人节段、只用 Pfirrmann。读取 `level_pseudo.py` 保存的伪标签，不用 GPU。规则写在脚本开头。K0 在种子 43、44 上找回 29.6% 和 42.5%（要求 50%），没有达到标准；各对照都不超过 1%，说明分级含有编号信息，但不足以用来改号或训练。 |
 | 找回率差异的来源 | [level_grades_why.py](tools/level_grades_why.py) 解释 `level_grades.py` 在不同方法、种子和检查点之间的找回率差异：把差距拆成报警门槛和信号两部分，并列出决定门槛的病例。只用 CPU 和已保存的伪标签，不改变原判定。 |
-| 稳健测量后的分级检验 | [level_grades_robust.py](tools/level_grades_robust.py) `level_grades.py` 的第二版：修正椎管误检造成的异常测量，对 20 种固定分折取平均，给出误报与找回率曲线，并检验“投票加分级”定起点有没有用。只用 CPU 和已保存的伪标签。规则写在脚本开头，还没有结果；第一版未通过的结论不变。 |
+| 稳健测量后的分级检验 | [level_grades_robust.py](tools/level_grades_robust.py) `level_grades.py` 的第二版：修正椎管误检造成的异常测量，对 20 种固定分折取平均，给出误报与找回率曲线，并检验“投票加分级”定起点有没有用。只用 CPU 和已保存的伪标签。规则写在脚本开头。K0 last.pt 找回 66.7% 和 58.2%，但 A 组在种子 43 上只有 33.0%，投票加分级也没有减少错号，所以没有达到标准，分级不用于编号；best.pt 上错号有减少，属于事后补充分析。 |
 | 分辨率和监督 | [标签往返上限](tools/resolution_ceiling.py)、[放大方式对照](tools/evaluate_upsampling.py)、[面积伪标签预检](tools/area_fraction_check.py)、[有标注面积监督方案](docs/area_supervision_20261224.md)。 |
 | 高分辨率小出口（试验） | [run_detail_outlet.py](scripts/run_detail_outlet.py) 在学生和教师的解码器末尾各接一个 448 网格出口（[`detail.py`](levelkey/models/detail.py)，`detail_outlet: true`），与同样 6,000 步的 K0 配对。默认关闭，尚无真实结果。 |
 | 关系文本查询（已否决，不再运行） | [relation_query.py](tools/relation_query.py) 在边缘细化上比较 6 组、3 个种子，每组默认训练 6,000 步。支持续跑、整卷评估和按预设门槛汇总。历史固定片使用 `JOINT-pos-TA-K0`，新研究使用 `--arm JOINT-pos-TA`。 |

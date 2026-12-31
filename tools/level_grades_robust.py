@@ -27,6 +27,12 @@ trial with a 50 mm cut had shown 61/58%, so repeating the old rules is not enoug
 All met: compare sentences with the eight numbers next. "use" not met: the findings are an analysis with controls and
 nothing more. "found", "controls" or "fresh" not met: gradings are closed for numbering, without a third version.
 Still true if all are met: the valid set has no shifted case, and the patients are the ones already looked at.
+
+RESULT (user, 2026-12-31, last.pt): not met, gradings are closed for numbering. K0 finds 66.7/58.2% at the old point
+(rules "found" and "controls" hold, and so do the four rules of level_grades.py), but arm A finds only 33.0/55.1%
+and "use" fails: 4 and 4 cases corrected, 5 and 4 spoiled, wrong numbers 3.47 -> 3.45% and 3.51 -> 3.76%.
+Added after that, not part of the verdict: on best.pt "use" holds in both seeds (3 and 4 corrected, 1 and 1 spoiled,
+3.08 -> 2.30% and 3.26 -> 1.86%). best and last correct about as many cases; last spoils more.
 Writes robust.{md,json}. Needs the labels level_pseudo.py saved in <out>/pseudo_labels (K0, MT and A).
 """
 import argparse
