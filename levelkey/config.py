@@ -10,6 +10,7 @@ from levelkey.paths import expand
 
 
 METHODS = ("supervised", "mean_teacher")
+GRADE_ARMS = ("S", "T", "G", "S-shuffle", "T-shuffle", "tissue-only")
 
 # Options of experiment arms removed on 2026-12-02 (frequency/dual students,
 # ordinal routing, text and prompt guidance, case context B/C, the row/KV/GT/
@@ -78,6 +79,13 @@ class ExperimentConfig:
     # High-resolution outlet on the last decoder features of student and teacher
     # (levelkey/models/detail.py). to_dict drops the key when off.
     detail_outlet: bool = False
+    # Train-only soft level targets from a sealed table of graded discs
+    # (levelkey/data/grade_level.py), used from this many completed updates on.
+    # Fixed-reference LevelKey only. to_dict drops the keys when off.
+    grade_level: str = "none"
+    grade_cache: str = ""
+    grade_cache_sha256: str = ""
+    grade_start_step: int = 0
     checkpoint_every: int = 0
     num_classes: int = 20
     image_size: int = 224
@@ -189,6 +197,19 @@ class ExperimentConfig:
         if self.detail_outlet and (self.reference_condition != "position" or self.pseudo_ruler != "none"
                                    or self.disc_alignment != "none"):
             raise ValueError("detail_outlet extends a reference arm without pseudo_ruler or disc_alignment")
+        if self.grade_level not in ("none", *GRADE_ARMS):
+            raise ValueError("Unknown grade_level arm")
+        if type(self.grade_start_step) is not int or not 0 <= self.grade_start_step:
+            raise ValueError("grade_start_step must be a nonnegative integer")
+        if self.grade_level != "none":
+            if (self.reference_sources != "case_neighbors" or self.reference_sampling != "fixed"
+                    or self.pseudo_anchor != "tissue" or self.pseudo_ruler != "none" or self.disc_alignment != "none"
+                    or self.detail_outlet or not self.labeled_cases):
+                raise ValueError("grade_level requires whole-case JOINT-pos-TA with the fixed reference and no other module")
+            if not self.grade_cache or len(self.grade_cache_sha256) != 64:
+                raise ValueError("grade_level requires a pinned grade cache")
+        elif self.grade_cache or self.grade_cache_sha256 or self.grade_start_step:
+            raise ValueError("Grade options supplied without a grade_level arm")
         if not math.isfinite(self.pseudo_ruler_sigma) or self.pseudo_ruler_sigma <= 0:
             raise ValueError("pseudo_ruler_sigma must be finite and positive")
         if type(self.checkpoint_every) is not int or self.checkpoint_every < 0:
@@ -247,6 +268,9 @@ class ExperimentConfig:
                 values.pop(key)
         if not self.detail_outlet:
             values.pop("detail_outlet")
+        if self.grade_level == "none":
+            for key in ("grade_level", "grade_cache", "grade_cache_sha256", "grade_start_step"):
+                values.pop(key)
         return values
 
 

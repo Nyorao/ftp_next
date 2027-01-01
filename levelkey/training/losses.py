@@ -8,6 +8,8 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
+from levelkey.data.tissue_anchor import FAMILY
+
 
 def _check_logits(logits: Tensor) -> None:
     if logits.ndim != 4 or min(logits.shape) == 0 or logits.shape[1] < 2:
@@ -47,6 +49,7 @@ def masked_pseudo_loss(
     background_confidence: float = 0.95,
     background_weight: float = 0.25,
     keep: Tensor | None = None,
+    soft: tuple[Tensor, Tensor, bool] | None = None,
 ) -> tuple[Tensor, dict[str, float | int | list[int]]]:
     """Use detached hard pseudo labels, with stricter/background-weighted gating.
 
@@ -57,6 +60,11 @@ def masked_pseudo_loss(
     ``keep`` (bool, N x H x W) removes pixels from the accepted set before
     weighting (F1 tissue anchor); coverage then counts the kept pixels only.
     None leaves the loss exactly as before.
+
+    ``soft`` = (alt, alpha, tissue_only), alt and alpha (N x H x W): on accepted
+    pixels the target is (1 - alpha) on the pseudo label and alpha on the class
+    alt, or, with tissue_only, alpha on the pseudo label's tissue as a whole.
+    Selection, weights and denominator do not change. None skips it entirely.
 
     Coverage values all use the total pixel count as denominator, so foreground
     and background coverage sum to overall coverage. Counts and fractions refer
@@ -83,8 +91,21 @@ def masked_pseudo_loss(
         selected_foreground = selected_foreground & keep
         selected_background = selected_background & keep
     weights = selected_foreground.float() + background_weight * selected_background.float()
-    per_pixel_loss = -logits.float().log_softmax(1).gather(1, pseudo_labels[:, None]).squeeze(1)
+    log_probabilities = logits.float().log_softmax(1)
+    per_pixel_loss = -log_probabilities.gather(1, pseudo_labels[:, None]).squeeze(1)
     loss = (per_pixel_loss * weights).mean()
+    if soft is not None:
+        alt, alpha, tissue_only = soft
+        if alt.shape != pseudo_labels.shape or alpha.shape != pseudo_labels.shape:
+            raise ValueError("Soft targets must have shape (N, H, W)")
+        alpha = alpha.detach()
+        if tissue_only:
+            family = torch.tensor(FAMILY, device=logits.device)
+            outside = family[None, :, None, None] != family[pseudo_labels][:, None]
+            other = log_probabilities.masked_fill(outside, -math.inf).logsumexp(1)
+        else:
+            other = log_probabilities.gather(1, torch.where(alpha > 0, alt, pseudo_labels)[:, None]).squeeze(1)
+        loss = loss - (weights * alpha * (per_pixel_loss + other)).mean()
 
     total_pixels = pseudo_labels.numel()
     # A single small scalar transfer for reporting; image tensors stay on-device.
