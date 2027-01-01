@@ -4,3 +4,6 @@ outputs/
 *.pt
 *.pth
 *.zip
+*.egg-info/
+build/
+/comparison_models

@@ -1,181 +1,121 @@
-# ftp_next：SPIDER 脊柱 MRI 半监督分割（JOINT-pos）
+# LevelKey：SPIDER 脊柱 MRI 半监督分割
 
-本仓库是研究原型。它用有限的矢状位切片标注和额外的无标注切片，训练脊柱 MRI 的 **20 类 2D 分割模型**，再按整卷重建 3D 掩膜。当前主方法是 **JOINT-pos**：在三片上下文 Mean Teacher（下称 A）的 stride 8/16 特征上，并联两个位置键参考分支，一个读同病例参考片（KV-pos），一个读前后片 i−1/i+1（NB-pos）。
+> LevelKey: Craniocaudal Position-Keyed Cross-Slice Attention for Semi-Supervised Level-Aware Spine Segmentation in Sagittal MRI
 
-输出标签：`0` 背景，`1–9` 椎体，`10` 椎管，`11–19` 椎间盘。椎体和椎间盘使用数据集的相对编号。
+## 介绍
 
-## 先看缺陷
+本仓库（`ftp_next`）是研究原型。它用少量有标注的矢状位 T2 切片和更多无标注切片，训练脊柱 MRI 的 20 类 2D 分割模型，再按病例把切片结果重建成 3D 掩膜评估。数据是 SPIDER 腰椎 MRI。
 
-1. **结果只来自开发验证集（21 例），没有读 test。** 三种子、第 6000 步 EMA 教师（用户回传，见[合并实验说明 §0](docs/reference_merge_20261201.md)）。严重错号指一次病例预测的条件错号率超过 5%：
+输出标签：`0` 背景，`1–9` 椎体，`10` 椎管，`11–19` 椎间盘。椎体和椎间盘用数据集的相对编号，所以“编号错位”（把 L4 认成 L3）是主要的错误来源之一。
 
-   | 组 | 主 Dice % | union-present % | 严重错号次数（63 次病例预测中） |
-   |---|---|---|---|
-   | A | 79.752 | 76.816 | 5 |
-   | KV-pos | 80.200 | 78.398 | 3 |
-   | NB-pos | 80.439 | 78.389 | 2 |
-   | JOINT-pos | 80.898 | 79.194 | 0 |
+主方法是 **LevelKey**，实验代号 **JOINT-pos-TA**（配置、输出目录和脚本参数都用代号）。它在三片上下文 Mean Teacher（下称 **A**）上并联两个参考分支，一个读同一病例的参考片，一个读前后片；训练时再用冻结 A 的组织类别过滤伪标签（组织锚定，F1）。对照组：
 
-2. **JOINT 相对单分支的均值增益几乎全部来自 SPIDER_126 一例的错号修复。** 去掉这一例，JOINT − NB-pos 为 −0.12pp，区间 [−0.35, +0.07]。能说的是“严重错号更少”，而这条证据也只依赖 1–2 个病人。
-3. **容量没有对照。** 每个参考分支 +610,994 参数（+10.74%），JOINT +21.48%。其中每个分支有 66,560 个参数（`key`、`key_norm`）从不影响输出，见[位置键](#位置键注意力)。同容量的单分支合并版（MERGE-pos）输给了 JOINT，但它同时改了“独立分支”和“容量”两件事。
-4. **部署需要两套权重：** 冻结的 A 先预测整卷，参考模型再分割。
-5. **实验结果不在仓库中。** `outputs/` 被 `.gitignore` 排除。冻结 A 的权重和参考缓存要在集群上另外同步或重新生成。
+| 代号 | 内容 |
+|---|---|
+| MT | 单片 Mean Teacher 基线 |
+| A | 三片上下文 Mean Teacher，也是参考组用的冻结教师 |
+| KV-pos | A + 病例参考片分支 |
+| NB-pos | A + 前后片分支 |
+| JOINT-pos | A + 两个分支，不带组织锚定（消融） |
+| JOINT-pos-TA（LevelKey） | JOINT-pos + 组织锚定 |
 
-## 2026-12-02 整理
+新研究的 **JOINT-pos-TA 默认固定病例参考片**。训练和推理均选取冻结 A 预测椎管面积最大的切片，允许自参考。历史研究中同一设置叫 `JOINT-pos-TA-K0`，`JOINT-pos-TA` 使用随机参考片。以保存配置的 `reference_sampling` 为准，旧配置缺少该字段时按 `random` 读取。
 
-`main` 和 `claud_research` 只保留 JOINT-pos 主线：A、KV-pos、NB-pos、JOINT-pos 的训练、缓存、评估、推理和汇总。以下内容已删除，代码在整理前的提交 **`0061779`** 上（标签 `pre-jointpos-cleanup-20261202` 指向它；用 `git checkout 0061779 -- <路径>` 取回）：
+## 当前验证结果
 
-- 历史 FTP v2（`trainer.py`、`dataset.py`、`config.py`、`losses.py`、`model/`、`prompt_teacher/`）。
-- 频率双学生与其他双学生方法、OAR 序数分支、N7 等文本分支、提示教师、病例上下文 B/C。
-- 参考条件 v2 的行先验 P1、图像键 KV、固定参考、GT 课程、循环一致性变体（KV-pos 保留）。
-- 这些方案的配置、55 个实验脚本和 2 份实验协议说明。
+SPIDER `for_next`，10% 标注（17 例、344 片），种子 42、43、44。主表取末步 `last.pt`、`teacher1`、V7，逐例将全部切片还原到原始 3D 网格，再对 21 个验证病例等权平均。表中标准差按三个种子计算。
 
-整理不改变保留部分的训练和推理。核对方法：用同一份合成数据，A、KV-pos、NB-pos、JOINT-pos 各训 4 步（第 2、4 步各做一次整卷验证），整理前后每步 loss、验证结果、每个模型参数和优化器状态张量、RNG 状态、参考缓存、`evaluate.py` 和 `predict_spine.py` 的输出全部逐位相同。整理前写出的检查点仍能被新代码加载，评估和推理结果与旧代码相同。这些核对只在 CPU 上做过，CUDA 未核。
+| 方法 | seed 42 Dice % | seed 43 | seed 44 | Dice 均值 ± SD % | HD95 mm |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MT | 82.35 | 83.43 | 82.45 | 82.74 ± 0.59 | 7.81 |
+| JOINT-pos-TA 随机片 | 85.77 | 83.26 | 82.98 | 84.00 ± 1.53 | 7.78 |
+| **JOINT-pos-TA 固定片** | **85.95** | **83.61** | **83.90** | **84.49 ± 1.28** | **6.32** |
 
-旧检查点和旧 YAML 中已删除方案的开关（如 `internal_text`、`reference_gt`）只有在“关闭”取值时才能加载，被删方案的参数直接忽略（[`ExperimentConfig.from_dict`](freqssl/config.py)）。用旧代码开始的训练不能用新代码续训（源码哈希不同），请在它自己的 `sources/` 快照里续训。
+固定片相对随机片的平均差为 **+0.48 个百分点**，病例 bootstrap 95% 区间为 [−0.22, +1.43]。先对同一病例的三个种子取平均，9 例提高、12 例下降，中位差为 −0.04。现有证据不足以断定固定片普遍更好。对照 MT、最佳验证检查点和严重错号见[对照实验索引](docs/comparison_experiments.md#当前三种子结果)。
 
-## 路径配置（换机器或上集群）
+[训练、续训和整卷评估](AGENTS.md) · [冻结 A 交叉推理](docs/fixed_reference_frozen_a_20261229.md) · [代码与产物清理记录](docs/comparison_experiments.md#2026-12-30-清理记录)
 
-配置文件中的路径支持 `${变量}` 和 `${变量:-默认值}`，由 [`freqssl/paths.py`](freqssl/paths.py) 在读取配置时展开。
-
-| 环境变量 | 作用 | 未设置时的值 |
-| --- | --- | --- |
-| `SPIDER_PNG_ROOT` | 所有配置的 `root_path`（SPIDER PNG 根目录） | `/data/zhp/dateset_spine copy/spider/slice_png_order` |
-| `REPO_ROOT` | 仓库内的 `data/`、`outputs/` 路径（几何清单、冻结 A、缓存） | 当前代码所在的仓库目录 |
-
-在集群上一般只需要 `export SPIDER_PNG_ROOT=/cluster/path/to/slice_png_order`。引用了未设置又没有默认值的变量会直接报错。检查点里保存的是展开后的路径，评估时换了数据位置可用 `evaluate.py --root-path` 覆盖。
-
-## 目录结构
+## 模型结构
 
 ```text
-freqssl/            配置、数据、模型、训练、推理、评估
-  config.py           ExperimentConfig 与旧键兼容
-  slice_context.py    三片共享编码 + 中心残差融合（A 的骨干）
-  reference_*.py      参考分支：模型、缓存与采样、训练步、整卷推理、错号指标
-  case_context.py     PNG 片序与几何清单核对
-configs/v3/reference_joint/seed{42,43,44}/   A、KV-pos、NB-pos、JOINT-pos
-configs/plans/      预先写定的判定规则
-experiments/        缓存构建、结果汇总、几何清单、数据审计与诊断脚本
-data/               几何清单及其审计记录
-tests/              CPU 合成数据测试
-docs/  figures/     按日期记录的设计与结论；论文主图
-train.py  evaluate.py  predict_spine.py   训练、整卷评估、分割新影像
+切片 i−1, i, i+1 ── 共享 U-Net 编码器 ── E0 … E4
+                     E2/E3/E4：中心残差融合（CRF）                         ← A
+                     E3（stride 8）、E4（stride 16）上各加两路残差：         ← 参考分支
+                       + tanh(g_case) · Attn(Q = Lin(F_i) + PE(SI_i), K = PE(SI_参考片), V = MaskEnc(参考片, A 概率))
+                       + tanh(g_nb)   · Attn(Q = Lin(F_i) + PE(SI_i), K = PE(SI_{i±1}),   V = MaskEnc(i±1,   A 概率))
+                     只解码中心片 i → 20 类
+
+冻结 A（同一结构、不带参考分支）：先对整卷预测概率，给出参考片的选择和 V 的概率输入
 ```
 
-## 环境与数据
+**骨干**（[`levelkey/models/unet.py`](levelkey/models/unet.py)）。从零训练的单通道 2D U-Net。编码器每级两组 `3×3 Conv → GroupNorm → LeakyReLU`，四次 `2×2 MaxPool`；解码器用最近邻上采样、卷积投影和跳接。输入 224²、基础宽度 32 时，E0–E4 为 `32×224²`、`64×112²`、`128×56²`、`256×28²`、`256×14²`。
 
-项目记录的环境是 Python 3.10、PyTorch 2.0.1，依赖见 [`requirements.txt`](requirements.txt)。数据目录：
+**A：三片上下文**（[`levelkey/models/slice_context.py`](levelkey/models/slice_context.py)）。每个样本取同一病例的 `[i−1, i, i+1]`，首尾复制最近片，三片过同一编码器。E0/E1 只取中心片，E2/E3/E4 各做一次中心残差融合：
 
 ```text
-<root_path>/<split>/image/SPIDER_<病例号>_<切片索引>_<总片数>.png
-<root_path>/<split>/label/SPIDER_<病例号>_<切片索引>_<总片数>.png
-<root_path 的同级>/mha/<split>/{image,label}/      整卷评估用的 MHA
+F_out = F_center + gamma · (Σ_j w_j · F_j − F_center)
 ```
 
-train、valid、test 在病例层面互斥。标注预算按切片计算（排序后前 1496 张），标注池和无标注池可以共享病例。三片输入要求每个入选病例都有完整片序。
+`w_j` 由 `1×1 Conv(3C, 3)` 加沿切片维的 softmax 得到。`gamma` 每级一个，初值为 0。
 
-## 流程
+**参考分支**（[`levelkey/models/reference.py`](levelkey/models/reference.py)）。加在 CRF 之后的 stride 8 和 stride 16 特征上，每个分支 4 头、128 维，窗口为 stride 8 上 ±2 行、stride 16 上 ±1 行。门零初始化，所以训练开始时输出与 A 相同。
 
-每个种子三步：训练冻结的 A → 用 A 建概率缓存 → 训练参考模型。以 seed42 为例：
+- **病例参考片。** JOINT-pos-TA、JOINT-pos 和 KV-pos 训练、评估和部署统一取冻结 A 预测椎管面积最大的片。并列时优先靠近中点，再取较小索引。全卷没有预测椎管时取中间片。目标片恰好是参考片时仍使用它。不同病例各自选片，不同种子仍各自训练冻结 A。
+- **前后片。** 取 i−1 和 i+1，按 AP 方向拼成一个 key 集合，共用一个 softmax。病例两端缺失的一侧有效性为 0。
+- **V** 由各分支自己的 `MaskEncoder` 从“参考原图 + 冻结 A 的 20 类概率”得到。概率在训练和验证时来自缓存，部署时现场预测。
+- **K 只有 SI 坐标的正弦位置编码**，不读参考片外观。因此同一 SI 高度上所有 AP 位置的权重相同，分支实际上是“按 SI 高度汇总参考掩膜特征”。病例分支保留了 `key(key_norm(·)) * 0 + PE` 的写法，`key`、`key_norm` 两层（每分支 66,560 个参数）不影响输出，但删掉会改变初始化随机流和检查点键名，所以保留。
+- 每个参考分支增加 610,994 个参数（+10.74%），JOINT 共增加 21.48%。目前没有同容量的对照。
 
-```bash
-python -m pytest -q tests/smoketest.py          # 正式训练前的检查（AGENTS.md）
+**训练**（[`levelkey/training/`](levelkey/training)）。每个 batch 4 张有标注片加 4 张无标注片。
 
-# 1. 冻结 A。输出目录就是参考配置里 reference_teacher 所在目录；目录非空时拒绝启动，已有的 A 不会被覆盖
-python train.py --config configs/v3/reference_joint/seed42/A.yaml
+1. 读 PNG，影像双线性、标签最近邻缩放到 224²。三片、参考片、前后片和它们的概率共用同一个空间增强。无标注片不打开标注文件。
+2. EMA 教师对无标注样本给出 softmax 概率（参考组同时给教师未扰动的参考）。
+3. 学生看强视图：增益和噪声扰动，无标注部分按概率 0.5 做 CutMix，影像和教师概率用同一个供体和矩形。
+4. 损失（[`losses.py`](levelkey/training/losses.py)）：有标注片 `0.5 × CE + 0.5 × soft Dice`；无标注片用教师 argmax 硬伪标签，前景置信阈值 0.80、背景 0.95，背景像素权重 0.25；无监督权重在 600 步预热后经 1200 步线性升到 1。
+5. 只对学生反传，梯度裁剪 12，AdamW（lr 3e-4）；EMA 衰减 0.99。默认训练 6000 步，每 500 步做一次整卷验证，按验证集 Dice 保存 `best.pt`。
 
-# 2. 冻结 A 的概率缓存（224² 全池约 8 GB），KV-pos/NB-pos/JOINT-pos 共用
-python experiments/build_reference_cache.py --config configs/v3/reference_joint/seed42/JOINT-pos.yaml
+**224 → 原尺寸**（[`levelkey/evaluation/upsample.py`](levelkey/evaluation/upsample.py)，2026-12-11 起）。每片在 224 网格上取 softmax，按轴做线性插值回 PNG 网格，再取 argmax（与 nnU-Net v2 一致：概率一阶插值后 argmax）。另加一个常数偏移，抵消训练标签用 torch `nearest`（向下取整）缩小时的平均位移。训练期验证（`best.pt` 选择）、`scripts/evaluate.py`、`scripts/score.py` 和 `scripts/predict.py` 都走同一个函数。`valid_step_*.json` 记录所用方式（`upsample`）；之前训练的 run 的日志没有这个键，用的是 argmax 后最近邻放大（`nearest`），各入口仍可用 `--upsample nearest` 复现。
 
-# 3. 参考模型
-python train.py --config configs/v3/reference_joint/seed42/JOINT-pos.yaml
-python train.py --resume outputs/reference_joint_20261127/training/seed42/JOINT-pos/last.pt   # 中断后续训
+**组织锚定**（[`tissue_anchor.py`](levelkey/data/tissue_anchor.py)，`pseudo_anchor: tissue`，只在 JOINT-pos-TA 中开启）。它只改第 4 步的无标注损失：
 
-# 4. 汇总三种子（第 6000 步 teacher1，判定规则见 configs/plans/reference_joint_20261127.yaml）
-python experiments/summarize_reference_joint.py
+- 把 20 类合成 4 种组织：背景 0、椎体 1–9、椎管 10、椎间盘 11–19。
+- 冻结 A 在目标片本身上的缓存概率按组织求和后取 argmax，并随目标片做同一个空间增强，得到每个像素的 A 组织。
+- EMA 教师硬伪标签的组织与 A 组织不同的像素，不计入伪标签损失（前景和背景都一样）；其余像素照旧走置信阈值。
+- 只比较组织，从不比较节段号，所以它不会改编号，也不会给像素新标签，只会去掉像素。
+- 仿射填充区（A 概率支撑 ≤ 0.5）和有标注样本不受影响；保留掩膜随 CutMix 用同一个供体和矩形搬运。
+- 推理与 JOINT-pos 完全相同，冻结 A 本来就是参考组的输入，不增加参数和推理计算。
 
-# 整卷评估（默认 valid；test 必须显式写 --split test）
-python evaluate.py --checkpoint outputs/reference_joint_20261127/training/seed42/JOINT-pos/last.pt --network teacher1
+动机：不带锚定的 JOINT-pos 在长程训练后期出现伪标签确认偏差，无标注片和验证片上椎管、L5 大面积淹没背景，有标注片正常。组织锚定的上限是冻结 A 的组织判断，A 认错组织的像素拿不到伪标签信号。
 
-# 分割一份新的 3D MHA / NIfTI；参考模型会按配置找到冻结 A，移动过位置时传 --reference-teacher
-python predict_spine.py --checkpoint <JOINT-pos last.pt> --input /path/to/spine.mha --output outputs/pred.mha
-```
+参考组要两套权重：冻结的 A 先预测整卷，参考模型再分割。
 
-- seed42 的参考配置固定了原 A 的文件哈希。重新训练的 A 哈希不同，需要把参考配置里的 `reference_teacher_sha256` 清空。seed43/44 本来就没有固定哈希，缓存清单会记录实际哈希。
-- `train.py` 不带 `--config` 时读取 seed42 的 JOINT-pos 配置。`--smoke-test` 跑 8 步加一次完整验证。
-- 日志不要写进训练输出目录（目录非空会拒绝启动）。训练期间不要 `git pull`，续训会核对源码哈希。
+## 使用入口
 
-## 模型
+从仓库根目录运行，本机使用 `/home/zhp/.conda/envs/mamba/bin/python`。依赖见 [requirements.txt](requirements.txt)。训练使用 [for_next 数据目录和划分](AGENTS.md#数据集与环境)，仓库 `data/` 保存的是旧研究的几何记录。正式训练前先跑合成数据冒烟测试并确认空闲卡，按[后台启动说明](AGENTS.md#正式训练)保留日志。安装 `pip install -e .` 后亦可用 `levelkey-train` 等命令。
 
-### 骨干与 A
+| 工作 | 入口 |
+| --- | --- |
+| 准备配置、训练和续训 | [长程入口](scripts/run_jointpos_mt_long.py) 依次运行 MT、A、缓存和主方法。`--prepare-only` 只准备配置，`--with-no-anchor` 追加 JOINT-pos，`--with-a200` 追加等长的三片对照。新目录加 `--reference-sampling random` 复现旧设置。 |
+| 单臂训练 | [train.py](scripts/train.py)、[build_reference_cache.py](scripts/build_reference_cache.py)、[各组配置](configs/reference_joint/)。冻结 A 与训练缓存须来自同一数据、种子和标注划分。 |
+| 补做对照 | [B1 标尺](scripts/run_pseudo_ruler.py)、[旧研究补组织锚定](scripts/run_pseudo_anchor.py)、[旧随机片研究补 K0](scripts/run_fixed_reference.py)。训练入口共用 [配置、续训与比较逻辑](scripts/_study.py)。 |
+| 整卷验证与推理 | [evaluate.py](scripts/evaluate.py) 给出 Dice 和 IoU，[score.py](scripts/score.py) 做完整评分和病例配对，[predict.py](scripts/predict.py) 分割新影像。评估默认 `valid`，仅在明确要求时指定 `--split test`。 |
+| 多种子比较 | [seed_variance.py](tools/seed_variance.py) 分析离散程度与病例配对差，[cross_source.py](tools/cross_source.py) 交叉替换冻结 A，[case_trajectory.py](tools/case_trajectory.py) 查逐类轨迹。[top_duplicates.py](tools/top_duplicates.py) 统计最上面的椎体与下一节重号的病例和开始步数。[旧三种子汇总](scripts/summarize_reference_joint.py) 仅复核 11 月切片研究。 |
+| 编号和边界 | [锚片](tools/anchor_diagnostics.py)、[B1 拆解](tools/b1_breakdown.py)、[标尺](tools/ruler_audit.py)、[误差分解](tools/error_decomposition.py)、[边界偏移](tools/boundary_bias.py)、[误差来源](tools/boundary_sources.py)、[局部精修](tools/edge_refiner.py)、[界面统计](tools/interface_ledger.py)、[改动选择](tools/edit_selector.py)。 |
+| 整例编号一致性 | [level_consistency.py](tools/level_consistency.py) 零训练统计。`slices` 比较 MT、A 与固定片在相邻切片上的编号是否一致，`evidence` 检验隔多远的切片、整例汇总和分段互检能发现多少编号错误，`list` 统计分级表的节段清单能剔除多少错误伪标签。规则写在脚本开头，三项都未达到预设标准（`list` 的结果由 `level_filter.py` 给出）。 |
+| 先排顺序、最后编号 | [level_order.py](tools/level_order.py) 零训练检验，只用 CPU。丢掉预测里的编号，用组织把整例排成一条链，再由全部切片给整例定一个起点，统计能改对和改错多少编号。另有两个对照：每个结构各自投票，以及不许重号的整例联合分配；MT 做同样处理。规则写在脚本开头。主规则在种子 43、44 上通过；联合分配与它结果相同，不采用；各自投票改错过多。同样处理后固定片没有在每个种子上都高于 MT。 |
+| 整例编号修正伪标签 | [level_pseudo.py](tools/level_pseudo.py) 零训练检验，需要 GPU 推理一遍。用同一编号规则修正无标注训练病例的伪标签，统计学生会看到的像素改对和改错多少。投票起点没有达到标准（净修正 24.0% 和 12.8%，要求 50%），整例编号只作后处理。用分级表的椎间盘清单定起点也没有达到（净修正为负），修正伪标签这条线已停止。 |
+| 只丢弃、不改号 | [level_filter.py](tools/level_filter.py) 零训练检验，需要 GPU 推理一遍。编号与整例顺序不符、或不在分级表里的伪标签不参与训练，与按置信度丢弃同样多的像素比较；同时给出 `level_consistency.py list` 的判定，不必再单独运行。规则写在脚本开头。种子 43、44 上两种过滤都没有达到标准，整例顺序只作推理后处理。 |
+| 分级分布与整例偏移 | [level_grades.py](tools/level_grades.py) 零训练检验（不训练分割网络）。用逐盘的八项影像分级与影像本身对照，检验能否发现整例编号偏移一节；对照为换成别人的分级、打乱本人节段、只用 Pfirrmann。读取 `level_pseudo.py` 保存的伪标签，不用 GPU。规则写在脚本开头。K0 在种子 43、44 上找回 29.6% 和 42.5%（要求 50%），没有达到标准；各对照都不超过 1%，说明分级含有编号信息，但不足以用来改号或训练。 |
+| 找回率差异的来源 | [level_grades_why.py](tools/level_grades_why.py) 解释 `level_grades.py` 在不同方法、种子和检查点之间的找回率差异：把差距拆成报警门槛和信号两部分，并列出决定门槛的病例。只用 CPU 和已保存的伪标签，不改变原判定。 |
+| 稳健测量后的分级检验 | [level_grades_robust.py](tools/level_grades_robust.py) `level_grades.py` 的第二版：修正椎管误检造成的异常测量，对 20 种固定分折取平均，给出误报与找回率曲线，并检验“投票加分级”定起点有没有用。只用 CPU 和已保存的伪标签。规则写在脚本开头。K0 last.pt 找回 66.7% 和 58.2%，但 A 组在种子 43 上只有 33.0%，投票加分级也没有减少错号，所以没有达到标准，分级不用于编号；best.pt 上错号有减少，属于事后补充分析。 |
+| 分辨率和监督 | [标签往返上限](tools/resolution_ceiling.py)、[放大方式对照](tools/evaluate_upsampling.py)、[面积伪标签预检](tools/area_fraction_check.py)、[有标注面积监督方案](docs/area_supervision_20261224.md)。 |
+| 高分辨率小出口（试验） | [run_detail_outlet.py](scripts/run_detail_outlet.py) 在学生和教师的解码器末尾各接一个 448 网格出口（[`detail.py`](levelkey/models/detail.py)，`detail_outlet: true`），与同样 6,000 步的 K0 配对。默认关闭。seed 43 末步 Dice +0.54 [−0.22, +1.18]，未达预设标准，单种子不作结论。 [outlet_gap.py](tools/outlet_gap.py) 只读训练记录，把两组差值和后期下降拆成组织部分与节段部分。 [outlet_bypass.py](tools/outlet_bypass.py) 用同一份权重关掉小出口再评分。 |
+| 关系文本查询（已否决，不再运行） | [relation_query.py](tools/relation_query.py) 在边缘细化上比较 6 组、3 个种子，每组默认训练 6,000 步。支持续跑、整卷评估和按预设门槛汇总。历史固定片使用 `JOINT-pos-TA-K0`，新研究使用 `--arm JOINT-pos-TA`。 |
+| 文本研究复核 | [逐盘提示](docs/disc_boundary_prompts_20261214.md)、[E1 训练与门槛](docs/disc_text_alignment_plan_20261215.md)、[分级与梯度分析计划](docs/disc_residual_e1_plan.md)、[E1 诊断](tools/e1_alignment_checks.py)、[Q21](docs/disc_boundary_directions_plan_20261217.md)。均独立于主模型默认推理。 |
 
-从零训练的单通道 2D U-Net（[`freqssl/models.py`](freqssl/models.py)）：编码器每级两组 `3×3 Conv → GroupNorm → LeakyReLU`，四次 `2×2 MaxPool`；解码器最近邻上采样、卷积投影和跳接。224²、基础宽度 32 时 E0–E4 为 `32×224²`、`64×112²`、`128×56²`、`256×28²`、`256×14²`。
+### 如何读结果
 
-A（`slice_context: adaptive`，[`freqssl/slice_context.py`](freqssl/slice_context.py)）每个样本取同一病例的 `[i−1, i, i+1]`，首尾复制最近片，三片过同一编码器。E0/E1 只取中心片，E2/E3/E4 各做一次中心残差融合（CRF）：
-
-```text
-F_out = F_center + gamma * (sum_j(w_j * F_j) - F_center)
-```
-
-`w_j` 由 `1×1 Conv(3C,3)` 加沿切片维 softmax 得到，`gamma` 每级一个、初值 0。之后只解码中心片。
-
-### 参考分支
-
-实现见 [`freqssl/reference_conditioning.py`](freqssl/reference_conditioning.py)。在 CRF 后的 stride 8（E3）和 stride 16（E4）特征 `F` 上加残差：
-
-```text
-F_out = F + tanh(g_case) · Conv1x1(Attn_case) + tanh(g_nb) · Conv1x1(Attn_nb)
-```
-
-| 组 | `reference_sources` | 分支 |
-|---|---|---|
-| KV-pos | `case` | 只有病例分支 |
-| NB-pos | `neighbors` | 只有前后片分支 |
-| JOINT-pos | `case_neighbors` | 两个分支都有，各自独立的掩膜编码器、注意力和门 |
-
-- **病例参考片。** 训练时从“冻结 A 预测前景面积 > 0 且 ≥ 本病例最大值 10%”的片中随机抽一张（尽量排除目标片）；评估和部署时取冻结 A 预测椎管面积最大的片，并列取靠近中点者。
-- **前后片。** i−1 和 i+1 两张，按 AP 方向拼成一个 key 集合、共用一个 softmax。病例两端缺的那一侧有效性为 0，不复制目标片。
-- **V** 由各分支自己的 `MaskEncoder` 从“参考原图 + 冻结 A 的 20 类概率”得到。冻结 A 的概率来自缓存（训练、验证）或现场预测（部署），以 FP16 往返保存。
-- 每个分支 4 头、128 维，窗口 stride 8 为 ±2 行、stride 16 为 ±1 行；门零初始化，所以初始输出与 A 相同。
-- **CutMix。** 混入区域使用供体样本自己的参考残差。
-
-#### 位置键注意力
-
-K 只有 SI 坐标的正弦位置编码，不读参考片外观。因此注意力权重只取决于查询内容和 SI 坐标差，同一 SI 高度上所有 AP 位置权重相同：分支实际是“按 SI 高度汇总参考掩膜特征”。前后片两张的 key 完全相同，等价于两张 V 的加权平均。
-
-病例分支保留了原实现的 `key(key_norm(参考特征)) * 0 + PE`：结果与只用 PE 相同，但 `key`、`key_norm` 的参数会收到全零梯度，AdamW 的权重衰减仍作用在它们上；前后片分支也建了这两个层，只是从不调用。删掉它们会改变初始化随机流和检查点键名，所以保留。它们每个分支 66,560 个参数，计入了上面的参数量。
-
-### 一次训练迭代
-
-入口：`train.py → freqssl.cli.train_main() → engine.run_experiment()`；A 用 `engine.train_step()`，参考组用 [`reference_training.train_reference_step()`](freqssl/reference_training.py)。batch 为 4 张标注 + 4 张无标注。
-
-1. **取样。** 读取 PNG，影像双线性、标签最近邻缩放，三片与参考片、前后片及其概率共用同一个空间增强，再逐片标准化。无标注片的标签为 `-100`，不打开标注文件。
-2. **教师。** EMA 教师在无梯度下处理无标注样本（参考组同时给它未扰动的参考），输出 softmax 概率。
-3. **学生强视图。** 加增益与噪声（参考图、前后片各自独立的随机流），无标注部分按概率做 CutMix，影像和教师概率使用相同的供体和矩形。
-4. **损失**（[`freqssl/objectives.py`](freqssl/objectives.py)）。标注片 `0.5 × CE + 0.5 × soft Dice`。无标注片用教师 argmax 硬伪标签，前景置信阈值 0.80、背景 0.95，接受的背景像素权重 0.25；权重在 600 步预热后经 1200 步线性升到 1。
-5. **更新。** 只对学生反传，梯度裁剪 12，AdamW 后更新 EMA 教师（首次直接复制，之后衰减升到 0.99）。
-
-## 推理与评估
-
-- **分割新影像**（[`predict_spine.py`](predict_spine.py)，核心在 [`freqssl/inference.py`](freqssl/inference.py)）：按影像头或与体素哈希绑定的几何清单确定矢状位；每片复现训练 PNG 的灰度量化，再缩放、标准化；整卷滑窗缓存，每片只编码一次；参考模型先用冻结 A 预测整卷再分割。输出保留 spacing/origin/direction 的 `uint8` MHA 和同名 JSON 记录。推理用 FP32。
-- **有标注数据评分**（[`evaluate.py`](evaluate.py)，核心在 [`freqssl/evaluation.py`](freqssl/evaluation.py)）：按完整病例重建 3D 掩膜，计算 Dice 和 IoU。主 Dice 先在病例内对 GT 中出现的前景类取平均，再对病例等权平均；`dice_union_present` 还计入被预测出但 GT 中没有的前景类。错号指标见 [`freqssl/reference_metrics.py`](freqssl/reference_metrics.py)。
-
-## 测试
-
-```bash
-python -m pytest -q tests                          # 全部
-python -m pytest -q tests/smoketest.py              # 正式训练前
-```
-
-- [`tests/smoketest.py`](tests/smoketest.py)：加载全部配置；用合成 32×32 数据让 seed42 的 A、KV-pos、NB-pos、JOINT-pos 从第 1 步暂停、续训到第 2 步并完成一次整卷验证（参考组先训 1 步 A 并建缓存）。
-- [`tests/test_data_and_scoring.py`](tests/test_data_and_scoring.py)：无标注样本不打开掩膜、train/test 隔离、缓存的教师哈希、手算的 Dice、病例聚合和编号映射。
-- [`tests/test_config_compat.py`](tests/test_config_compat.py)：旧配置和检查点中已删除方案的键。
-
-这些测试只用 CPU 和合成数据，不覆盖 CUDA 和真实数据，也不说明分割质量。CI 见 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
-
-## 文档索引
-
-- 总结：[docs 目录总结（12-01）](docs/docs_summary_20261201.md)，含 11-12 之前已删文档的结论和取回方法。
-- 参考分支：[KV-pos 的来源（参考条件 v2）](docs/reference_conditioning_20261125.md)、[前后片 + 病例参考片联合（JOINT-pos）](docs/reference_joint_20261127.md)、[合并为单分支（MERGE-pos，未采用）](docs/reference_merge_20261201.md)、[文献新颖性核查](docs/reference_novelty_20261201.md)
-- 规划：[下一步模块](docs/next_modules_20261202.md)、[历史方向排序](docs/history_directions_20261201.md)、[创新路线图](docs/innovation_roadmap_20261127.md)、[ContextUNet 多源与少标注](docs/contextunet_multisource_lowlabel_20261130.md)、[两个新模块 TODO](docs/todo_two_modules_20261127.md)
-- 更早的方案（N7 文本、病例上下文 B/C）：[N7 架构与损失调研](docs/architecture_and_loss_research_20261112.md)、[病例参考片](docs/case_reference_20261112.md)、[补充实验](docs/case_reference_followup_20261116.md)。这些文档提到的代码已删除，在提交 `0061779` 上。
-- 主图：[`figures/jointpos_main_20261201/`](figures/jointpos_main_20261201)。
+- 用 `scripts/score.py` 时为 `for_next` 显式指定同一数据集的几何清单。主 Dice 在每例内仅统计 GT 出现的前景类，`dice_union_present` 还计入仅预测出现的类别。距离使用核实后的三轴间距。历史片内轮廓率单列。
+- `evaluation/last_valid_offset_linear/` 下的 `overall.csv`、`per_case.csv` 和 `paired.csv` 分别记录总体、逐例和组间差。主差值方向为 `arm_b − arm_a`，报告区间时检查无定义项。学生结果和旧最近邻结果各在独立目录，详见[评分说明](AGENTS.md#已完成训练的完整评分与配对比较)。
+- `summary.json`、`comparison.json` 来自训练日志。不同放大方式之间的差值留空，统一用 V7 重评后再比较。指标和配对定义见 [scoring.py](levelkey/evaluation/scoring.py)。
+- 完整的 CPU 合成数据测试运行 `python -m pytest -q tests`。正式训练前的冒烟检查只需 `python -m pytest -q tests/test_smoke.py`。

@@ -1,7 +1,7 @@
 """Configs and checkpoints written before the 2026-12-02 cleanup still load."""
 import pytest
 
-from freqssl.config import RETIRED_PARAMETERS, RETIRED_SWITCHES, ExperimentConfig
+from levelkey.config import RETIRED_PARAMETERS, RETIRED_SWITCHES, ExperimentConfig
 
 
 def saved_before_cleanup(**overrides):
@@ -23,3 +23,11 @@ def test_retired_keys_at_off_values_are_dropped():
 def test_retired_arm_that_was_on_is_refused(switch, value):
     with pytest.raises(ValueError, match="removed on 2026-12-02"):
         ExperimentConfig.from_dict(saved_before_cleanup(**{switch: value}))
+
+
+@pytest.mark.parametrize("key, value", [("row_module", "column"), ("row_column_weight", 0.1)])
+def test_stopped_arms_name_the_commit_that_still_runs_them(key, value):
+    values = ExperimentConfig(root_path="/data").to_dict()
+    assert key not in values
+    with pytest.raises(ValueError, match="5ff4725"):
+        ExperimentConfig.from_dict({**values, key: value})
