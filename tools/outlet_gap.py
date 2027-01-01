@@ -16,7 +16,8 @@ the control is still running. Three tables:
 The split. Every voxel with the right tissue (vertebra, disc) but the wrong level is moved to its
 true level and Dice is computed again. level part = Dice as it is - repaired Dice (<= 0),
 tissue part = repaired Dice; the two add up to Dice exactly. The outlet cannot change levels, so a
-gain in the level part comes from the main network. The tissue part holds edges and structures
+gain in the level part comes mainly from the main network (edge pixels it wins back in a wrongly
+numbered structure carry the wrong level and move this part a little). The tissue part holds edges and structures
 missed as background together and may come from either, so it does not prove edge repair.
 """
 import argparse
@@ -137,7 +138,7 @@ def report(args):
         if not run:
             raise FileNotFoundError(f"No valid_step_*.json in {folder / name}")
     lines = ["# 小出口：早期优势与后期下降的来源", "",
-             "只读训练时的整卷验证（教师网络）。总变化 = 组织部分 + 节段部分。小出口不能改节段，节段部分只能来自主干。",
+             "只读训练时的整卷验证（教师网络）。总变化 = 组织部分 + 节段部分。小出口不能改节段，节段部分主要来自主干（编错号的结构补回边缘时会带来小幅变化）。",
              "", "## 1. 主干 224 输出的监督损失（同一批数据，不含小出口自己的损失）", ""]
     lines += loss_table(losses(folder / OUTLET), losses(folder / CONTROL))
     lines += ["", "## 2. 相同步数下，加小出口 − K0", ""] + lead_table(runs[OUTLET], runs[CONTROL])
